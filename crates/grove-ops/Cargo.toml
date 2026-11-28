@@ -1,9 +1,13 @@
 [package]
 name = "grove-ops"
-version.workspace = true
+categories.workspace = true
+description = "grove's domain layer: manifest, git, roots, worktrees, the warm pool and shares, called in-process"
 edition.workspace = true
+keywords.workspace = true
 license-file.workspace = true
+readme.workspace = true
 repository.workspace = true
+version.workspace = true
 
 [lints]
 workspace = true

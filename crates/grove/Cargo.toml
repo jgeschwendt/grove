@@ -1,9 +1,13 @@
 [package]
 name = "grove"
-version.workspace = true
+categories.workspace = true
+description = "The grove CLI and, as `grove serve`, its daemon: declare git worktrees in manifest.toml and converge them on disk"
 edition.workspace = true
+keywords.workspace = true
 license-file.workspace = true
+readme.workspace = true
 repository.workspace = true
+version.workspace = true
 
 # Lib + bin: src/lib.rs is the testable core, src/main.rs is the thin `grove`
 # binary installed on PATH. `grove serve` runs the daemon in-process — one binary.
