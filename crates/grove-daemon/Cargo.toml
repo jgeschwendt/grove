@@ -1,9 +1,13 @@
 [package]
 name = "grove-daemon"
-version.workspace = true
+categories.workspace = true
+description = "grove's resident daemon: per-root engines, the event stream and the loopback HTTP API, on tokio and axum"
 edition.workspace = true
+keywords.workspace = true
 license-file.workspace = true
+readme.workspace = true
 repository.workspace = true
+version.workspace = true
 
 [lints]
 workspace = true

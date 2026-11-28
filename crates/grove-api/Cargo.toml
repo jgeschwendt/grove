@@ -1,9 +1,13 @@
 [package]
 name = "grove-api"
-version.workspace = true
+categories.workspace = true
+description = "grove's HTTP contract: the request, response and event types the daemon serves and the CLI speaks"
 edition.workspace = true
+keywords.workspace = true
 license-file.workspace = true
+readme.workspace = true
 repository.workspace = true
+version.workspace = true
 
 [lints]
 workspace = true
