@@ -24,40 +24,80 @@
 //! out in another worktree) leaves the slot cleanly detached and reusable. Promote
 //! never clobbers an existing `<code>/<name>`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::roots::{self, bare_dir, code_dir, manifest_path, root_dir};
-use crate::{Error, git, manifest, worktrees};
+use crate::{Error, env, git, manifest, worktrees};
 
-/// The outcome of a [`promote`]. `Cold` is **not** an error — the caller (the
-/// engine) maps it to a cold-create fallback; the reason distinguishes an empty
-/// pool from a name collision for logging/telemetry.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Promotion {
-    /// A warm slot was claimed and is now the user worktree `<name>`.
-    Promoted,
-    /// No promote happened; fall back to a cold `worktrees::create`.
-    Cold(ColdReason),
-}
-
-/// Why a promote declined — distinct signals so the engine maps `Empty` to
-/// refill-then-retry/cold vs `Conflict` to never-clobber.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+/// Why a promote declined.
+///
+/// Distinct signals so the engine maps `Empty` to refill-then-retry/cold vs
+/// `Conflict` to never-clobber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the engine and the wire-vocab suite match every reason"
+)]
 pub enum ColdReason {
-    /// The pool had no free slot to claim.
-    Empty,
     /// `<code>/<name>` already exists — a user worktree we must never overwrite.
     Conflict,
+    /// The pool had no free slot to claim.
+    Empty,
 }
 
-/// Add one warm slot at the default-branch tip, detached. Idempotent toward a
-/// target: each call adds exactly one slot, so N calls converge to N slots. Returns
-/// the resulting slot count. Errors if the bare repo is missing — the engine only
-/// fills a `:ready` root, so a missing bare is a real fault, not a steady state.
+/// The outcome of a [`promote`].
+///
+/// `Cold` is **not** an error — the caller (the engine) maps it to a cold-create
+/// fallback; the reason distinguishes an empty pool from a name collision for
+/// logging/telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the realizer matches Promoted against Cold"
+)]
+pub enum Promotion {
+    /// No promote happened; fall back to a cold `worktrees::create`.
+    Cold(ColdReason),
+    /// A warm slot was claimed and is now the user worktree `<name>`.
+    Promoted,
+}
+
+/// A root's warm-pool state: slots on disk (`observed`) vs. the declared `target`.
+///
+/// Surfaced by `grove doctor` so an under-filled pool — a failed background refill
+/// only retries on the next event — is operator-visible (the no-polling recovery
+/// channel the convergence design relies on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the HTTP contract and its consumers build and destructure it with a struct literal"
+)]
+pub struct PoolStatus {
+    /// The root the counts belong to.
+    pub slug: String,
+    /// Slots on disk now.
+    pub observed: usize,
+    /// The declared `[pool] size`.
+    pub target: u32,
+}
+
+/// Add one warm slot at the default-branch tip, detached.
+///
+/// Idempotent toward a target: each call adds exactly one slot, so N calls converge
+/// to N slots. Returns the resulting slot count. Errors if the bare repo is missing —
+/// the engine only fills a `:ready` root, so a missing bare is a real fault, not a
+/// steady state.
 // ※ worktree-depth
+#[inline]
 pub fn fill(home: &Path, slug: &str) -> Result<usize, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;
     let bare = bare_dir(home, slug);
@@ -67,21 +107,33 @@ pub fn fill(home: &Path, slug: &str) -> Result<usize, Error> {
         )));
     }
     // Clear git-level ghosts first. A slot dir removed out-of-band leaves a
-    // `prunable` registration: `free_slot` sees the empty path and picks it, but the
-    // detached-add then fails ("missing but already registered"), wedging every fill
-    // forever. Pruning drops the stale registration so the slot re-realizes cleanly
-    // (and keeps `pool_count` honest). Best-effort — a prune hiccup shouldn't block.
-    let _ = git::worktree_prune(&bare);
+    // `prunable` registration: the lowest-free-index pick sees the empty path and
+    // takes it, but the detached-add then fails ("missing but already registered"),
+    // wedging every fill forever. Pruning drops the stale registration so the slot
+    // re-realizes cleanly (and keeps `pool_count` honest). Best-effort — a prune
+    // hiccup shouldn't block.
+    drop(git::worktree_prune(&bare));
     // Seed at the *trunk* branch, resolved through `roots::trunk` — the manifest's
     // declaration when there is one, the bare's HEAD otherwise. A slot exists to be
     // promoted off, so it has to sit where a cold checkout would start; reading HEAD
     // directly would seed a root that has just declared a new trunk onto the old one.
     let tip = roots::trunk(home, slug).map_err(Error::git)?.branch;
     let pool = pool_dir(home, slug);
-    std::fs::create_dir_all(&pool)
+    fs::create_dir_all(&pool)
         .with_context(|| format!("create {}", pool.display()))
         .map_err(Error::io)?;
-    let slot = free_slot(&pool);
+    // the lowest-index free `<pool>/slot-<n>` — collision-free and stable, so a
+    // crashed-then-retried fill reuses the same name rather than racing ahead
+    let slot = {
+        let mut index = 0u32;
+        loop {
+            let cand = pool.join(format!("slot-{index}"));
+            if !cand.exists() {
+                break cand;
+            }
+            index = index.saturating_add(1);
+        }
+    };
     git::worktree_add_detached(&bare, &slot, &tip).map_err(Error::git)?;
     worktrees::pool_count(home, slug)
 }
@@ -96,14 +148,15 @@ pub fn fill(home: &Path, slug: &str) -> Result<usize, Error> {
 /// Non-forced, like `tree remove`: a slot is grove's own disposable checkout, but if
 /// somebody has been working in one, git's refusal is the right answer and the
 /// operator sees it in the fill task's outcome.
+#[inline]
 pub fn reclaim(home: &Path, slug: &str) -> Result<usize, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;
     let bare = bare_dir(home, slug);
     if !bare.exists() {
         return Ok(0);
     }
-    let _ = git::worktree_prune(&bare);
-    // The highest-indexed slot, so the surviving ones keep the low names `free_slot`
+    drop(git::worktree_prune(&bare));
+    // The highest-indexed slot, so the surviving ones keep the low names `fill`
     // hands out and a later refill reuses the same path rather than climbing.
     if let Some(slot) = slots(home, slug).map_err(Error::git)?.last() {
         git::worktree_remove(&bare, slot).map_err(Error::git)?;
@@ -111,44 +164,38 @@ pub fn reclaim(home: &Path, slug: &str) -> Result<usize, Error> {
     worktrees::pool_count(home, slug)
 }
 
-/// The declared warm-pool target for `slug` (`[pool] size`, default `0`). Read-only:
-/// the engine reads this to derive its convergence target, keeping the manifest the
-/// single source (never cached daemon-side). Lenient like the other `manifest::*` reads.
+/// The declared warm-pool target for `slug` (`[pool] size`, default `0`).
+///
+/// Read-only: the engine reads this to derive its convergence target, keeping the
+/// manifest the single source (never cached daemon-side). Lenient like the other
+/// `manifest::*` reads.
+#[inline]
 pub fn size(home: &Path, slug: &str) -> Result<u32, Error> {
     manifest::pool_size(&manifest_path(home), slug).map_err(Error::io)
 }
 
-/// A root's warm-pool state: slots on disk (`observed`) vs. the declared `target`.
-/// Surfaced by `grove doctor` so an under-filled pool — a failed background refill
-/// only retries on the next event — is operator-visible (the no-polling recovery
-/// channel the convergence design relies on).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PoolStatus {
-    pub slug: String,
-    pub observed: usize,
-    pub target: u32,
-}
-
-/// Pool state for one root (`Some`) or every declared root (`None`). Roots with
-/// neither a target nor any slot are omitted — only pools worth reporting.
+/// Pool state for one root (`Some`) or every declared root (`None`).
+///
+/// Roots with neither a target nor any slot are omitted — only pools worth reporting.
+#[inline]
 pub fn status(home: &Path, slug: Option<&str>) -> Result<Vec<PoolStatus>, Error> {
     let slugs = match slug {
-        Some(s) => {
-            manifest::validate_slug(s).map_err(Error::invalid_input)?;
-            vec![s.to_string()]
+        Some(only) => {
+            manifest::validate_slug(only).map_err(Error::invalid_input)?;
+            vec![only.to_owned()]
         }
-        None => crate::roots::list(home)?
+        None => roots::list(home)?
             .into_iter()
-            .map(|r| r.slug)
+            .map(|root| root.slug)
             .collect(),
     };
     let mut out = Vec::new();
-    for slug in slugs {
-        let target = size(home, &slug).unwrap_or(0);
-        let observed = worktrees::pool_count(home, &slug).unwrap_or(0);
+    for item in slugs {
+        let target = size(home, &item).unwrap_or(0);
+        let observed = worktrees::pool_count(home, &item).unwrap_or(0);
         if target > 0 || observed > 0 {
             out.push(PoolStatus {
-                slug,
+                slug: item,
                 observed,
                 target,
             });
@@ -157,10 +204,13 @@ pub fn status(home: &Path, slug: Option<&str>) -> Result<Vec<PoolStatus>, Error>
     Ok(out)
 }
 
-/// Claim a warm slot for the user worktree `<name>` on `branch` (off `base`/HEAD if
-/// new), mirroring the cold `worktrees::create` contract. See the module doc for the
-/// attach→move→declare→materialize order and its crash-convergence.
+/// Claim a warm slot for the user worktree `<name>` on `branch`.
+///
+/// The branch starts off `base`/HEAD if new, mirroring the cold `worktrees::create`
+/// contract. See the module doc for the attach→move→declare→materialize order and
+/// its crash-convergence.
 // ※ promote-attach-before-move
+#[inline]
 pub fn promote(
     home: &Path,
     slug: &str,
@@ -175,7 +225,8 @@ pub fn promote(
     if dest.exists() {
         return Ok(Promotion::Cold(ColdReason::Conflict)); // never clobber a user worktree
     }
-    let Some(slot) = next_slot(home, slug).map_err(Error::git)? else {
+    // the slot a promote claims is deterministic: lowest by path, none when empty
+    let Some(slot) = slots(home, slug).map_err(Error::git)?.into_iter().next() else {
         return Ok(Promotion::Cold(ColdReason::Empty));
     };
 
@@ -199,7 +250,7 @@ pub fn promote(
     // The worktree now sits at canonical sibling-of-the-trunk depth, so share targets
     // resolve correctly. Best-effort, like the cold path — a share hiccup must not
     // fail an otherwise-complete promote; reconcile/doctor retries it.
-    let _ = crate::env::materialize(home, Some(slug), crate::env::Fix::Safe);
+    drop(env::materialize(home, Some(slug), env::Fix::Safe));
     Ok(Promotion::Promoted)
 }
 
@@ -213,47 +264,31 @@ pub(crate) fn slots(home: &Path, slug: &str) -> Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = git::worktree_list(&bare)?
         .into_iter()
         .map(|wt| wt.path)
-        .filter(|p| worktrees::under_pool(home, slug, p))
+        .filter(|path| worktrees::under_pool(home, slug, path))
         .collect();
     out.sort();
     Ok(out)
 }
 
-/// The slot a promote claims — deterministic (lowest by path), or `None` when empty.
-fn next_slot(home: &Path, slug: &str) -> Result<Option<PathBuf>> {
-    Ok(slots(home, slug)?.into_iter().next())
-}
-
-/// The root's warm pool — `roots/<slug>/pool`. Grove's own, beside the bare and
-/// outside the code dir: a slot is a disposable detached checkout, not one of the
-/// root's checkouts, and the code dir holds nothing but the latter.
+/// The root's warm pool — `roots/<slug>/pool`.
+///
+/// Grove's own, beside the bare and outside the code dir: a slot is a disposable
+/// detached checkout, not one of the root's checkouts, and the code dir holds nothing
+/// but the latter.
 #[must_use]
 pub(crate) fn pool_dir(home: &Path, slug: &str) -> PathBuf {
     root_dir(home, slug).join("pool")
 }
 
-/// The lowest-index free `<pool>/slot-<n>` path — collision-free and stable, so a
-/// crashed-then-retried fill reuses the same name rather than racing ahead.
-fn free_slot(pool: &Path) -> PathBuf {
-    let mut n = 0;
-    loop {
-        let cand = pool.join(format!("slot-{n}"));
-        if !cand.exists() {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testfix::git;
+    use crate::testfix::{self, git};
     use tempfile::TempDir;
 
     /// A home with one cloned root `o/r` (bare + a `main` trunk checkout).
     fn home_with_root(tmp: &TempDir) -> PathBuf {
-        crate::testfix::home_with_root(tmp)
+        testfix::home_with_root(tmp)
     }
 
     /// The root's checkouts — where a promote lands one.
@@ -287,7 +322,7 @@ mod tests {
             "the pool is grove's own, never an entry of the code dir"
         );
         let bare = bare_dir(&home, "o/r");
-        let detached = crate::git::worktree_list(&bare)
+        let detached = git::worktree_list(&bare)
             .unwrap()
             .into_iter()
             .filter(|w| w.path.starts_with(pool(&home)))
@@ -302,7 +337,7 @@ mod tests {
     fn reclaim_gives_a_slot_back_so_a_lowered_target_converges() {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
         assert_eq!(fill(&home, "o/r").unwrap(), 2);
 
         assert_eq!(reclaim(&home, "o/r").unwrap(), 1, "the highest slot goes");
@@ -317,9 +352,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".env"]).unwrap();
-        crate::env::materialize(&home, Some("o/r"), crate::env::Fix::Safe).unwrap();
+        drop(env::materialize(&home, Some("o/r"), env::Fix::Safe).unwrap());
 
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
         // The depth invariant: NO share link in the slot (it would dangle).
         assert!(
             !pool(&home).join("slot-0/.env").exists(),
@@ -328,18 +363,18 @@ mod tests {
     }
 
     /// A slot dir removed out-of-band leaves a `prunable` registration. Without the
-    /// prune-first in `fill`, `free_slot` re-picks that path and the detached-add
-    /// fails ("missing but already registered"), wedging every subsequent fill. The
-    /// fix must prune the ghost and refill cleanly.
+    /// prune-first in `fill`, the lowest-free-index pick re-takes that path and the
+    /// detached-add fails ("missing but already registered"), wedging every
+    /// subsequent fill. The fix must prune the ghost and refill cleanly.
     #[test]
     fn fill_refills_after_a_slot_dir_is_deleted_out_of_band() {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
         let slot = pool(&home).join("slot-0");
         assert!(slot.exists());
 
-        std::fs::remove_dir_all(&slot).unwrap(); // stray `rm -rf`, still registered
+        fs::remove_dir_all(&slot).unwrap(); // stray `rm -rf`, still registered
         assert_eq!(
             worktrees::pool_count(&home, "o/r").unwrap(),
             0,
@@ -373,8 +408,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".env"]).unwrap();
-        crate::env::materialize(&home, Some("o/r"), crate::env::Fix::Safe).unwrap();
-        fill(&home, "o/r").unwrap();
+        drop(env::materialize(&home, Some("o/r"), env::Fix::Safe).unwrap());
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
 
         assert_eq!(
             promote(&home, "o/r", "feat", "feature/x", Some("main")).unwrap(),
@@ -394,7 +429,7 @@ mod tests {
 
         // The branch is attached and the share is materialized at correct depth.
         let bare = bare_dir(&home, "o/r");
-        let on = crate::git::worktree_list(&bare)
+        let on = git::worktree_list(&bare)
             .unwrap()
             .into_iter()
             .find(|w| {
@@ -403,13 +438,10 @@ mod tests {
             .unwrap();
         assert_eq!(on.branch.as_deref(), Some("feature/x"));
         let link = code(&home).join("feat/.env");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../main/.env"));
+        fs::write(roots::trunk_dir(&home, "o/r").join(".env"), "SECRET").unwrap();
         assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            Path::new("../main/.env")
-        );
-        std::fs::write(crate::roots::trunk_dir(&home, "o/r").join(".env"), "SECRET").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&link).unwrap(),
+            fs::read_to_string(&link).unwrap(),
             "SECRET",
             "link resolves"
         );
@@ -421,11 +453,11 @@ mod tests {
 
     /// A dotted worktree name used to be declarable, and with the pool inside the code
     /// dir it destroyed the warm pool: `under_pool` counted the pool DIRECTORY as a
-    /// slot, `next_slot` sorted it ahead of `slot-0`, and promote's `git worktree move`
-    /// carried the whole pool — every slot inside it — into the user's new worktree.
-    /// The pool has moved out of reach, and both gates still hold: the name is refused
-    /// at the API *and* at the hand-edited-manifest path (what the watcher exists to
-    /// serve), and the pool dir is never itself a slot.
+    /// slot, the promote's slot pick sorted it ahead of `slot-0`, and promote's `git
+    /// worktree move` carried the whole pool — every slot inside it — into the user's
+    /// new worktree. The pool has moved out of reach, and both gates still hold: the
+    /// name is refused at the API *and* at the hand-edited-manifest path (what the
+    /// watcher exists to serve), and the pool dir is never itself a slot.
     #[test]
     fn a_dotted_name_is_refused_and_the_pool_dir_is_never_a_slot() {
         let tmp = TempDir::new().unwrap();
@@ -434,14 +466,14 @@ mod tests {
 
         // The API refuses it outright.
         assert!(
-            crate::worktrees::create(&home, "o/r", ".hidden", "feature/x", Some("main")).is_err(),
+            worktrees::create(&home, "o/r", ".hidden", "feature/x", Some("main")).is_err(),
             "`.hidden` is not a declarable worktree name"
         );
 
         // A hand-edited declaration is skipped by the reader, so reconcile never
         // realizes a worktree at `<code>/.hidden`.
-        let doc = std::fs::read_to_string(&mpath).unwrap();
-        std::fs::write(
+        let doc = fs::read_to_string(&mpath).unwrap();
+        fs::write(
             &mpath,
             format!("{doc}\n[roots.\"o/r\".worktrees.\".hidden\"]\nbranch = \"feature/x\"\n"),
         )
@@ -453,10 +485,10 @@ mod tests {
                 .all(|w| w.name != ".hidden"),
             "a dotted name never reaches the reconciler"
         );
-        worktrees::reconcile(&home, "o/r").unwrap();
+        drop(worktrees::reconcile(&home, "o/r").unwrap());
 
-        fill(&home, "o/r").unwrap();
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
+        assert_eq!(fill(&home, "o/r").unwrap(), 2);
         assert_eq!(pool_count_(&home), 2, "two real slots, no phantom");
         assert!(
             !worktrees::under_pool(&home, "o/r", &pool(&home)),
@@ -489,6 +521,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "git's `@{upstream}` revision syntax, not a format argument"
+    )]
     fn promote_of_an_existing_branch_matches_the_cold_path() {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
@@ -499,11 +535,14 @@ mod tests {
             &bare,
             &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
         );
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
 
-        promote(&home, "o/r", "ro", "remote-only", None).unwrap();
+        assert_eq!(
+            promote(&home, "o/r", "ro", "remote-only", None).unwrap(),
+            Promotion::Promoted
+        );
         let upstream = String::from_utf8(
-            crate::git::git_command()
+            git::git_command()
                 .arg("-C")
                 .arg(code(&home).join("ro"))
                 .args(["rev-parse", "--abbrev-ref", "remote-only@{upstream}"])
@@ -533,8 +572,8 @@ mod tests {
         // already checked out in another worktree (git refuses a second checkout).
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
-        crate::worktrees::create(&home, "o/r", "held", "taken", Some("main")).unwrap();
-        fill(&home, "o/r").unwrap();
+        worktrees::create(&home, "o/r", "held", "taken", Some("main")).unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
 
         let err = promote(&home, "o/r", "feat", "taken", Some("main"));
         assert!(err.is_err(), "attach of an in-use branch fails");
@@ -544,7 +583,7 @@ mod tests {
         assert_eq!(pool_count_(&home), 1, "slot not consumed on attach failure");
         let bare = bare_dir(&home, "o/r");
         assert!(
-            crate::git::worktree_list(&bare)
+            git::worktree_list(&bare)
                 .unwrap()
                 .into_iter()
                 .filter(|w| w.path.starts_with(pool(&home)))
@@ -553,7 +592,7 @@ mod tests {
         );
 
         // The name is NOT wedged: a fresh cold create of <feat> still works.
-        crate::worktrees::create(&home, "o/r", "feat", "feature/y", Some("main")).unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/y", Some("main")).unwrap();
         assert!(code(&home).join("feat/README.md").exists());
     }
 
@@ -562,11 +601,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
         manifest::set_pool_size(&manifest_path(&home), "o/r", 2).unwrap();
-        fill(&home, "o/r").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
 
-        let s = status(&home, Some("o/r")).unwrap();
+        let reported = status(&home, Some("o/r")).unwrap();
         assert_eq!(
-            s,
+            reported,
             vec![PoolStatus {
                 slug: "o/r".into(),
                 observed: 1,
@@ -574,16 +613,21 @@ mod tests {
             }]
         );
         // A root with neither target nor slots is omitted.
-        assert!(status(&home, None).unwrap().iter().all(|p| p.slug == "o/r"));
+        assert!(
+            status(&home, None)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.slug == "o/r")
+        );
     }
 
     #[test]
     fn promote_never_clobbers_an_existing_worktree() {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
-        std::fs::write(code(&home).join("feat/UNCOMMITTED"), "work").unwrap();
-        fill(&home, "o/r").unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        fs::write(code(&home).join("feat/UNCOMMITTED"), "work").unwrap();
+        assert_eq!(fill(&home, "o/r").unwrap(), 1);
 
         assert_eq!(
             promote(&home, "o/r", "feat", "other", Some("main")).unwrap(),
@@ -591,7 +635,7 @@ mod tests {
         );
         // The existing worktree and its uncommitted work are untouched; the slot stays.
         assert_eq!(
-            std::fs::read_to_string(code(&home).join("feat/UNCOMMITTED")).unwrap(),
+            fs::read_to_string(code(&home).join("feat/UNCOMMITTED")).unwrap(),
             "work"
         );
         assert_eq!(pool_count_(&home), 1, "slot not consumed on conflict");
@@ -602,7 +646,7 @@ mod tests {
     /// the key (a root declares it by hand, as an operator would).
     fn declare_trunk(home: &Path, branch: &str) {
         let path = manifest_path(home);
-        let toml = std::fs::read_to_string(&path).unwrap();
+        let toml = fs::read_to_string(&path).unwrap();
         let mut out = String::new();
         for line in toml.lines() {
             out.push_str(line);
@@ -613,9 +657,9 @@ mod tests {
                 out.push_str("\"\n");
             }
         }
-        std::fs::write(&path, out).unwrap();
+        fs::write(&path, out).unwrap();
         assert_eq!(
-            crate::roots::trunk(home, "o/r").unwrap().branch,
+            roots::trunk(home, "o/r").unwrap().branch,
             branch,
             "the declaration is the resolved trunk"
         );
@@ -624,10 +668,10 @@ mod tests {
     /// A second branch one commit ahead of `main`, made in the trunk checkout and left
     /// unchecked-out — a tip that is distinguishable from the fixture's `main` tip.
     fn branch_ahead(home: &Path, branch: &str) {
-        let trunk = crate::roots::trunk_dir(home, "o/r");
+        let trunk = roots::trunk_dir(home, "o/r");
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
         git(&trunk, &["switch", "-q", "-c", branch]);
-        std::fs::write(trunk.join("AHEAD"), "ahead").unwrap();
+        fs::write(trunk.join("AHEAD"), "ahead").unwrap();
         git(&trunk, &[&id[..], &["add", "."]].concat());
         git(
             &trunk,
@@ -660,7 +704,7 @@ mod tests {
     fn promote_branches_from_the_trunk_not_a_stale_slot() {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
-        fill(&home, "o/r").unwrap(); // seeded at `main`
+        assert_eq!(fill(&home, "o/r").unwrap(), 1); // seeded at `main`
         branch_ahead(&home, "canary");
         declare_trunk(&home, "canary");
 

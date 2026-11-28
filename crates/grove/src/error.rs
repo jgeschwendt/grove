@@ -3,18 +3,21 @@
 //! Codes are a contract — scripts and the installer branch on them, so the
 //! mapping stays fixed.
 
+use std::error::Error;
 use std::fmt;
 
+/// A CLI failure, each variant a published process exit code.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CliError {
     /// General failure or API error. Exit 1.
     Api(String),
-    /// Requested resource not found. Exit 3.
-    NotFound(String),
-    /// The daemon is unreachable or failed. Exit 4.
-    Daemon(String),
     /// Conflicting state — already exists / in progress. Exit 5.
     Conflict(String),
+    /// The daemon is unreachable or failed. Exit 4.
+    Daemon(String),
+    /// Requested resource not found. Exit 3.
+    NotFound(String),
     /// Health check failed. Exit 6.
     Unhealthy(String),
     /// A mutation reached the daemon and no answer came back: it may or may not have
@@ -24,9 +27,10 @@ pub enum CliError {
 
 impl CliError {
     /// Process exit code for this error.
+    #[inline]
     #[must_use]
-    pub fn exit_code(&self) -> u8 {
-        match self {
+    pub const fn exit_code(&self) -> u8 {
+        match *self {
             Self::Api(_) => 1,
             Self::NotFound(_) => 3,
             Self::Daemon(_) => 4,
@@ -35,21 +39,40 @@ impl CliError {
             Self::Unknown(_) => 7,
         }
     }
-}
 
-impl fmt::Display for CliError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Api(m)
-        | Self::NotFound(m)
-        | Self::Daemon(m)
-        | Self::Conflict(m)
-        | Self::Unhealthy(m)
-        | Self::Unknown(m)) = self;
-        f.write_str(m)
+    /// The message every variant carries.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "the payload is borrowed through `&self`; `ref` is banned by ref_patterns"
+    )]
+    fn message(&self) -> &str {
+        let (Self::Api(message)
+        | Self::NotFound(message)
+        | Self::Daemon(message)
+        | Self::Conflict(message)
+        | Self::Unhealthy(message)
+        | Self::Unknown(message)) = self;
+        message
     }
 }
 
-impl std::error::Error for CliError {}
+impl fmt::Display for CliError {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "`type_id` is std's sealed provided method; it cannot be written here"
+)]
+impl Error for CliError {
+    #[inline]
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
+}
 
 /// Map a categorized `grove_ops::Error` onto the CLI's exit-code taxonomy, carrying
 /// the message through unchanged. This is what makes the offline-ops exit codes
@@ -57,13 +80,14 @@ impl std::error::Error for CliError {}
 /// its code (a not-declared root → `NotFound(3)`, a not-ready/conflict → `Conflict(5)`)
 /// instead of the old blanket `Api(1)`.
 impl From<grove_ops::Error> for CliError {
-    fn from(e: grove_ops::Error) -> Self {
+    #[inline]
+    fn from(error: grove_ops::Error) -> Self {
         use grove_ops::Error::{Conflict, Git, InvalidInput, Io, Network, NotDeclared, NotReady};
-        let msg = e.to_string();
-        match e {
-            NotDeclared(_) => Self::NotFound(msg),
-            NotReady(_) | Conflict(_) => Self::Conflict(msg),
-            InvalidInput(_) | Network(_) | Git(_) | Io(_) => Self::Api(msg),
+        let message = error.to_string();
+        match error {
+            NotDeclared(_) => Self::NotFound(message),
+            NotReady(_) | Conflict(_) => Self::Conflict(message),
+            InvalidInput(_) | Network(_) | Git(_) | Io(_) => Self::Api(message),
         }
     }
 }
@@ -85,36 +109,40 @@ impl From<grove_ops::Error> for CliError {
 /// `grove_ops::Error::NotDeclared` that exit 3 names), and v1 pinned this collapse
 /// with `remove_tree_error_envelope_maps_to_api`.
 impl From<grove_api::ApiError> for CliError {
-    fn from(e: grove_api::ApiError) -> Self {
-        Self::Api(match e.detail() {
-            Some(detail) => format!("{e}: {detail}"),
-            None => e.to_string(),
-        })
+    #[inline]
+    fn from(error: grove_api::ApiError) -> Self {
+        Self::Api(
+            error
+                .detail()
+                .map_or_else(|| error.to_string(), |detail| format!("{error}: {detail}")),
+        )
     }
 }
 
 /// The daemon's own startup failures — a refused bind, a held port — reach the
 /// operator through `grove serve` as a daemon failure (exit 4).
 impl From<grove_daemon::Error> for CliError {
-    fn from(e: grove_daemon::Error) -> Self {
-        Self::Daemon(e.to_string())
+    #[inline]
+    fn from(error: grove_daemon::Error) -> Self {
+        Self::Daemon(error.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CliError;
     use grove_api::{ApiError, ErrorCode};
+
+    use super::CliError;
 
     #[test]
     fn exit_codes_are_stable() {
-        let m = || "x".to_string();
-        assert_eq!(CliError::Api(m()).exit_code(), 1);
-        assert_eq!(CliError::NotFound(m()).exit_code(), 3);
-        assert_eq!(CliError::Daemon(m()).exit_code(), 4);
-        assert_eq!(CliError::Conflict(m()).exit_code(), 5);
-        assert_eq!(CliError::Unhealthy(m()).exit_code(), 6);
-        assert_eq!(CliError::Unknown(m()).exit_code(), 7);
+        let text = || "x".to_owned();
+        assert_eq!(CliError::Api(text()).exit_code(), 1);
+        assert_eq!(CliError::NotFound(text()).exit_code(), 3);
+        assert_eq!(CliError::Daemon(text()).exit_code(), 4);
+        assert_eq!(CliError::Conflict(text()).exit_code(), 5);
+        assert_eq!(CliError::Unhealthy(text()).exit_code(), 6);
+        assert_eq!(CliError::Unknown(text()).exit_code(), 7);
     }
 
     #[test]

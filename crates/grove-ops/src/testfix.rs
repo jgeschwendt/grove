@@ -1,6 +1,7 @@
-//! Shared test fixtures — compiled under `cfg(test)`, or under the `test-util`
-//! feature, which is off by default and enabled by a dependent's
-//! `[dev-dependencies]` only. Nothing here links into the shipped binary.
+//! Shared test fixtures — compiled under `cfg(test)`, or under the `test-util` feature.
+//!
+//! The feature is off by default and enabled by a dependent's `[dev-dependencies]`
+//! only. Nothing here links into the shipped binary.
 //!
 //! Every fixture is built **inside the caller's own `TempDir`**, so ordinary `Drop`
 //! reclaims it when the test ends. Nothing here is held in a `static`: Rust never
@@ -28,24 +29,33 @@
 //! The `src` a home's manifest records lives in that same `TempDir`, so it outlives
 //! every use of the home and dies with it.
 
-#![allow(
+#![expect(
     clippy::missing_panics_doc,
     reason = "a fixture that cannot build its own git state must abort the test that \
               asked for it; a `# Panics` section on each would document nothing else"
 )]
 
+use crate::git::git_command;
+use crate::{pool, roots, worktrees};
+use std::fs::{create_dir_all, write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// The slug every fixture home declares.
 pub const SLUG: &str = "o/r";
 
-/// A one-commit local source repo on `main` at `dir` — the drop-in replacement
-/// for the per-test `git init` + `add` + `commit` helpers.
+/// A one-commit local source repo on `main` at `dir`.
+///
+/// The drop-in replacement for the per-test `git init` + `add` + `commit` helpers.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a fixture that cannot build aborts the test that asked for it"
+)]
+#[inline]
 pub fn fixture_repo(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
+    create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
-    std::fs::write(dir.join("README.md"), "hi").unwrap();
+    write(dir.join("README.md"), "hi").unwrap();
     let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
     git(dir, &[&id[..], &["add", "."]].concat());
     git(dir, &[&id[..], &["commit", "-q", "-m", "init"]].concat());
@@ -56,6 +66,11 @@ pub fn fixture_repo(dir: &Path) {
 /// The source repo lands at `<tmp>/src` and the home at `<tmp>/home`; the manifest
 /// records the former by absolute path, which is why both must share the caller's
 /// scratch rather than one outliving the other.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a fixture that cannot build aborts the test that asked for it"
+)]
+#[inline]
 #[must_use]
 pub fn home_with_root(tmp: &TempDir) -> PathBuf {
     let home = tmp.path().join("home");
@@ -64,59 +79,76 @@ pub fn home_with_root(tmp: &TempDir) -> PathBuf {
     }
     let src = tmp.path().join("src");
     fixture_repo(&src);
-    crate::roots::add(&home, SLUG, src.to_str().unwrap()).unwrap();
+    drop(roots::add(&home, SLUG, src.to_str().unwrap()).unwrap());
     home
 }
 
 /// `home_with_root` plus one user worktree `feat` on `feature/x`.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a fixture that cannot build aborts the test that asked for it"
+)]
+#[inline]
 #[must_use]
 pub fn home_with_root_and_worktree(tmp: &TempDir) -> PathBuf {
     let home = home_with_root(tmp);
-    if !crate::roots::code_dir(&home, SLUG).join("feat").exists() {
-        crate::worktrees::create(&home, SLUG, "feat", "feature/x", Some("main")).unwrap();
+    if !roots::code_dir(&home, SLUG).join("feat").exists() {
+        worktrees::create(&home, SLUG, "feat", "feature/x", Some("main")).unwrap();
     }
     home
 }
 
-/// The directory holding everything grove owns for `slug` under `home` — the bare and
-/// the warm pool. Re-exported for consumers' tests beside [`code_dir`], so a test that
-/// asserts on grove's own state spells the layout once, here.
+/// The directory holding everything grove owns for `slug` under `home`.
+///
+/// The bare and the warm pool. Re-exported for consumers' tests beside [`code_dir`],
+/// so a test that asserts on grove's own state spells the layout once, here.
+#[inline]
 #[must_use]
 pub fn root_dir(home: &Path, slug: &str) -> PathBuf {
-    crate::roots::root_dir(home, slug)
+    roots::root_dir(home, slug)
 }
 
 /// The directory holding `slug`'s checkouts under `home`. Re-exported for consumers'
 /// tests: a test that hand-built `home/code/<slug>` would be a second copy of the
 /// layout.
+#[inline]
 #[must_use]
 pub fn code_dir(home: &Path, slug: &str) -> PathBuf {
-    crate::roots::code_dir(home, slug)
+    roots::code_dir(home, slug)
 }
 
 /// The root's warm pool under `home` — where a `fill` lays `slot-N`. Re-exported so a
 /// consumer's test can mark a slot without spelling the pool's address itself.
+#[inline]
 #[must_use]
 pub fn pool_dir(home: &Path, slug: &str) -> PathBuf {
-    crate::pool::pool_dir(home, slug)
+    pool::pool_dir(home, slug)
 }
 
-/// The on-disk trunk checkout for `slug` under `home` — `<code>/main` for every
-/// fixture, whose source repo is on `main`. Re-exported beside [`root_dir`] for the
-/// same reason: a consumer's test that spelled the trunk directory by hand would be a
-/// second copy of the layout rule, and would go stale the moment a root declares a
-/// different trunk.
+/// The on-disk trunk checkout for `slug` under `home`.
+///
+/// `<code>/main` for every fixture, whose source repo is on `main`. Re-exported beside
+/// [`root_dir`] for the same reason: a consumer's test that spelled the trunk directory
+/// by hand would be a second copy of the layout rule, and would go stale the moment a
+/// root declares a different trunk.
+#[inline]
 #[must_use]
 pub fn trunk_dir(home: &Path, slug: &str) -> PathBuf {
-    crate::roots::trunk_dir(home, slug)
+    roots::trunk_dir(home, slug)
 }
 
+/// Run `git args…` in `cwd`, aborting the test when it fails.
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that cannot build aborts the test that asked for it"
+)]
+#[inline]
 pub fn git(cwd: &Path, args: &[&str]) {
-    // Through the scrubbed runner: a `cargo test` run from inside a git hook
-    // carries GIT_DIR/GIT_INDEX_FILE, which would redirect raw fixture spawns.
-    let ok = crate::git::git_command()
-        // No detached auto-maintenance: its janitor deletes temp files under .git
-        // while another part of the fixture may still be walking it (Linux CI race).
+    // through the scrubbed runner: a `cargo test` run from inside a git hook
+    // carries GIT_DIR/GIT_INDEX_FILE, which would redirect raw fixture spawns
+    let ok = git_command()
+        // no detached auto-maintenance: its janitor deletes temp files under .git
+        // while another part of the fixture may still be walking it (Linux CI race)
         .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(cwd)
@@ -128,6 +160,8 @@ pub fn git(cwd: &Path, args: &[&str]) {
 
 #[cfg(test)]
 mod tests {
+    use super::{SLUG, home_with_root, home_with_root_and_worktree, trunk_dir};
+    use crate::{roots, worktrees};
     use tempfile::TempDir;
 
     /// The fixture contract every consumer test leans on: the home is git-functional
@@ -140,19 +174,19 @@ mod tests {
         {
             let tmp = TempDir::new().unwrap();
             scratch = tmp.path().to_path_buf();
-            let home = super::home_with_root_and_worktree(&tmp);
+            let home = home_with_root_and_worktree(&tmp);
 
-            let feat = crate::worktrees::list(&home, super::SLUG)
+            let feat = worktrees::list(&home, SLUG)
                 .unwrap()
                 .into_iter()
-                .find(|w| w.name == "feat")
+                .find(|worktree| worktree.name == "feat")
                 .expect("feat listed");
             assert!(feat.present && feat.declared, "links point at THIS home");
 
             // git still works here: a new worktree lands under this home.
-            crate::worktrees::create(&home, super::SLUG, "probe", "probe/x", Some("main")).unwrap();
+            worktrees::create(&home, SLUG, "probe", "probe/x", Some("main")).unwrap();
             assert!(
-                crate::roots::code_dir(&home, super::SLUG)
+                roots::code_dir(&home, SLUG)
                     .join("probe/README.md")
                     .exists()
             );
@@ -173,14 +207,12 @@ mod tests {
     #[test]
     fn one_scratch_builds_its_source_once() {
         let tmp = TempDir::new().unwrap();
-        let first = super::home_with_root(&tmp);
-        let trunk = super::trunk_dir(&first, super::SLUG);
+        let first = home_with_root(&tmp);
+        let trunk = trunk_dir(&first, SLUG);
         assert!(trunk.join("README.md").exists());
-        assert_eq!(super::home_with_root_and_worktree(&tmp), first);
+        assert_eq!(home_with_root_and_worktree(&tmp), first);
         assert!(
-            crate::roots::code_dir(&first, super::SLUG)
-                .join("feat")
-                .exists(),
+            roots::code_dir(&first, SLUG).join("feat").exists(),
             "the second call layered onto the first rather than rebuilding it"
         );
     }

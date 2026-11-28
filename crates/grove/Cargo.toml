@@ -1,5 +1,6 @@
 [package]
 name = "grove"
+autotests = false
 categories.workspace = true
 description = "The grove CLI and, as `grove serve`, its daemon: declare git worktrees in manifest.toml and converge them on disk"
 edition.workspace = true
@@ -47,3 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # shipped binary is a drain ladder that never times out.
 grove-ops = { path = "../grove-ops", features = ["test-util"] }
 tempfile = "3"
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

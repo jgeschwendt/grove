@@ -1,22 +1,26 @@
 //! The app: shared state, the router, and the bound-but-not-yet-serving [`Daemon`].
 
+use std::fmt;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
 use grove_ops::clock::Clock;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::time::sleep;
 
 use crate::boot::BootState;
-use crate::config::Config;
+use crate::config::{Config, guard_loopback};
 use crate::engine::{ClonePermits, Deps, RootSet};
 use crate::events::EventBus;
 use crate::lane::Lanes;
 use crate::logs::LogRing;
+use crate::wait::until;
 use crate::watcher::Watcher;
 use crate::{Error, guard, routes, stream};
 
@@ -47,31 +51,46 @@ const NUDGE_DEPTH: usize = 1;
 /// Everything a handler reads. Cheap to clone (a handful of `Arc`s and channel
 /// handles); axum clones it per request.
 #[derive(Clone)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read its fields and the shape is shared across crates"
+)]
 pub struct AppState {
+    /// The lifecycle axis: booting, ready, degraded, stopping.
     pub boot: Arc<BootState>,
+    /// The time source every deadline and uptime reads.
     pub clock: Arc<dyn Clock>,
+    /// The configuration the daemon was bound with.
     pub config: Arc<Config>,
-    /// Per-root serialization. Every git-writing route runs through it.
-    pub lanes: Arc<Lanes>,
-    /// The push channel: engines and the watcher publish, `GET /api/events` and the
-    /// engine set subscribe.
-    pub events: EventBus,
-    /// The log tail `GET /api/events` streams and every snapshot carries. The daemon
-    /// owns the ring; the *process* decides whether to feed it, by installing
-    /// [`LogRing::layer`] on whatever subscriber it sets up (`grove serve` does).
-    pub logs: Arc<LogRing>,
     /// The running engines — `None` until the engine room starts, which is why it is
     /// a `OnceLock` rather than a field: a test that claims the reconcile mailbox
     /// runs a daemon with no engines at all, and `POST /api/doctor` must answer
     /// there too (with no per-root statuses, since nothing is driving a root).
     pub engines: Arc<OnceLock<RootSet>>,
+    /// The push channel: engines and the watcher publish, `GET /api/events` and the
+    /// engine set subscribe.
+    pub events: EventBus,
+    /// Per-root serialization. Every git-writing route runs through it.
+    pub lanes: Arc<Lanes>,
+    /// The log tail `GET /api/events` streams and every snapshot carries. The daemon
+    /// owns the ring; the *process* decides whether to feed it, by installing
+    /// [`LogRing::layer`] on whatever subscriber it sets up (`grove serve` does).
+    pub logs: Arc<LogRing>,
     /// The manifest watcher's trigger.
     pub reconcile: ReconcileNudge,
+    /// The graceful-shutdown signal the shutdown route fires.
     pub shutdown: ShutdownTrigger,
 }
 
 impl AppState {
     /// Fresh state over `config`, and the reconcile mailbox's receiving end.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the one non-test caller is `Daemon::bind_with_logs`; tests build state directly"
+        )
+    )]
     pub(crate) fn new(
         config: Config,
         clock: Arc<dyn Clock>,
@@ -93,6 +112,16 @@ impl AppState {
     }
 }
 
+impl fmt::Debug for AppState {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState")
+            .field("boot", &self.boot)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A handle onto the reconcile mailbox — what `POST /api/roots/reconcile` pokes and
 /// the manifest watcher consumes.
 ///
@@ -108,6 +137,7 @@ pub struct ReconcileNudge {
 impl ReconcileNudge {
     /// Ask for a reconcile pass. Never blocks and never fails the request: a full
     /// mailbox means one is already pending, which is the same answer.
+    #[inline]
     pub fn poke(&self) {
         match self.tx.try_send(()) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
@@ -118,84 +148,60 @@ impl ReconcileNudge {
     }
 }
 
-/// The graceful-shutdown signal, shared between the shutdown route and the accept
-/// loop. A `watch` rather than a `Notify`: it is level-triggered, so a fire that
-/// lands before the accept loop starts waiting is still observed.
+/// The graceful-shutdown signal, shared between the shutdown route and the accept loop.
+///
+/// A `watch` rather than a `Notify`: it is level-triggered, so a fire that lands
+/// before the accept loop starts waiting is still observed.
 #[derive(Clone, Debug)]
 pub struct ShutdownTrigger {
     tx: watch::Sender<bool>,
 }
 
 impl ShutdownTrigger {
+    /// Stop accepting now.
+    ///
+    /// `send_modify`, not `send`: `send` fails — and leaves the value untouched —
+    /// when no receiver exists yet, which is exactly the case where the fire has to
+    /// stick (the shutdown route can answer before the accept loop subscribes).
+    #[inline]
+    pub fn fire(&self) {
+        self.tx.send_modify(|fired| *fired = true);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the one non-test caller is `AppState::new`; tests build a trigger directly"
+        )
+    )]
     fn new() -> Self {
         Self {
             tx: watch::channel(false).0,
         }
     }
 
-    /// Stop accepting now.
-    ///
-    /// `send_replace`, not `send`: `send` fails — and leaves the value untouched —
-    /// when no receiver exists yet, which is exactly the case where the fire has to
-    /// stick (the shutdown route can answer before the accept loop subscribes).
-    pub fn fire(&self) {
-        self.tx.send_replace(true);
-    }
-
     /// Fire after `grace`, off the request's own task so the acknowledgement is
     /// written first.
+    #[inline]
     pub fn schedule(&self, grace: Duration) {
         let trigger = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(grace).await;
+        drop(tokio::spawn(async move {
+            sleep(grace).await;
             trigger.fire();
-        });
+        }));
     }
 
     /// Resolve once [`fire`](Self::fire) has been called (immediately, if it
     /// already has).
+    #[inline]
     pub async fn wait(&self) {
         let mut rx = self.tx.subscribe();
         if *rx.borrow_and_update() {
             return;
         }
-        let _ = rx.changed().await;
+        rx.changed().await.unwrap_or_default();
     }
-}
-
-/// The whole HTTP surface: ten routes, the three guards, and the fallbacks that
-/// keep even a 404 inside the envelope.
-///
-/// Layer order is load-bearing. `Router::layer` wraps outermost-last, so the host
-/// guard runs **first** — a rebound page learns nothing, not even that the daemon is
-/// draining — then readiness, matching v1's `:api` pipeline (`ReadinessPlug` then
-/// `MutationGuard`): a draining server answers 503 rather than spending a
-/// cross-origin verdict on a request it will not serve either way.
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/health", get(routes::health))
-        .route("/api/daemon/version", get(routes::version))
-        .route("/api/daemon/shutdown", post(routes::shutdown))
-        .route("/api/roots/reconcile", post(routes::reconcile))
-        .route("/api/roots/sync", post(routes::sync))
-        .route("/api/roots/remove", post(routes::remove_root))
-        .route("/api/worktrees/remove", post(routes::remove_worktree))
-        .route("/api/doctor", post(routes::doctor))
-        // The read surface. Both answer the same shape; the stream keeps answering.
-        .route("/api/roots", get(stream::roots))
-        .route("/api/events", get(stream::events))
-        .fallback(routes::not_found)
-        .method_not_allowed_fallback(routes::method_not_allowed)
-        .layer(axum::middleware::from_fn(guard::mutation))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            guard::readiness,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.config.bind,
-            guard::host,
-        ))
-        .with_state(state)
 }
 
 /// A daemon holding its listener, before it serves.
@@ -204,10 +210,11 @@ pub fn router(state: AppState) -> Router {
 /// port-0 bind. Readiness comes from the watcher's first roots read; a caller that
 /// claims the mailbox drives it instead, serving a deliberately `booting` or
 /// `degraded` daemon to exercise the gate.
+#[derive(Debug)]
 pub struct Daemon {
-    state: AppState,
     listener: TcpListener,
     nudges: Option<mpsc::Receiver<()>>,
+    state: AppState,
 }
 
 impl Daemon {
@@ -219,6 +226,7 @@ impl Daemon {
     /// starting the watcher would create the home and start reading the manifest,
     /// which a caller that only wanted a bound listener never asked for.
     /// [`serve`](Self::serve) starts it.
+    #[inline]
     pub async fn bind(config: Config, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         let logs = Arc::new(LogRing::new(Arc::clone(&clock), config.log_level));
         Self::bind_with_logs(config, clock, logs).await
@@ -230,12 +238,13 @@ impl Daemon {
     /// subscriber set late captures nothing said early, boot included — so the ring
     /// has to exist before the bind that would otherwise create it. `grove serve`
     /// builds one, layers it onto its subscriber, and hands it here.
+    #[inline]
     pub async fn bind_with_logs(
         config: Config,
         clock: Arc<dyn Clock>,
         logs: Arc<LogRing>,
     ) -> Result<Self, Error> {
-        crate::config::guard_loopback(config.bind)?;
+        guard_loopback(config.bind)?;
         let listener = TcpListener::bind(config.bind).await?;
         let (state, rx) = AppState::new(config, clock, logs);
         Ok(Self {
@@ -246,53 +255,9 @@ impl Daemon {
     }
 
     /// The address actually bound — the real port when `config.bind` asked for 0.
+    #[inline]
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         Ok(self.listener.local_addr()?)
-    }
-
-    /// The shared state: mark ready, mark degraded, trigger a shutdown.
-    #[must_use]
-    pub fn state(&self) -> &AppState {
-        &self.state
-    }
-
-    /// Claim the reconcile mailbox, and with it the engine room.
-    ///
-    /// The watcher is the mailbox's ordinary consumer, so taking it means "I am
-    /// driving convergence, not you": [`serve`](Self::serve) then starts no watcher
-    /// and no engines, and the caller reads raw nudges. That is how the HTTP
-    /// contract suite exercises the routes against a daemon with no moving parts
-    /// behind them.
-    pub fn take_nudges(&mut self) -> Option<mpsc::Receiver<()>> {
-        self.nudges.take()
-    }
-
-    /// Start the engine room: the manifest watcher and the engine set. The watcher's
-    /// first roots read is what moves health off `booting`.
-    ///
-    /// Order matters. The set subscribes to the bus before the watcher can publish
-    /// its boot announcement, so the announcement is not lost to a subscriber that
-    /// was not there yet — belt to the braces of the set's own cold-boot read.
-    fn start_engine_room(&mut self, nudges: mpsc::Receiver<()>) -> Watcher {
-        let deps = Deps {
-            home: self.state.config.home.clone(),
-            lanes: Arc::clone(&self.state.lanes),
-            events: self.state.events.clone(),
-            clock: Arc::clone(&self.state.clock),
-            clones: Arc::new(ClonePermits::new(self.state.config.clone_limit)),
-        };
-        let set = RootSet::start(deps);
-        // Infallible: `bind` just built this `OnceLock` and nothing else can reach
-        // it before `serve`.
-        let _ = self.state.engines.set(set);
-        Watcher::start(
-            self.state.config.home.clone(),
-            Arc::clone(&self.state.boot),
-            Arc::clone(&self.state.clock),
-            self.state.events.clone(),
-            nudges,
-            self.state.config.fs_watch,
-        )
     }
 
     /// Serve until the shutdown trigger fires, then drain — **under a deadline**.
@@ -314,6 +279,11 @@ impl Daemon {
     /// and an abandoned clone is re-derived from disk on the next boot.
     ///
     /// [`Lanes::quiesced`]: crate::lane::Lanes::quiesced
+    #[expect(
+        clippy::integer_division_remainder_used,
+        reason = "tracing's field macros expand to a `%` this code never writes"
+    )]
+    #[inline]
     pub async fn serve(mut self) -> Result<(), Error> {
         let watcher = self
             .nudges
@@ -332,7 +302,7 @@ impl Daemon {
             let (shutdown, clock) = (shutdown.clone(), Arc::clone(&clock));
             async move {
                 shutdown.wait().await;
-                crate::wait::until(clock.deadline(budget), &*clock).await;
+                until(clock.deadline(budget), &*clock).await;
             }
         };
         tokio::pin!(expired);
@@ -385,9 +355,86 @@ impl Daemon {
             );
         }
 
-        result.transpose()?;
+        result.unwrap_or(Ok(()))?;
         Ok(())
     }
+
+    /// Start the engine room: the manifest watcher and the engine set. The watcher's
+    /// first roots read is what moves health off `booting`.
+    ///
+    /// Order matters. The set subscribes to the bus before the watcher can publish
+    /// its boot announcement, so the announcement is not lost to a subscriber that
+    /// was not there yet — belt to the braces of the set's own cold-boot read.
+    fn start_engine_room(&self, nudges: mpsc::Receiver<()>) -> Watcher {
+        let deps = Deps {
+            home: self.state.config.home.clone(),
+            lanes: Arc::clone(&self.state.lanes),
+            events: self.state.events.clone(),
+            clock: Arc::clone(&self.state.clock),
+            clones: Arc::new(ClonePermits::new(self.state.config.clone_limit)),
+        };
+        let set = RootSet::start(deps);
+        // infallible: `bind` just built this `OnceLock` and nothing else can reach
+        // it before `serve`
+        self.state.engines.set(set).unwrap_or_default();
+        Watcher::start(
+            self.state.config.home.clone(),
+            Arc::clone(&self.state.boot),
+            Arc::clone(&self.state.clock),
+            self.state.events.clone(),
+            nudges,
+            self.state.config.fs_watch,
+        )
+    }
+
+    /// The shared state: mark ready, mark degraded, trigger a shutdown.
+    #[inline]
+    #[must_use]
+    pub const fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Claim the reconcile mailbox, and with it the engine room.
+    ///
+    /// The watcher is the mailbox's ordinary consumer, so taking it means "I am
+    /// driving convergence, not you": [`serve`](Self::serve) then starts no watcher
+    /// and no engines, and the caller reads raw nudges. That is how the HTTP
+    /// contract suite exercises the routes against a daemon with no moving parts
+    /// behind them.
+    #[inline]
+    pub const fn take_nudges(&mut self) -> Option<mpsc::Receiver<()>> {
+        self.nudges.take()
+    }
+}
+
+/// The whole HTTP surface: ten routes, the three guards, and the fallbacks that
+/// keep even a 404 inside the envelope.
+///
+/// Layer order is load-bearing. `Router::layer` wraps outermost-last, so the host
+/// guard runs **first** — a rebound page learns nothing, not even that the daemon is
+/// draining — then readiness, matching v1's `:api` pipeline (`ReadinessPlug` then
+/// `MutationGuard`): a draining server answers 503 rather than spending a
+/// cross-origin verdict on a request it will not serve either way.
+#[inline]
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/health", get(routes::health))
+        .route("/api/daemon/version", get(routes::version))
+        .route("/api/daemon/shutdown", post(routes::shutdown))
+        .route("/api/roots/reconcile", post(routes::reconcile))
+        .route("/api/roots/sync", post(routes::sync))
+        .route("/api/roots/remove", post(routes::remove_root))
+        .route("/api/worktrees/remove", post(routes::remove_worktree))
+        .route("/api/doctor", post(routes::doctor))
+        // the read surface: both answer the same shape; the stream keeps answering
+        .route("/api/roots", get(stream::roots))
+        .route("/api/events", get(stream::events))
+        .fallback(routes::not_found)
+        .method_not_allowed_fallback(routes::method_not_allowed)
+        .layer(from_fn(guard::mutation))
+        .layer(from_fn_with_state(state.clone(), guard::readiness))
+        .layer(from_fn_with_state(state.config.bind, guard::host))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -399,6 +446,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
+    use tokio::time::timeout;
 
     /// A config over a home nothing else can be looking at.
     ///
@@ -416,7 +464,7 @@ mod tests {
     async fn a_shutdown_fired_before_the_wait_is_still_observed() {
         let trigger = ShutdownTrigger::new();
         trigger.fire();
-        tokio::time::timeout(Duration::from_secs(1), trigger.wait())
+        timeout(Duration::from_secs(1), trigger.wait())
             .await
             .expect("an already-fired trigger resolves immediately");
     }
@@ -425,7 +473,7 @@ mod tests {
     async fn a_scheduled_shutdown_fires_after_its_grace() {
         let trigger = ShutdownTrigger::new();
         trigger.schedule(Duration::from_millis(10));
-        tokio::time::timeout(Duration::from_secs(1), trigger.wait())
+        timeout(Duration::from_secs(1), trigger.wait())
             .await
             .expect("the scheduled fire arrives");
     }

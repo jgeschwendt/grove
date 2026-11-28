@@ -10,77 +10,96 @@
 //! crate). Internals stay on `anyhow` for context building; conversion happens at each
 //! public-function boundary via the `map_err` constructors below.
 
+use std::result;
+
 use thiserror::Error;
 
 /// A categorized grove-ops failure. The variant is the category; the `String` is the
 /// preserved, already-formatted message.
 #[derive(Debug, Error)]
+#[expect(
+    clippy::error_impl_error,
+    reason = "the crate's one error type, named `Error` by every consumer"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers classify every category with a total match"
+)]
 pub enum Error {
+    /// Already-exists / in-progress / would-clobber.
+    #[error("{0}")]
+    Conflict(String),
+    /// A `git` subprocess failure.
+    #[error("{0}")]
+    Git(String),
+    /// Bad or missing caller input (malformed slug/name, missing param, unknown op).
+    #[error("{0}")]
+    InvalidInput(String),
+    /// Filesystem / IO / TOML read-write / serialization failure.
+    #[error("{0}")]
+    Io(String),
+    /// Remote / network / fetch failure.
+    #[error("{0}")]
+    Network(String),
     /// A root/slug not present in the manifest — nothing declared to act on.
     #[error("{0}")]
     NotDeclared(String),
     /// Declared but not yet realized/ready on disk (a missing bare or trunk).
     #[error("{0}")]
     NotReady(String),
-    /// Bad or missing caller input (malformed slug/name, missing param, unknown op).
-    #[error("{0}")]
-    InvalidInput(String),
-    /// Already-exists / in-progress / would-clobber.
-    #[error("{0}")]
-    Conflict(String),
-    /// Remote / network / fetch failure.
-    #[error("{0}")]
-    Network(String),
-    /// A `git` subprocess failure.
-    #[error("{0}")]
-    Git(String),
-    /// Filesystem / IO / TOML read-write / serialization failure.
-    #[error("{0}")]
-    Io(String),
 }
 
 /// A grove-ops result whose error carries a category + wire code.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;
 
-impl Error {
-    /// The stable `snake_case` wire code for this category — the error envelope's
-    /// `code` field, read by the daemon's engine to tell terminal from transient.
-    // ※ wire-error-codes
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Error::NotDeclared(_) => "not_declared",
-            Error::NotReady(_) => "not_ready",
-            Error::InvalidInput(_) => "invalid_input",
-            Error::Conflict(_) => "conflict",
-            Error::Network(_) => "network",
-            Error::Git(_) => "git",
-            Error::Io(_) => "io",
-        }
-    }
-}
-
-/// Category constructors from an internal `anyhow::Error`: format the full chain
-/// (`{:#}`) into the variant, preserving the exact text the pre-typed `{e:#}` boundary
-/// emitted. Used as `.map_err(Error::git)` at each public-function seam. (The
-/// not-declared / not-ready / conflict categories are set inline at their detection
-/// sites, where the message is a literal, so they need no `anyhow` constructor here.)
-#[allow(
+#[expect(
     clippy::needless_pass_by_value,
     reason = "used point-free as `.map_err(Error::git)`; map_err hands over an owned error"
 )]
 impl Error {
-    pub(crate) fn git(e: anyhow::Error) -> Self {
-        Self::Git(format!("{e:#}"))
+    /// The stable `snake_case` wire code for this category — the error envelope's
+    /// `code` field, read by the daemon's engine to tell terminal from transient.
+    // ※ wire-error-codes
+    #[inline]
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match *self {
+            Self::Conflict(_) => "conflict",
+            Self::Git(_) => "git",
+            Self::InvalidInput(_) => "invalid_input",
+            Self::Io(_) => "io",
+            Self::Network(_) => "network",
+            Self::NotDeclared(_) => "not_declared",
+            Self::NotReady(_) => "not_ready",
+        }
     }
-    pub(crate) fn io(e: anyhow::Error) -> Self {
-        Self::Io(format!("{e:#}"))
+
+    /// Category constructor from an internal `anyhow::Error`: format the full chain
+    /// (`{:#}`) into the variant, preserving the exact text the pre-typed `{e:#}` boundary
+    /// emitted. Used as `.map_err(Error::git)` at each public-function seam. (The
+    /// not-declared / not-ready / conflict categories are set inline at their detection
+    /// sites, where the message is a literal, so they need no `anyhow` constructor here.)
+    pub(crate) fn git(err: anyhow::Error) -> Self {
+        Self::Git(format!("{err:#}"))
     }
-    pub(crate) fn invalid_input(e: anyhow::Error) -> Self {
-        Self::InvalidInput(format!("{e:#}"))
+
+    /// The `invalid_input` category constructor; see [`Error::git`].
+    pub(crate) fn invalid_input(err: anyhow::Error) -> Self {
+        Self::InvalidInput(format!("{err:#}"))
     }
-    pub(crate) fn network(e: anyhow::Error) -> Self {
-        Self::Network(format!("{e:#}"))
+
+    /// The `io` category constructor; see [`Error::git`].
+    pub(crate) fn io(err: anyhow::Error) -> Self {
+        Self::Io(format!("{err:#}"))
+    }
+
+    /// The `network` category constructor; see [`Error::git`].
+    #[expect(
+        clippy::single_call_fn,
+        reason = "a `.map_err` callback, spelled point-free"
+    )]
+    pub(crate) fn network(err: anyhow::Error) -> Self {
+        Self::Network(format!("{err:#}"))
     }
 }
 
@@ -90,14 +109,14 @@ mod tests {
 
     #[test]
     fn code_is_stable_snake_case_per_variant() {
-        let m = || "x".to_string();
-        assert_eq!(Error::NotDeclared(m()).code(), "not_declared");
-        assert_eq!(Error::NotReady(m()).code(), "not_ready");
-        assert_eq!(Error::InvalidInput(m()).code(), "invalid_input");
-        assert_eq!(Error::Conflict(m()).code(), "conflict");
-        assert_eq!(Error::Network(m()).code(), "network");
-        assert_eq!(Error::Git(m()).code(), "git");
-        assert_eq!(Error::Io(m()).code(), "io");
+        let msg = || "x".to_owned();
+        assert_eq!(Error::NotDeclared(msg()).code(), "not_declared");
+        assert_eq!(Error::NotReady(msg()).code(), "not_ready");
+        assert_eq!(Error::InvalidInput(msg()).code(), "invalid_input");
+        assert_eq!(Error::Conflict(msg()).code(), "conflict");
+        assert_eq!(Error::Network(msg()).code(), "network");
+        assert_eq!(Error::Git(msg()).code(), "git");
+        assert_eq!(Error::Io(msg()).code(), "io");
     }
 
     #[test]
@@ -110,8 +129,8 @@ mod tests {
 
     #[test]
     fn anyhow_constructors_preserve_the_formatted_chain() {
-        let e = anyhow::anyhow!("root cause").context("outer");
+        let err = anyhow::anyhow!("root cause").context("outer");
         // `{e:#}` joins the chain — the same text the pre-typed boundary produced.
-        assert_eq!(Error::git(e).to_string(), "outer: root cause");
+        assert_eq!(Error::git(err).to_string(), "outer: root cause");
     }
 }

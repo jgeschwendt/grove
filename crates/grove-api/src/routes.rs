@@ -42,32 +42,63 @@ use crate::vocab::wire_enum;
 /// client compares it against the home it was pointed at (see `grove`'s
 /// `ApiClient::reachable`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct HealthData {
+    /// Readiness.
     pub status: HealthStatus,
+    /// The version the daemon runs.
     pub version: String,
+    /// The home the daemon realizes.
     pub home: String,
 }
 
-/// The one status a *successful* health response can report. Every other boot state
-/// answers 503 with an error envelope carrying a [`crate::BootStatus`] in
-/// `error.data`, so "health said 200 but wasn't ready" is unrepresentable.
+/// The one status a *successful* health response can report.
+///
+/// Every other boot state answers 503 with an error envelope carrying a
+/// [`crate::BootStatus`] in `error.data`, so "health said 200 but wasn't ready" is
+/// unrepresentable.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(clippy::exhaustive_enums, reason = "consumers match its one member")]
 #[serde(rename_all = "lowercase")]
 pub enum HealthStatus {
+    /// Serving.
     Ready,
 }
 
 /// `GET /api/daemon/version` — the version plus how long this process has served.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct VersionData {
+    /// The version the daemon runs.
     pub version: String,
+    /// Milliseconds since the process started.
     pub uptime_ms: u64,
 }
 
-/// `POST /api/daemon/shutdown` — the drain acknowledgement. Whitelisted past the
-/// readiness gate, so it answers while already draining.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// `POST /api/daemon/shutdown` — the drain acknowledgement.
+///
+/// Whitelisted past the readiness gate, so it answers while already draining.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read the field directly"
+)]
 pub struct ShutdownData {
+    /// Always `true`: the drain has begun.
     pub stopping: bool,
 }
 
@@ -76,24 +107,33 @@ impl ShutdownData {
     pub const STOPPING: Self = Self { stopping: true };
 }
 
-/// `POST /api/roots/reconcile` — a fire-and-forget nudge; the acknowledgement says
-/// the work was *scheduled*, never that it finished.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// `POST /api/roots/reconcile` — a fire-and-forget nudge.
+///
+/// The acknowledgement says the work was *scheduled*, never that it finished.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read the field directly"
+)]
 pub struct ReconcileData {
+    /// The acknowledgement.
     pub reconcile: ReconcileAck,
 }
 
 impl ReconcileData {
+    /// The only body this route emits: `{"reconcile": "scheduled"}`.
     pub const SCHEDULED: Self = Self {
         reconcile: ReconcileAck::Scheduled,
     };
 }
 
 wire_enum! {
-    /// The nudge acknowledgement's one value. An enum rather than a `String` for the
-    /// same reason as [`HealthStatus`]: the route has exactly one thing to say — and
-    /// through [`wire_enum`], so that one thing is pinned in
-    /// `contracts/wire-vocab.json` rather than living only in a Rust literal.
+    /// The nudge acknowledgement's one value.
+    ///
+    /// An enum rather than a `String` for the same reason as [`HealthStatus`]: the
+    /// route has exactly one thing to say — and through [`wire_enum`], so that one thing
+    /// is pinned in `contracts/wire-vocab.json` rather than living only in a Rust
+    /// literal.
     pub enum ReconcileAck {
         /// Convergence was queued. Never "converged".
         Scheduled => "scheduled",
@@ -106,7 +146,12 @@ wire_enum! {
 /// A body-carrying POST for the reason every other slug-naming route is one: slugs
 /// contain `/`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct SyncRequest {
+    /// The root to sync.
     pub slug: String,
 }
 
@@ -118,8 +163,13 @@ pub struct SyncRequest {
 /// `GET /api/events`, and the `syncing`/`sync_note` fields of every [`Snapshot`]
 /// afterwards. A route that waited for the fetch would be a second realizer's worth
 /// of latency in front of a level-triggered fact already published twice.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read the field directly"
+)]
 pub struct SyncData {
+    /// The acknowledgement.
     pub sync: SyncAck,
 }
 
@@ -150,28 +200,58 @@ wire_enum! {
 /// unpushed branches and a stash in its bare, and code-dir entries that are no
 /// worktree of it; a find is a `conflict` rather than a deletion.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RemoveRootRequest {
+    /// The root to remove.
     pub slug: String,
+    /// Skip the survey and delete regardless.
     #[serde(default)]
     pub force: bool,
 }
 
 /// The removed slug, echoed back.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RemoveRootData {
+    /// The slug that was removed.
     pub removed: String,
 }
 
 /// `POST /api/worktrees/remove` — remove one worktree of one root.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RemoveWorktreeRequest {
+    /// The root the worktree belongs to.
     pub slug: String,
+    /// The worktree to remove.
     pub name: String,
 }
 
 /// The removed worktree *name* (not the slug), echoed back.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RemoveWorktreeData {
+    /// The worktree name that was removed.
     pub removed: String,
 }
 
@@ -183,12 +263,23 @@ pub struct RemoveWorktreeData {
 /// valid whole-home fix-nothing run. Which is why an unknown field is refused: every
 /// field defaulting, `{"dry-run":true}` would otherwise decode as a real converge.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorRequest {
+    /// One root, or every root when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
+    /// Diagnose only.
     #[serde(default)]
     pub dry_run: bool,
+    /// Converge what the diagnosis found.
     #[serde(default)]
     pub fix: bool,
 }
@@ -199,10 +290,21 @@ pub struct DoctorRequest {
 /// Every field but `report` defaults to empty because an older or offline producer
 /// may omit it; `report` does not — a doctor answer with no report is not an answer.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct DoctorData {
+    /// The share convergence report.
     pub report: Vec<ShareOutcome>,
+    /// Per-root pool levels.
     #[serde(default)]
     pub pools: Vec<PoolStatus>,
+    /// Per-root engine statuses.
     #[serde(default)]
     pub statuses: Vec<RootStatusEntry>,
     /// The plumbing pass: manifest validity, bare/trunk presence, declared
@@ -214,8 +316,18 @@ pub struct DoctorData {
 
 /// One root's engine status inside [`DoctorData::statuses`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RootStatusEntry {
+    /// The root.
     pub slug: String,
+    /// Its engine status.
     pub status: RootStatus,
     /// Why the root is `degraded` — see [`RootView::error`], which carries the same
     /// text for the same reason.
@@ -230,7 +342,16 @@ pub struct RootStatusEntry {
 /// first event arrives, and a UI polling the route must render the same thing — two
 /// shapes would be two decoders and two chances to disagree about what a root is.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct Snapshot {
+    /// Every declared root.
     pub roots: Vec<RootView>,
     /// The daemon's log ring, oldest first. Bounded (500 lines) and cheap to carry;
     /// a viewer that opened after the daemon started still sees what it missed.
@@ -238,11 +359,23 @@ pub struct Snapshot {
     pub logs: Vec<LogLine>,
 }
 
-/// One root, as a dashboard draws it — the data v1's `LiveView` island assembled from
-/// one `worktree.list` call plus two in-memory engine reads.
+/// One root, as a dashboard draws it.
+///
+/// The data v1's `LiveView` island assembled from one `worktree.list` call plus two
+/// in-memory engine reads.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct RootView {
+    /// The root's slug.
     pub slug: String,
+    /// Its remote.
     pub url: String,
     /// The engine's cached status. `unavailable` when this root's reads could not be
     /// completed — the row is then structurally present but its git-derived fields
@@ -265,6 +398,7 @@ pub struct RootView {
     /// and re-earns the text on its next reconcile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The warm-slot pool.
     pub pool: PoolView,
     /// A sync is pending or in flight.
     pub syncing: bool,
@@ -301,13 +435,20 @@ pub struct RootView {
     /// The trunk's own git drift, or `None` when it is not on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trunk_status: Option<Status>,
+    /// The root's worktrees.
     pub worktrees: Vec<WorktreeView>,
 }
 
 /// A root's warm-slot pool: what is on disk against what is declared.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct PoolView {
+    /// Warm slots on disk.
     pub observed: usize,
+    /// Warm slots declared.
     pub target: u32,
 }
 
@@ -318,9 +459,20 @@ pub struct PoolView {
 /// `worktree` check reports as a `mismatch` — which is why both travel rather than
 /// one resolved answer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct WorktreeView {
+    /// The worktree's name.
     pub name: String,
+    /// The branch the manifest declares.
     pub branch: String,
+    /// The branch it forks from, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// Recorded in the manifest.
@@ -329,6 +481,7 @@ pub struct WorktreeView {
     pub present: bool,
     /// The absolute path of the checkout.
     pub path: String,
+    /// The checkout's git drift, when it is on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
 }
@@ -484,17 +637,18 @@ mod tests {
         let explicit: DoctorRequest =
             serde_json::from_str(r#"{"slug":null,"dry_run":true,"fix":false}"#).unwrap();
         assert!(explicit.slug.is_none() && explicit.dry_run);
-        assert!(serde_json::from_str::<DoctorRequest>(r#"{"dry-run":true}"#).is_err());
+        let unknown = serde_json::from_str::<DoctorRequest>(r#"{"dry-run":true}"#).unwrap_err();
+        assert!(unknown.is_data(), "{unknown}");
     }
 
     /// Slugs contain `/`, which is why every one of these routes is a body-carrying
     /// POST rather than a path parameter.
     #[test]
     fn a_slug_travels_in_the_body() {
-        let req: RemoveRootRequest = serde_json::from_str(r#"{"slug":"o/r"}"#).unwrap();
-        assert_eq!(req.slug, "o/r");
-        let req: SyncRequest = serde_json::from_str(r#"{"slug":"o/r"}"#).unwrap();
-        assert_eq!(req.slug, "o/r");
+        let remove: RemoveRootRequest = serde_json::from_str(r#"{"slug":"o/r"}"#).unwrap();
+        assert_eq!(remove.slug, "o/r");
+        let sync: SyncRequest = serde_json::from_str(r#"{"slug":"o/r"}"#).unwrap();
+        assert_eq!(sync.slug, "o/r");
     }
 
     /// The two accept-only acks are spelled apart on purpose — `scheduled` is the
@@ -507,7 +661,10 @@ mod tests {
             serde_json::from_str::<SyncData>(r#"{"sync":"accepted"}"#).unwrap(),
             SyncData::ACCEPTED
         );
-        assert!(serde_json::from_str::<SyncData>(r#"{"sync":"scheduled"}"#).is_err());
-        assert!(serde_json::from_str::<ReconcileData>(r#"{"reconcile":"accepted"}"#).is_err());
+        let sync = serde_json::from_str::<SyncData>(r#"{"sync":"scheduled"}"#).unwrap_err();
+        assert!(sync.is_data(), "{sync}");
+        let reconcile =
+            serde_json::from_str::<ReconcileData>(r#"{"reconcile":"accepted"}"#).unwrap_err();
+        assert!(reconcile.is_data(), "{reconcile}");
     }
 }

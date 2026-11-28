@@ -47,15 +47,18 @@ use grove_api::events::{LogField, LogLevel, LogLine};
 use grove_api::routes::{PoolView, RootView, Snapshot, WorktreeView};
 use grove_api::{Event, RootStatus, SyncNote};
 use grove_ops::git;
-use grove_ops::worktrees::WorktreeStatus;
+use grove_ops::manifest::Root;
+use grove_ops::pool;
+use grove_ops::roots as ops_roots;
+use grove_ops::worktrees::{self, WorktreeStatus};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::spawn_blocking;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 
 use crate::app::AppState;
-use crate::engine::Engine;
 use crate::lane::Priority;
-use crate::reply::Reply;
+use crate::reply::{Reply, scrub};
 use crate::wait;
 
 /// How long a connection may sit silent before a comment frame proves it is alive.
@@ -68,6 +71,7 @@ use crate::wait;
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// How long one root's git reads have to answer while a snapshot is assembled.
+///
 /// v1's dashboard fan-out budget. A root that misses it — or whose read the lane shed
 /// outright — is reported `unavailable` rather than delaying every other root's row,
 /// and the job it abandoned is dropped at the head of the lane rather than run.
@@ -79,28 +83,23 @@ pub const SNAPSHOT_BUDGET: Duration = Duration::from_secs(3);
 /// producer is a task with a channel rather than a stream that borrows the bus.
 const STREAM_DEPTH: usize = 64;
 
-/// `GET /api/events` — the push channel: a snapshot, then everything as it happens.
-pub async fn events(State(state): State<AppState>) -> Sse<impl Stream<Item = SseResult>> {
-    // Subscribed before the snapshot is read — see the module doc.
-    let bus = state.events.subscribe();
-    let logs = state.logs.subscribe();
-    let (tx, rx) = mpsc::channel(STREAM_DEPTH);
-    tokio::spawn(pump(state, bus, logs, tx));
-    Sse::new(ReceiverStream::new(rx).map(Frame::into_sse))
-}
-
-/// `GET /api/roots` — the same snapshot, once, for a caller that is not streaming.
-pub async fn roots(State(state): State<AppState>) -> Reply<Snapshot> {
-    Reply::ok(snapshot(&state).await)
-}
+/// A frame, or the error type axum's `Sse` insists on.
+type SseResult = Result<SseEvent, Infallible>;
 
 /// One thing to write down the socket.
 ///
 /// The producer speaks in these rather than in `axum`'s opaque SSE type so its own
 /// tests can read what it produced — an `sse::Event` can be built and sent and never
 /// inspected again.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a connection writes an event or a beat; a third kind would be a wire change"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Frame {
+    /// A comment line. Keeps the socket and every proxy on it alive without a client
+    /// having to filter a synthetic event out of its own handler.
+    Beat,
     /// A typed event: `event:` is its tag, `data:` its JSON.
     ///
     /// The tag is redundant with the payload's own `event` field, deliberately — a
@@ -108,22 +107,40 @@ pub enum Frame {
     /// using `onmessage` reads the latter, and neither should have to know about the
     /// other.
     Event(Event),
-    /// A comment line. Keeps the socket and every proxy on it alive without a client
-    /// having to filter a synthetic event out of its own handler.
-    Beat,
+}
+
+/// Everything a row reads out of the running engine, as one value: what the two
+/// in-memory reads below answer.
+struct EngineState {
+    /// Why the root is `degraded`; see [`grove_api::routes::RootView::error`].
+    error: Option<String>,
+    status: RootStatus,
+    sync_note: Option<SyncNote>,
+    syncing: bool,
+}
+
+/// What one root's git reads produce, in one lane job.
+struct Reads {
+    pool: PoolView,
+    trunk_status: Option<git::Status>,
+    worktrees: Vec<WorktreeStatus>,
 }
 
 impl Frame {
     /// Render for the wire. Infallible: these types always serialize, and a
     /// connection is not the place to discover otherwise, so the impossible case
     /// becomes a comment rather than a torn-down stream.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the `map` callback of the one stream `events` builds"
+    )]
     fn into_sse(self) -> SseResult {
         Ok(match self {
             Self::Beat => SseEvent::default().comment("beat"),
             Self::Event(event) => match wire(&event) {
                 Ok(data) => SseEvent::default().event(event.name()).data(data),
-                Err(e) => {
-                    tracing::error!(error = %e, "an event would not serialize");
+                Err(error) => {
+                    tracing::error!(error = %error, "an event would not serialize");
                     SseEvent::default().comment("unserializable")
                 }
             },
@@ -131,17 +148,37 @@ impl Frame {
     }
 }
 
+/// `GET /api/events` — the push channel: a snapshot, then everything as it happens.
+#[inline]
+pub async fn events(State(state): State<AppState>) -> Sse<impl Stream<Item = SseResult>> {
+    // Subscribed before the snapshot is read — see the module doc.
+    let bus = state.events.subscribe();
+    let logs = state.logs.subscribe();
+    let (tx, rx) = mpsc::channel(STREAM_DEPTH);
+    // detached: the producer ends itself on a failed send or the drain
+    let _producer = tokio::spawn(pump(state, bus, logs, tx));
+    Sse::new(ReceiverStream::new(rx).map(Frame::into_sse))
+}
+
+/// `GET /api/roots` — the same snapshot, once, for a caller that is not streaming.
+#[inline]
+pub async fn roots(State(state): State<AppState>) -> Reply<Snapshot> {
+    Reply::ok(snapshot(&state).await)
+}
+
 /// An event's `data:` line, every string scrubbed on its way out — the stream's half
 /// of what [`crate::reply`] does for every enveloped body, so neither serving path
 /// leans on each field that might quote a clone URL having been redacted at source.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "only the tests call it a second time"
+    )
+)]
 fn wire(event: &Event) -> serde_json::Result<String> {
-    let mut value = serde_json::to_value(event)?;
-    crate::reply::scrub(&mut value);
-    serde_json::to_string(&value)
+    serde_json::to_string(&scrub(serde_json::to_value(event)?))
 }
-
-/// A frame, or the error type axum's `Sse` insists on.
-type SseResult = Result<SseEvent, Infallible>;
 
 /// The per-connection producer.
 ///
@@ -158,6 +195,17 @@ type SseResult = Result<SseEvent, Infallible>;
 /// supposed to end it. (This is only half the guarantee: bytes already handed to
 /// hyper still have to reach a socket nobody is draining, so `Daemon::serve` bounds
 /// the whole drain — see its `drain_budget`.)
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "only the tests call it a second time"
+    )
+)]
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "`tokio::select!` expands to a modulus that picks its start branch"
+)]
 async fn pump(
     state: AppState,
     mut bus: broadcast::Receiver<Event>,
@@ -210,6 +258,10 @@ async fn pump(
 /// The drain arm is the load-bearing half: without it a producer parked on a full
 /// channel (a client that stopped reading) never observes the shutdown it is
 /// supposed to end on.
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "`tokio::select!` expands to a modulus that picks its start branch"
+)]
 async fn send_frame(state: &AppState, tx: &mpsc::Sender<Frame>, frame: Frame) -> bool {
     tokio::select! {
         biased;
@@ -219,6 +271,10 @@ async fn send_frame(state: &AppState, tx: &mpsc::Sender<Frame>, frame: Frame) ->
 }
 
 /// The line that stands in for the ones a lagging connection lost.
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step: it runs only when a log subscriber lags"
+)]
 fn dropped(state: &AppState, missed: u64) -> LogLine {
     LogLine {
         at_ms: state.logs.now_ms(),
@@ -248,21 +304,22 @@ fn dropped(state: &AppState, missed: u64) -> LogLine {
 ///
 /// Roots are read concurrently — each on its own lane, so they do not queue behind
 /// each other — and the rows come back in declared order regardless.
+#[inline]
 pub async fn snapshot(state: &AppState) -> Snapshot {
     let home = state.config.home.clone();
-    let declared = tokio::task::spawn_blocking({
+    let declared = spawn_blocking({
         let home = home.clone();
-        move || grove_ops::roots::list(&home)
+        move || ops_roots::list(&home)
     })
     .await;
     let declared = match declared {
-        Ok(Ok(roots)) => roots,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "reading declared roots failed");
+        Ok(Ok(listed)) => listed,
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "reading declared roots failed");
             Vec::new()
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "reading declared roots panicked");
+        Err(error) => {
+            tracing::warn!(error = %error, "reading declared roots panicked");
             Vec::new()
         }
     };
@@ -272,57 +329,86 @@ pub async fn snapshot(state: &AppState) -> Snapshot {
         let state = state.clone();
         pending.push(tokio::spawn(async move { view(&state, root).await }));
     }
-    let mut roots = Vec::with_capacity(pending.len());
+    let mut rows = Vec::with_capacity(pending.len());
     for handle in pending {
         match handle.await {
-            Ok(view) => roots.push(view),
+            Ok(view) => rows.push(view),
             // A panicked read is one root's row, not the whole snapshot's.
-            Err(e) => tracing::warn!(error = %e, "a snapshot read panicked"),
+            Err(error) => tracing::warn!(error = %error, "a snapshot read panicked"),
         }
     }
 
     Snapshot {
-        roots,
+        roots: rows,
         logs: state.logs.recent(),
     }
 }
 
-/// What one root's git reads produce, in one lane job.
-struct Reads {
-    worktrees: Vec<WorktreeStatus>,
-    pool: PoolView,
-    trunk_status: Option<git::Status>,
-}
-
-async fn view(state: &AppState, root: grove_ops::manifest::Root) -> RootView {
+#[expect(
+    clippy::single_call_fn,
+    reason = "the body of the task `snapshot` spawns once per root"
+)]
+async fn view(state: &AppState, root: Root) -> RootView {
     let (slug, url) = (root.slug, root.url);
     let engine = match state.engines.get() {
         Some(engines) => engines.engine(&slug).await,
         None => None,
     };
-    let state_of = engine_state(engine.as_ref()).await;
+    // The two in-memory engine reads. A root with no engine — the daemon is running
+    // without an engine room, or the set has not caught up with a fresh declaration —
+    // reports `unknown`, which is what "no driver has an opinion yet" means.
+    let state_of = match engine.as_ref() {
+        Some(running) => {
+            let info = running.status_info().await.ok();
+            let sync = running.sync_info().await.ok();
+            EngineState {
+                status: info
+                    .as_ref()
+                    .map_or(RootStatus::Unavailable, |reading| reading.status),
+                error: info.and_then(|reading| reading.error),
+                syncing: sync.is_some_and(|reading| reading.syncing),
+                sync_note: sync.and_then(|reading| reading.note),
+            }
+        }
+        None => EngineState {
+            error: None,
+            status: RootStatus::Unknown,
+            sync_note: None,
+            syncing: false,
+        },
+    };
 
     let deadline = state.clock.deadline(SNAPSHOT_BUDGET);
     let reads = {
         let (home, owned) = (state.config.home.clone(), slug.clone());
         let job = state.lanes.run(&slug, Priority::Read, move || Reads {
-            worktrees: grove_ops::worktrees::list(&home, &owned).unwrap_or_default(),
             pool: PoolView {
-                observed: grove_ops::worktrees::pool_count(&home, &owned).unwrap_or(0),
-                target: grove_ops::pool::size(&home, &owned).unwrap_or(0),
+                observed: worktrees::pool_count(&home, &owned).unwrap_or(0),
+                target: pool::size(&home, &owned).unwrap_or(0),
             },
-            trunk_status: grove_ops::roots::trunk_status(&home, &owned).ok().flatten(),
+            trunk_status: ops_roots::trunk_status(&home, &owned).ok().flatten(),
+            worktrees: worktrees::list(&home, &owned).unwrap_or_default(),
         });
         wait::within(deadline, &*state.clock, job).await
     };
 
-    let code_dir = grove_ops::roots::code_dir(&state.config.home, &slug);
+    let code_dir = ops_roots::code_dir(&state.config.home, &slug);
     // Off the lane like the join above it: a path join reads nothing git owns, and a
     // row must name the root's own directory even while an engine is mid-clone in it.
-    let root_dir = grove_ops::roots::root_dir(&state.config.home, &slug)
+    let root_dir = ops_roots::root_dir(&state.config.home, &slug)
         .display()
         .to_string();
-    let (trunk, trunk_branch) = trunk_view(&state.config.home, &slug);
+    // The trunk a row draws, its path and branch resolved together so the two halves
+    // cannot disagree. A bare with no answer yet never fails `trunk`: `default_branch`
+    // answers `main`; only a git that cannot run, or a manifest that stopped parsing
+    // since `list` read it, lands in the fallback, which draws `<code>/main` on `main`.
+    let (trunk, trunk_branch) = {
+        let (dir, branch) = ops_roots::trunk(&state.config.home, &slug).map_or_else(
+            |_| (code_dir.join("main"), "main".into()),
+            |trunk| (trunk.dir, trunk.branch),
+        );
+        (dir.display().to_string(), branch)
+    };
     match reads {
         Some(Ok(reads)) => RootView {
             slug,
@@ -373,63 +459,11 @@ async fn view(state: &AppState, root: grove_ops::manifest::Root) -> RootView {
     }
 }
 
-/// The trunk a row draws: its absolute path and the branch it checks out, resolved
-/// together so the two halves cannot disagree.
-///
-/// Off the lane, like the [`grove_ops::roots::code_dir`] join beside it: the manifest
-/// read is the same one `roots::list` already did to produce this row, and the bare's
-/// `HEAD` is a ref file rather than a working tree the engine could be mid-clone in.
-///
-/// A root whose bare has no answer yet — declared and unrealized, or mid-clone — never
-/// fails [`grove_ops::roots::trunk`]: [`git::default_branch`] answers it `main`. Only a
-/// git that cannot run at all does, or a manifest that stopped parsing since
-/// `roots::list` read it, and that row draws `<code>/main` on `main`.
-fn trunk_view(home: &Path, slug: &str) -> (String, String) {
-    let (dir, branch) = grove_ops::roots::trunk(home, slug).map_or_else(
-        |_| {
-            (
-                grove_ops::roots::code_dir(home, slug).join("main"),
-                "main".into(),
-            )
-        },
-        |trunk| (trunk.dir, trunk.branch),
-    );
-    (dir.display().to_string(), branch)
-}
-
-/// Everything a row reads out of the running engine, as one value: what the two
-/// in-memory reads below answer.
-struct EngineState {
-    status: RootStatus,
-    /// Why the root is `degraded`; see [`grove_api::routes::RootView::error`].
-    error: Option<String>,
-    syncing: bool,
-    sync_note: Option<SyncNote>,
-}
-
-/// The two in-memory engine reads. A root with no engine — the daemon is running
-/// without an engine room, or the set has not caught up with a fresh declaration —
-/// reports `unknown`, which is what "no driver has an opinion yet" means.
-async fn engine_state(engine: Option<&Engine>) -> EngineState {
-    let Some(engine) = engine else {
-        return EngineState {
-            status: RootStatus::Unknown,
-            error: None,
-            syncing: false,
-            sync_note: None,
-        };
-    };
-    let info = engine.status_info().await.ok();
-    let sync = engine.sync_info().await.ok();
-    EngineState {
-        status: info.as_ref().map_or(RootStatus::Unavailable, |i| i.status),
-        error: info.and_then(|i| i.error),
-        syncing: sync.is_some_and(|sync| sync.syncing),
-        sync_note: sync.and_then(|sync| sync.note),
-    }
-}
-
-fn worktree_view(code_dir: &std::path::Path, wt: WorktreeStatus) -> WorktreeView {
+#[expect(
+    clippy::single_call_fn,
+    reason = "the `map` callback that renders each worktree row"
+)]
+fn worktree_view(code_dir: &Path, wt: WorktreeStatus) -> WorktreeView {
     WorktreeView {
         path: code_dir.join(&wt.name).display().to_string(),
         name: wt.name,
@@ -451,11 +485,13 @@ mod tests {
     use grove_api::events::{Event, LogLevel, LogLine, TaskKind};
     use grove_ops::clock::{Clock, TestClock};
     use grove_ops::roots::{code_dir, manifest_path};
+    use std::fs::write;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
+    use tokio::time::{sleep, timeout};
 
     /// The pump on its own: a bound daemon's state, no engine room, no listener
     /// serving. Everything the producer does is observable through the channel it
@@ -464,12 +500,12 @@ mod tests {
     async fn attach(home: &TempDir) -> (AppState, Arc<TestClock>, mpsc::Receiver<Frame>) {
         let clock = Arc::new(TestClock::new());
         let config = Config::new(home.path(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        let daemon = Daemon::bind(config, Arc::clone(&clock) as Arc<dyn Clock>)
-            .await
-            .unwrap();
+        let shared = Arc::clone(&clock);
+        let seam: Arc<dyn Clock> = shared;
+        let daemon = Daemon::bind(config, seam).await.unwrap();
         let state = daemon.state().clone();
         let (tx, rx) = mpsc::channel(STREAM_DEPTH);
-        tokio::spawn(pump(
+        let _producer = tokio::spawn(pump(
             state.clone(),
             state.events.subscribe(),
             state.logs.subscribe(),
@@ -479,7 +515,7 @@ mod tests {
     }
 
     async fn next(rx: &mut mpsc::Receiver<Frame>) -> Frame {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a frame arrives")
             .expect("the stream is still open")
@@ -493,7 +529,7 @@ mod tests {
     async fn the_first_frame_is_a_snapshot() {
         for (manifest, rows) in [("[roots.\"o/r\"]\nurl = \"https://h/o/r\"\n", 1), ("[", 0)] {
             let home = TempDir::new().unwrap();
-            std::fs::write(manifest_path(home.path()), manifest).unwrap();
+            write(manifest_path(home.path()), manifest).unwrap();
             let (_state, _clock, mut rx) = attach(&home).await;
             let Frame::Event(Event::Snapshot(snapshot)) = next(&mut rx).await else {
                 panic!("expected the snapshot first")
@@ -551,7 +587,7 @@ mod tests {
                         assert!(line.fields[0].value.parse::<u64>().unwrap() > 0);
                         break;
                     }
-                    _ => {}
+                    Frame::Event(_) | Frame::Beat => {}
                 }
             }
         }
@@ -571,7 +607,7 @@ mod tests {
         // Nothing has happened, and nothing will: the only frame that can arrive is
         // the beat, and only once the clock passes the budget.
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            timeout(Duration::from_millis(200), rx.recv())
                 .await
                 .is_err(),
             "a beat before its budget would be chatter"
@@ -644,7 +680,7 @@ mod tests {
             });
         }
         // Long enough for the producer to fill the channel and park on `send`.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
         assert!(!rx.is_closed(), "the producer is still attached");
 
         state.shutdown.fire();
@@ -653,7 +689,7 @@ mod tests {
             if rx.is_closed() {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         panic!("a producer parked on a full channel never observed the drain");
     }
@@ -682,7 +718,7 @@ mod tests {
             state.shutdown.fire();
 
             assert!(
-                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                timeout(Duration::from_secs(5), rx.recv())
                     .await
                     .expect("the producer notices the drain")
                     .is_none(),

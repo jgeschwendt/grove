@@ -1,7 +1,9 @@
-//! `OTel` export for grove-ops. Off unless `GROVE_TELEMETRY` is set **and**
-//! `GROVE_OTLP_TRACES_ENDPOINT` names a collector — there is no default destination,
-//! so opting in never exports repo identity to a host nobody named. When on, an op
-//! runs in a span optionally parented to a W3C `traceparent` its caller supplies.
+//! `OTel` export for grove-ops.
+//!
+//! Off unless `GROVE_TELEMETRY` is set **and** `GROVE_OTLP_TRACES_ENDPOINT` names a
+//! collector — there is no default destination, so opting in never exports repo
+//! identity to a host nobody named. When on, an op runs in a span optionally parented
+//! to a W3C `traceparent` its caller supplies.
 //!
 //! The transport is the blocking one (simple span exporter + reqwest-blocking) this
 //! crate needed when it was a synchronous process of its own. [`redact_url`] and the
@@ -15,43 +17,74 @@
 //! a batch one so an export cannot sit on a runtime thread. See
 //! `docs/architecture.html#telemetry`.
 
+use std::env::var;
+use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use anyhow::Result as AnyResult;
 use opentelemetry::{
-    Context, KeyValue, global,
-    propagation::{Extractor, TextMapPropagator},
-    trace::{SpanKind, Status, TraceContextExt, Tracer},
+    Context, KeyValue, Value, global,
+    propagation::{Extractor, TextMapPropagator as _},
+    trace::{SpanKind, Status, TraceContextExt as _, Tracer as _},
 };
-use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _};
 use opentelemetry_sdk::{Resource, propagation::TraceContextPropagator, trace::SdkTracerProvider};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Provider handle. Flushes + shuts down on drop so a one-shot process exports
 /// its spans before exit. `None` when telemetry is off.
+#[derive(Debug)]
 pub struct Telemetry(Option<SdkTracerProvider>);
 
+struct Traceparent<'header>(&'header str);
+
 impl Drop for Telemetry {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(provider) = &self.0 {
-            let _ = provider.force_flush();
-            let _ = provider.shutdown();
+        if let Some(provider) = self.0.as_ref() {
+            drop(provider.force_flush());
+            drop(provider.shutdown());
         }
     }
 }
 
-/// Initialise `OTel` if `GROVE_TELEMETRY` opts in; otherwise a no-op handle.
-#[must_use]
-pub fn init() -> Telemetry {
-    init_with(|key| std::env::var(key).ok())
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default `get_all` wraps the one value, which is right for a single header"
+)]
+impl Extractor for Traceparent<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        key.eq_ignore_ascii_case("traceparent").then_some(self.0)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        vec!["traceparent"]
+    }
 }
 
-/// [`init`] over an injected environment: edition 2024 makes `set_var` unsafe, and
-/// this workspace forbids unsafe, so the tests reach the opt-in through here.
-fn init_with(var: impl Fn(&str) -> Option<String>) -> Telemetry {
+/// Initialise `OTel` if `GROVE_TELEMETRY` opts in; otherwise a no-op handle.
+#[inline]
+#[must_use]
+pub fn init() -> Telemetry {
+    init_with(|key| var(key).ok())
+}
+
+/// [`init`] over an injected environment.
+///
+/// Edition 2024 makes `set_var` unsafe, and this workspace forbids unsafe, so the
+/// tests reach the opt-in through here.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the tests inject the environment through it"
+    )
+)]
+fn init_with(env: impl Fn(&str) -> Option<String>) -> Telemetry {
     if !matches!(
-        var("GROVE_TELEMETRY").as_deref(),
+        env("GROVE_TELEMETRY").as_deref(),
         Some("1" | "true" | "yes")
     ) {
         return Telemetry(None);
@@ -62,7 +95,7 @@ fn init_with(var: impl Fn(&str) -> Option<String>) -> Telemetry {
     // exporting repo identity somewhere the operator never named. Unset is a
     // no-op handle, not an egress — and so is empty, which otlp would otherwise
     // resolve through OTEL_EXPORTER_OTLP_* to localhost:4318.
-    match var("GROVE_OTLP_TRACES_ENDPOINT")
+    match env("GROVE_OTLP_TRACES_ENDPOINT")
         .filter(|endpoint| !endpoint.is_empty())
         .map(build)
     {
@@ -75,18 +108,22 @@ fn init_with(var: impl Fn(&str) -> Option<String>) -> Telemetry {
     }
 }
 
-fn build(endpoint: String) -> anyhow::Result<SdkTracerProvider> {
+#[expect(
+    clippy::single_call_fn,
+    reason = "the lazy step `init_with` maps over the configured endpoint"
+)]
+fn build(endpoint: String) -> AnyResult<SdkTracerProvider> {
     let exporter = SpanExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .with_endpoint(endpoint)
-        // Bound the blocking export so a slow/hung OTLP endpoint can't stall an op.
+        // bound the blocking export so a slow/hung OTLP endpoint can't stall an op
         .with_timeout(Duration::from_secs(5))
         .build()?;
 
     let provider = SdkTracerProvider::builder()
         // 0.32: builder takes the exporter directly (no Box, no public
-        // SimpleSpanProcessor::new); with_simple_exporter wraps it synchronously.
+        // SimpleSpanProcessor::new); with_simple_exporter wraps it synchronously
         .with_simple_exporter(exporter)
         .with_resource(Resource::builder().with_service_name("grove-ops").build())
         .build();
@@ -94,19 +131,23 @@ fn build(endpoint: String) -> anyhow::Result<SdkTracerProvider> {
     Ok(provider)
 }
 
-/// Run `f` inside a `grove-ops.<op>` span parented to `traceparent` (when present),
-/// marking the span failed if `f` returns `Err` so a failed op doesn't look
-/// successful in the trace. No-op — just calls `f` — when telemetry is off.
-pub fn in_span<T, E: std::fmt::Display>(
+/// Run `op_fn` inside a `grove-ops.<op>` span parented to `traceparent` (when present).
+///
+/// Marks the span failed if `op_fn` returns `Err` so a failed op doesn't look
+/// successful in the trace. No-op — just calls `op_fn` — when telemetry is off.
+#[inline]
+pub fn in_span<T, E: Display, F: FnOnce() -> Result<T, E>>(
     op: &str,
     traceparent: Option<&str>,
-    f: impl FnOnce() -> Result<T, E>,
+    op_fn: F,
 ) -> Result<T, E> {
     if !ENABLED.load(Ordering::Relaxed) {
-        return f();
+        return op_fn();
     }
 
-    let parent = extract_parent(traceparent);
+    let parent = traceparent.map_or_else(Context::new, |header| {
+        TraceContextPropagator::new().extract(&Traceparent(header))
+    });
     let tracer = global::tracer("grove-ops");
     let span = tracer
         .span_builder(format!("grove-ops.{op}"))
@@ -114,20 +155,22 @@ pub fn in_span<T, E: std::fmt::Display>(
         .start_with_context(&tracer, &parent);
 
     let _guard = parent.with_span(span).attach();
-    let result = f();
-    if let Err(e) = &result {
+    let result = op_fn();
+    if let Some(err) = result.as_ref().err() {
         Context::current()
             .span()
-            .set_status(Status::error(e.to_string()));
+            .set_status(Status::error(err.to_string()));
     }
     result
 }
 
-/// Set an attribute on the currently-active `grove-ops` span. No-op when
-/// telemetry is off. High-cardinality values (slugs, URLs) belong here on spans,
-/// never as metric labels. **Redact secrets first** — a clone URL can carry an
+/// Set an attribute on the currently-active `grove-ops` span.
+///
+/// No-op when telemetry is off. High-cardinality values (slugs, URLs) belong here on
+/// spans, never as metric labels. **Redact secrets first** — a clone URL can carry an
 /// embedded token; pass it through [`redact_url`] before setting `grove.url`.
-pub fn set_attr(key: &'static str, value: impl Into<opentelemetry::Value>) {
+#[inline]
+pub fn set_attr<V: Into<Value>>(key: &'static str, value: V) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -136,67 +179,50 @@ pub fn set_attr(key: &'static str, value: impl Into<opentelemetry::Value>) {
         .set_attribute(KeyValue::new(key, value));
 }
 
-/// Strip any `userinfo@` (embedded credentials) from a URL before it becomes a
-/// span attribute or log field. A private-repo clone URL like
-/// `https://x-access-token:SECRET@github.com/o/r.git` — the standard agent-driven
-/// pattern — must never ship its token to the OTLP backend. Returns the URL with
-/// the `user[:pass]@` segment removed; input without a `scheme://authority` shape
-/// (scp-style `git@host:o/r`, which carries no password) is returned unchanged.
+/// Strip any `userinfo@` (embedded credentials) from a URL before it becomes a span
+/// attribute or log field.
+///
+/// A private-repo clone URL like `https://x-access-token:SECRET@github.com/o/r.git` —
+/// the standard agent-driven pattern — must never ship its token to the OTLP backend.
+/// Returns the URL with the `user[:pass]@` segment removed; input without a
+/// `scheme://authority` shape (scp-style `git@host:o/r`, which carries no password) is
+/// returned unchanged.
+#[inline]
 #[must_use]
 pub fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+    let Some((scheme, after)) = url.split_once("://") else {
+        return url.to_owned();
     };
-    let after = &url[scheme_end + 3..];
-    // The authority ends at the first `/`, `?`, or `#` (RFC 3986) — bounding only
-    // at `/` would mis-classify a query/fragment as part of the host.
+    // the authority ends at the first `/`, `?`, or `#` (RFC 3986) — bounding only
+    // at `/` would mis-classify a query/fragment as part of the host
     let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
     let (authority, rest) = after.split_at(authority_end);
     match authority.rsplit_once('@') {
-        Some((_userinfo, host)) => format!("{}://{host}{rest}", &url[..scheme_end]),
-        None => url.to_string(),
-    }
-}
-
-fn extract_parent(traceparent: Option<&str>) -> Context {
-    match traceparent {
-        None => Context::new(),
-        Some(tp) => TraceContextPropagator::new().extract(&Traceparent(tp)),
-    }
-}
-
-struct Traceparent<'a>(&'a str);
-
-impl Extractor for Traceparent<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        if key.eq_ignore_ascii_case("traceparent") {
-            Some(self.0)
-        } else {
-            None
-        }
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        vec!["traceparent"]
+        Some((_userinfo, host)) => format!("{scheme}://{host}{rest}"),
+        None => url.to_owned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::env::var_os;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::mpsc;
+    use std::thread::spawn;
 
-    use opentelemetry::propagation::Extractor;
+    use opentelemetry::propagation::Extractor as _;
 
     use super::{Traceparent, in_span, init, init_with, redact_url, set_attr};
 
-    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    fn env<'pairs>(
+        pairs: &'pairs [(&'pairs str, &'pairs str)],
+    ) -> impl Fn(&str) -> Option<String> + 'pairs {
         move |key| {
             pairs
                 .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| (*v).to_string())
+                .find(|pair| pair.0 == key)
+                .map(|pair| pair.1.to_owned())
         }
     }
 
@@ -205,7 +231,7 @@ mod tests {
     #[test]
     fn exports_spans_only_to_a_named_collector() {
         // off unless the operator's own shell opted in
-        assert!(init().0.is_none() | std::env::var_os("GROVE_TELEMETRY").is_some());
+        assert!(init().0.is_none() | var_os("GROVE_TELEMETRY").is_some());
         assert!(init_with(env(&[("GROVE_TELEMETRY", "1")])).0.is_none());
         // empty is unset too: otlp would fall back to OTEL_* and then localhost:4318
         for endpoint in ["", "not a uri"] {
@@ -221,15 +247,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let _server = spawn(move || {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
                 let mut len = 0;
                 loop {
                     let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some((_, v)) = line.to_ascii_lowercase().split_once("content-length:") {
-                        len = v.trim().parse().unwrap();
+                    let _read = reader.read_line(&mut line).unwrap();
+                    if let Some((_, value)) =
+                        line.to_ascii_lowercase().split_once("content-length:")
+                    {
+                        len = value.trim().parse().unwrap();
                     }
                     if line == "\r\n" {
                         break;
@@ -257,7 +285,7 @@ mod tests {
         assert_eq!(in_span("fetch", None, || Err::<(), _>("boom")), Err("boom"));
 
         let sent: Vec<u8> = rx.try_iter().flatten().collect();
-        let has = |needle: &[u8]| sent.windows(needle.len()).any(|w| w == needle);
+        let has = |needle: &[u8]| sent.windows(needle.len()).any(|window| window == needle);
         // protobuf: key+value of the attribute, message+ERROR code of the status, and
         // the parent's trace id and span id
         for needle in [

@@ -467,7 +467,7 @@ leaving — and nothing else. N calls converge to N slots. <code class="code">po
 removes the highest-indexed slot, non-forced — so a target that <em>drops</em> converges too. The
 engine's fill task picks whichever direction the observed count needs. It prunes git-level
 ghosts first: a slot directory removed out of band leaves a
-<code class="code">prunable</code> registration, <code class="code">free_slot</code> picks the now-empty path, and the detached add then
+<code class="code">prunable</code> registration, <code class="code">fill</code> picks the now-empty path, and the detached add then
 fails with "missing but already registered" — wedging every future fill. It errors when the
 bare is missing, a real fault since the engine only fills a <code class="code">ready</code> root.</p>
 <p class="docs-note">Slots get <strong>no shares</strong> (<a class="link" href="#environment-depth">§ Depth</a>). <code class="code">worktrees::actual</code>'s path-based

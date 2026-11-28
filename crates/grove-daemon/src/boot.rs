@@ -6,7 +6,7 @@
 //! `mark_stopping` from the shutdown route and the stop signals before the drain, and by
 //! `mark_ready`/`mark_degraded` from a caller driving the daemon itself.
 
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
 use grove_api::BootStatus;
@@ -24,41 +24,43 @@ pub const ROOTS_UNREADABLE: &str = "roots unreadable: ";
 /// answers, and nothing may slip past the readiness gate in between).
 #[derive(Debug)]
 pub struct BootState {
-    status: RwLock<BootStatus>,
     started: SystemTime,
+    status: RwLock<BootStatus>,
 }
 
 impl BootState {
-    /// A fresh `booting` state, its uptime origin read off `clock`.
-    #[must_use]
-    pub fn new(clock: &(impl Clock + ?Sized)) -> Self {
-        Self {
-            status: RwLock::new(BootStatus::Booting),
-            started: clock.wall(),
+    /// The verdict of one read of the declared roots: the first success lifts
+    /// `booting`, a failure degrades with its reason, a later success clears that
+    /// degrade. A drain or any other degrade is left as it is.
+    #[inline]
+    pub fn derived(&self, read: Result<(), String>) {
+        let mut status = self.write();
+        let open = *status == BootStatus::Booting
+            || matches!(&*status, BootStatus::Degraded { reason } if reason.starts_with(ROOTS_UNREADABLE));
+        match read {
+            Ok(()) if open => *status = BootStatus::Ready,
+            Err(error) if open || *status == BootStatus::Ready => {
+                *status = BootStatus::Degraded {
+                    reason: format!("{ROOTS_UNREADABLE}{error}"),
+                };
+            }
+            _ => {}
         }
     }
 
-    /// The current state. Clones — the degraded variant carries its reason.
-    #[must_use]
-    pub fn status(&self) -> BootStatus {
-        self.read().clone()
-    }
-
     /// Whether non-whitelisted routes may serve.
+    #[inline]
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.read().is_ready()
     }
 
-    /// How long this process has been up, on the wall clock: a monotonic instant stops
-    /// while macOS sleeps, so it under-reports a laptop daemon's age by the nights.
-    #[must_use]
-    pub fn uptime_ms(&self, clock: &(impl Clock + ?Sized)) -> u64 {
-        let up = clock
-            .wall()
-            .duration_since(self.started)
-            .unwrap_or_default();
-        u64::try_from(up.as_millis()).unwrap_or(u64::MAX)
+    /// Record a terminal fault with the reason `/api/health` will publish.
+    #[inline]
+    pub fn mark_degraded<R: Into<String>>(&self, reason: R) {
+        *self.write() = BootStatus::Degraded {
+            reason: reason.into(),
+        };
     }
 
     /// Leave `booting` for `ready` — never a degrade, and never a drain already begun.
@@ -70,6 +72,7 @@ impl BootState {
     /// the release that broke it. Only [`derived`](Self::derived) clears a degrade, and
     /// only the one a failed roots read set.
     // ※ boot-degrade-sticky
+    #[inline]
     pub fn mark_ready(&self) {
         let mut status = self.write();
         if *status == BootStatus::Booting {
@@ -77,52 +80,53 @@ impl BootState {
         }
     }
 
-    /// The verdict of one read of the declared roots: the first success lifts
-    /// `booting`, a failure degrades with its reason, a later success clears that
-    /// degrade. A drain or any other degrade is left as it is.
-    pub fn derived(&self, read: Result<(), String>) {
-        let mut status = self.write();
-        let open = *status == BootStatus::Booting
-            || matches!(&*status, BootStatus::Degraded { reason } if reason.starts_with(ROOTS_UNREADABLE));
-        match read {
-            Ok(()) if open => *status = BootStatus::Ready,
-            Err(e) if open || *status == BootStatus::Ready => {
-                *status = BootStatus::Degraded {
-                    reason: format!("{ROOTS_UNREADABLE}{e}"),
-                };
-            }
-            _ => {}
-        }
-    }
-
     /// Enter `stopping`. Overrides a degrade: a daemon asked to drain *is* draining,
     /// and `off`'s ladder reads that state to know the request was accepted. Only
     /// [`mark_ready`](Self::mark_ready) is refused by a degrade.
+    #[inline]
     pub fn mark_stopping(&self) {
         *self.write() = BootStatus::Stopping;
     }
 
-    /// Record a terminal fault with the reason `/api/health` will publish.
-    pub fn mark_degraded(&self, reason: impl Into<String>) {
-        *self.write() = BootStatus::Degraded {
-            reason: reason.into(),
-        };
+    /// A fresh `booting` state, its uptime origin read off `clock`.
+    #[inline]
+    #[must_use]
+    pub fn new<C: Clock + ?Sized>(clock: &C) -> Self {
+        Self {
+            started: clock.wall(),
+            status: RwLock::new(BootStatus::Booting),
+        }
     }
 
     /// A poisoned lock is not a reason to stop answering health: the guarded value
     /// is a plain enum, so no invariant can have been left half-written, and the
     /// alternative — panicking every handler — turns one panicked writer into a
     /// dead daemon.
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BootStatus> {
-        self.status
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, BootStatus> {
+        self.status.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BootStatus> {
-        self.status
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The current state. Clones — the degraded variant carries its reason.
+    #[inline]
+    #[must_use]
+    pub fn status(&self) -> BootStatus {
+        self.read().clone()
+    }
+
+    /// How long this process has been up, on the wall clock: a monotonic instant stops
+    /// while macOS sleeps, so it under-reports a laptop daemon's age by the nights.
+    #[inline]
+    #[must_use]
+    pub fn uptime_ms<C: Clock + ?Sized>(&self, clock: &C) -> u64 {
+        let up = clock
+            .wall()
+            .duration_since(self.started)
+            .unwrap_or_default();
+        u64::try_from(up.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, BootStatus> {
+        self.status.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -131,6 +135,8 @@ mod tests {
     use super::BootState;
     use grove_api::BootStatus;
     use grove_ops::clock::{Clock, TestClock};
+    use std::sync::Arc;
+    use std::thread;
     use std::time::Duration;
 
     #[test]
@@ -243,11 +249,11 @@ mod tests {
     /// state holds it.
     #[test]
     fn state_is_shareable_across_threads() {
-        let clock = std::sync::Arc::new(TestClock::new());
-        let erased: std::sync::Arc<dyn Clock> = clock.clone();
-        let state = std::sync::Arc::new(BootState::new(&*erased));
-        let writer = std::sync::Arc::clone(&state);
-        std::thread::spawn(move || writer.mark_degraded("from another thread"))
+        let clock = Arc::new(TestClock::new());
+        let erased: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let state = Arc::new(BootState::new(&*erased));
+        let writer = Arc::clone(&state);
+        thread::spawn(move || writer.mark_degraded("from another thread"))
             .join()
             .unwrap();
         assert!(matches!(state.status(), BootStatus::Degraded { .. }));

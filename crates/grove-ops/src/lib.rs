@@ -5,6 +5,11 @@
 //! files — `manifest.toml` (desired state) and git on disk (actual state); this
 //! crate is how anyone with local filesystem access changes them.
 
+#![expect(
+    clippy::pub_use,
+    reason = "the flat error surface every crate imports; clippy rejects an item-level expect on a `use`"
+)]
+
 pub mod clock;
 pub mod doctor;
 pub mod env;
@@ -26,61 +31,68 @@ pub mod worktrees;
 
 pub use error::{Error, Result};
 
+use opentelemetry_http as _;
+use std::env::var_os;
 use std::path::{Path, PathBuf};
 
-/// The data dir every grove process reads and writes: `GROVE_HOME`, else
-/// `$HOME/.grove`, else `./.grove`.
+/// The data dir every grove process reads and writes.
 ///
-/// **One resolution, called by all three entry points** — the CLI's dispatch, the
-/// launcher's [`ServerControl`](../grove/struct.ServerControl.html), and the daemon's
+/// `GROVE_HOME`, else `$HOME/.grove`, else `./.grove`. **One resolution, called by
+/// all three entry points** — the CLI's dispatch, the launcher's
+/// [`ServerControl`](../grove/struct.ServerControl.html), and the daemon's
 /// `Config::from_env`. It lives in the crate that owns the on-disk layout beside
 /// [`roots::root_dir`], because a second spelling of this rule is a split brain
 /// between what `grove serve` realizes, what `grove on` pid-files, and what the
 /// offline realizer writes — and nothing would fail while the copies agreed.
+#[inline]
 #[must_use]
 pub fn home() -> PathBuf {
-    std::env::var_os("GROVE_HOME").map_or_else(
+    var_os("GROVE_HOME").map_or_else(
         || {
-            let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+            let home = var_os("HOME").unwrap_or_else(|| ".".into());
             PathBuf::from(home).join(".grove")
         },
         PathBuf::from,
     )
 }
 
-/// Realize the whole manifest offline: adopt undeclared on-disk bares (global
-/// discovery), then reconcile every declared root (clone declared-but-missing). A
-/// per-root clone/guard failure becomes an `Applied{status: Failed}` rather than
-/// aborting the sweep. The single-realizer composition the offline CLI (`grove
-/// apply`) drives directly; a running daemon drives it per-root through its engines.
+/// Realize the whole manifest offline.
+///
+/// Adopt undeclared on-disk bares (global discovery), then reconcile every declared
+/// root (clone declared-but-missing). A per-root clone/guard failure becomes an
+/// `Applied{status: Failed}` rather than aborting the sweep. The single-realizer
+/// composition the offline CLI (`grove apply`) drives directly; a running daemon
+/// drives it per-root through its engines.
+#[inline]
 pub fn apply(home: &Path) -> Result<Vec<roots::Applied>> {
-    roots::adopt(home)?;
+    drop(roots::adopt(home)?);
     Ok(roots::list(home)?
         .iter()
         .map(|root| {
-            roots::reconcile_one(home, &root.slug).unwrap_or_else(|e| roots::Applied {
+            roots::reconcile_one(home, &root.slug).unwrap_or_else(|err| roots::Applied {
                 slug: root.slug.clone(),
                 status: wire::ReconcileStatus::Failed,
                 default_branch: None,
-                error: Some(format!("{e:#}")),
+                error: Some(format!("{err:#}")),
             })
         })
         .collect())
 }
 
-/// End-to-end ops scenarios at the public library seam — the op inventory the
-/// daemon's routes are built against.
+/// End-to-end ops scenarios at the public library seam.
 ///
-/// These carry over the dispatch tests the v1 Port binary held: same scenarios,
-/// same assertions, no framing. They live here rather than in `tests/` because they
-/// lean on [`testfix`], which is `#[cfg(any(test, feature = "test-util"))] pub` —
-/// off by default, and a `[dev-dependencies]` opt-in for the crates that need it.
+/// The op inventory the daemon's routes are built against. These carry over the
+/// dispatch tests the v1 Port binary held: same scenarios, same assertions, no
+/// framing. They live here rather than in `tests/` because they lean on [`testfix`],
+/// which is `#[cfg(any(test, feature = "test-util"))] pub` — off by default, and a
+/// `[dev-dependencies]` opt-in for the crates that need it.
 #[cfg(test)]
 mod tests {
     use super::apply;
     use crate::doctor::run as doctor;
-    use crate::testfix;
-    use std::path::Path;
+    use crate::{env, git, manifest, pool, roots, testfix, wire, worktrees};
+    use std::fs::{symlink_metadata, write};
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const SLUG: &str = "o/r";
@@ -88,19 +100,12 @@ mod tests {
     /// A home with `o/r` cloned from a *writable* source repo (the returned path),
     /// so a test may commit to the remote. `testfix::home_with_root`'s source is the
     /// process-lifetime template and must never be written to.
-    fn home_with_writable_src(tmp: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn home_with_writable_src(tmp: &TempDir) -> (PathBuf, PathBuf) {
         let src = tmp.path().join("src");
         testfix::fixture_repo(&src);
         let home = tmp.path().join("home");
-        crate::roots::add(&home, SLUG, src.to_str().unwrap()).unwrap();
+        drop(roots::add(&home, SLUG, src.to_str().unwrap()).unwrap());
         (home, src)
-    }
-
-    fn commit(src: &Path, file: &str) {
-        std::fs::write(src.join(file), "more").unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        testfix::git(src, &[&id[..], &["add", "."]].concat());
-        testfix::git(src, &[&id[..], &["commit", "-q", "-m", file]].concat());
     }
 
     /// `add` → `list` → `remove`: the root CRUD trio, with delete-on-disk before
@@ -110,15 +115,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = home_with_writable_src(&tmp);
 
-        let roots = crate::roots::list(&home).unwrap();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].slug, SLUG);
-        assert!(crate::roots::trunk_dir(&home, SLUG).is_dir());
+        let declared = roots::list(&home).unwrap();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].slug, SLUG);
+        assert!(roots::trunk_dir(&home, SLUG).is_dir());
 
-        crate::roots::remove(&home, SLUG, crate::roots::Removal::Guarded).unwrap();
-        assert!(crate::roots::list(&home).unwrap().is_empty());
-        assert!(!crate::roots::root_dir(&home, SLUG).exists());
-        assert!(!crate::roots::code_dir(&home, SLUG).exists());
+        roots::remove(&home, SLUG, roots::Removal::Guarded).unwrap();
+        assert!(roots::list(&home).unwrap().is_empty());
+        assert!(!roots::root_dir(&home, SLUG).exists());
+        assert!(!roots::code_dir(&home, SLUG).exists());
     }
 
     /// `roots.adopt` + `root.reconcile` composed: an on-disk bare nobody declared is
@@ -127,15 +132,15 @@ mod tests {
     fn apply_adopts_an_undeclared_bare_then_realizes_it() {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = home_with_writable_src(&tmp);
-        // Undeclare, leaving the bare + trunk on disk: exactly what adopt is for.
-        crate::manifest::remove_root(&home.join("manifest.toml"), SLUG).unwrap();
-        assert!(crate::roots::list(&home).unwrap().is_empty());
+        // undeclare, leaving the bare + trunk on disk: exactly what adopt is for
+        manifest::remove_root(&home.join("manifest.toml"), SLUG).unwrap();
+        assert!(roots::list(&home).unwrap().is_empty());
 
         let applied = apply(&home).unwrap();
 
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].slug, SLUG);
-        assert_eq!(applied[0].status, crate::wire::ReconcileStatus::Present);
+        assert_eq!(applied[0].status, wire::ReconcileStatus::Present);
         assert!(applied[0].error.is_none());
     }
 
@@ -149,7 +154,7 @@ mod tests {
         // resolver and no socket. A URL here would make the assertion depend on the
         // network answering NXDOMAIN, and cost gix's 20s connect bound where it
         // doesn't (an ISP wildcard, a captive portal).
-        crate::manifest::add_root(
+        manifest::add_root(
             &home.join("manifest.toml"),
             "o/bad",
             tmp.path().join("not-a-repo").to_str().unwrap(),
@@ -158,11 +163,14 @@ mod tests {
 
         let applied = apply(&home).unwrap();
 
-        let bad = applied.iter().find(|a| a.slug == "o/bad").unwrap();
-        assert_eq!(bad.status, crate::wire::ReconcileStatus::Failed);
+        let bad = applied
+            .iter()
+            .find(|outcome| outcome.slug == "o/bad")
+            .unwrap();
+        assert_eq!(bad.status, wire::ReconcileStatus::Failed);
         assert!(bad.error.is_some(), "the failure travels with the outcome");
-        let good = applied.iter().find(|a| a.slug == SLUG).unwrap();
-        assert_eq!(good.status, crate::wire::ReconcileStatus::Present);
+        let good = applied.iter().find(|outcome| outcome.slug == SLUG).unwrap();
+        assert_eq!(good.status, wire::ReconcileStatus::Present);
     }
 
     /// The `doctor` op on an empty home: a well-formed empty report, not an error.
@@ -180,21 +188,21 @@ mod tests {
     fn doctor_materializes_shares_and_reports_pool_levels() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root_and_worktree(&tmp);
-        let manifest = home.join("manifest.toml");
-        crate::manifest::add_share(&manifest, SLUG, "symlink", &[".env"]).unwrap();
-        // A target with nothing warmed yet — the under-filled pool doctor exists to
-        // surface. `pool::status` omits roots with neither a target nor a slot.
-        crate::manifest::set_pool_size(&manifest, SLUG, 1).unwrap();
+        let manifest_path = home.join("manifest.toml");
+        manifest::add_share(&manifest_path, SLUG, "symlink", &[".env"]).unwrap();
+        // a target with nothing warmed yet — the under-filled pool doctor exists to
+        // surface; `pool::status` omits roots with neither a target nor a slot
+        manifest::set_pool_size(&manifest_path, SLUG, 1).unwrap();
 
         let (report, pools) = doctor(&home, Some(SLUG), false, false).unwrap();
 
         assert!(
-            report.iter().any(|o| o.path == ".env"),
+            report.iter().any(|outcome| outcome.path == ".env"),
             "the declared share is reported"
         );
-        let link = crate::roots::code_dir(&home, SLUG).join("feat/.env");
+        let link = roots::code_dir(&home, SLUG).join("feat/.env");
         assert!(
-            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            symlink_metadata(&link).unwrap().is_symlink(),
             "materialized as a link, not a copy"
         );
         assert_eq!(pools.len(), 1);
@@ -212,15 +220,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
 
-        assert!(crate::worktrees::list(home, SLUG).unwrap().is_empty());
-        assert_eq!(crate::worktrees::pool_count(home, SLUG).unwrap(), 0);
+        assert!(worktrees::list(home, SLUG).unwrap().is_empty());
+        assert_eq!(worktrees::pool_count(home, SLUG).unwrap(), 0);
 
-        let shares = crate::env::diagnose(home, Some(SLUG)).unwrap();
+        let shares = env::diagnose(home, Some(SLUG)).unwrap();
         assert_eq!(shares.len(), 1, "one row, reporting the unopenable root");
-        assert_eq!(shares[0].status, crate::env::ShareStatus::Error);
+        assert_eq!(shares[0].status, env::ShareStatus::Error);
 
         assert!(
-            crate::roots::trunk_status(home, SLUG).unwrap().is_none(),
+            roots::trunk_status(home, SLUG).unwrap().is_none(),
             "unrealized root has no status"
         );
     }
@@ -232,7 +240,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
 
-        let status = crate::roots::trunk_status(&home, SLUG).unwrap().unwrap();
+        let status = roots::trunk_status(&home, SLUG).unwrap().unwrap();
 
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(status.staged, 0);
@@ -246,16 +254,21 @@ mod tests {
     fn root_sync_fast_forwards_then_reports_already_current() {
         let tmp = TempDir::new().unwrap();
         let (home, src) = home_with_writable_src(&tmp);
-        commit(&src, "NEW.md");
+        {
+            write(src.join("NEW.md"), "more").unwrap();
+            let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
+            testfix::git(&src, &[&id[..], &["add", "."]].concat());
+            testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "NEW.md"]].concat());
+        }
 
-        let report = crate::roots::sync(&home, SLUG).unwrap();
+        let report = roots::sync(&home, SLUG).unwrap();
         assert!(report.fetched);
-        assert_eq!(report.trunk, crate::git::FastForward::Updated);
+        assert_eq!(report.trunk, git::FastForward::Updated);
         assert_eq!(report.stale_slots_pruned, 0);
         assert!(!report.tip.is_empty());
 
-        let again = crate::roots::sync(&home, SLUG).unwrap();
-        assert_eq!(again.trunk, crate::git::FastForward::AlreadyCurrent);
+        let again = roots::sync(&home, SLUG).unwrap();
+        assert_eq!(again.trunk, git::FastForward::AlreadyCurrent);
     }
 
     /// Syncing a root with nothing on disk is `not_ready` — a *transient* wire code,
@@ -266,7 +279,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = home_with_writable_src(&tmp);
 
-        let err = crate::roots::sync(&home, "o/none").unwrap_err();
+        let err = roots::sync(&home, "o/none").unwrap_err();
 
         assert_eq!(err.code(), "not_ready");
     }
@@ -278,9 +291,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = home_with_writable_src(&tmp);
 
-        assert_eq!(crate::pool::size(&home, SLUG).unwrap(), 0);
-        assert_eq!(crate::pool::fill(&home, SLUG).unwrap(), 1);
-        assert_eq!(crate::pool::fill(&home, SLUG).unwrap(), 2);
+        assert_eq!(pool::size(&home, SLUG).unwrap(), 0);
+        assert_eq!(pool::fill(&home, SLUG).unwrap(), 1);
+        assert_eq!(pool::fill(&home, SLUG).unwrap(), 2);
     }
 
     /// `pool.promote` consumes a warm slot; promoting against an empty pool is
@@ -289,16 +302,15 @@ mod tests {
     fn pool_promote_promotes_then_reports_cold_empty() {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = home_with_writable_src(&tmp);
-        crate::pool::fill(&home, SLUG).unwrap();
+        let _filled = pool::fill(&home, SLUG).unwrap();
 
-        let promoted =
-            crate::pool::promote(&home, SLUG, "feat", "feature/x", Some("main")).unwrap();
-        assert!(matches!(promoted, crate::pool::Promotion::Promoted));
+        let promoted = pool::promote(&home, SLUG, "feat", "feature/x", Some("main")).unwrap();
+        assert!(matches!(promoted, pool::Promotion::Promoted));
 
-        let cold = crate::pool::promote(&home, SLUG, "feat2", "y", Some("main")).unwrap();
+        let cold = pool::promote(&home, SLUG, "feat2", "y", Some("main")).unwrap();
         assert!(matches!(
             cold,
-            crate::pool::Promotion::Cold(crate::pool::ColdReason::Empty)
+            pool::Promotion::Cold(pool::ColdReason::Empty)
         ));
     }
 }

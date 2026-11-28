@@ -8,17 +8,10 @@
 //! exit verdicts, [`api`] the HTTP client, [`server`] process custody, [`setup`] the
 //! install and upgrade verbs, and [`timeouts`] every budget any of them spends.
 
-use std::fs::File;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-
-use clap::{Parser, Subcommand};
-use grove_daemon::logs::DEFAULT_LEVEL;
-use grove_daemon::{Config, Daemon, LogRing};
-use grove_ops::clock::{Clock, SystemClock};
-use tokio::signal::unix::{SignalKind, signal};
+#![expect(
+    clippy::pub_use,
+    reason = "the crate root is the one flat public surface; the modules stay private"
+)]
 
 mod api;
 mod commands;
@@ -28,9 +21,48 @@ mod server;
 mod setup;
 mod timeouts;
 
+use std::fs::{self, File};
+use std::io::{self, IsTerminal as _, Write};
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::process::{self, ExitCode};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use grove_daemon::logs::DEFAULT_LEVEL;
+use grove_daemon::{Config, Daemon, LogRing};
+use grove_ops::clock::{Clock as _, SystemClock};
+use grove_ops::git;
+use rustix::fs::{FileType, fstat};
+use tokio::runtime::Builder;
+use tokio::signal::unix::{SignalKind, signal};
+use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, fmt, registry};
+
 pub use api::{ApiClient, Reachability};
 pub use error::CliError;
 pub use server::ServerControl;
+
+/// The size `serve.log` reaches before it is renamed to `serve.log.1`, replacing the
+/// one generation kept.
+const LOG_CAP: u64 = 10 << 20;
+
+/// How long the process waits, after the daemon's own bounded drain, for blocking
+/// work to leave the runtime.
+///
+/// Dropping a tokio runtime blocks until every **started** blocking task finishes —
+/// unbounded, silent, and up to `GROVE_CLONE_TIMEOUT_SECS` (an hour) for a clone. An
+/// operator watching `grove serve` refuse to exit has nothing to read and nothing to
+/// wait for. `shutdown_timeout` turns that into a bound the process can log; a task
+/// still running when it expires is left to the process exit that follows, which
+/// carried law 11 makes recoverable.
+///
+/// Short, because `Daemon::serve` has already spent its own drain budget on exactly
+/// this work: the two together stay inside `grove off`'s 10 s grace and the server
+/// agent's `ExitTimeOut`, which `grove setup` writes from that same grace.
+const RUNTIME_DRAIN: Duration = Duration::from_secs(2);
 
 /// The version `grove --version` and `grove version` report: the release's `YYYY.M.N`,
 /// stamped through `GROVE_VERSION` by the release workflow, else the crate's.
@@ -41,6 +73,25 @@ pub const VERSION: &str = grove_daemon::VERSION;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// `grove clone <action>`.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum CloneAction {
+    /// Clone and track a repository.
+    Add {
+        /// Repository URL, or GitHub `owner/name` (cloned over ssh); a local path that
+        /// shape needs a leading `./`.
+        repo: String,
+    },
+    /// Stop tracking and remove a repository.
+    Remove {
+        /// Repository slug (`owner/name`).
+        repo: String,
+        /// Delete even when the root holds uncommitted, unpushed, stashed or foreign work.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -108,27 +159,62 @@ enum Command {
     Workspace {
         /// Where to write it. Default: `$GROVE_HOME/grove.code-workspace`.
         #[arg(long)]
-        out: Option<std::path::PathBuf>,
+        out: Option<PathBuf>,
     },
 }
 
-/// `grove clone <action>`.
-#[derive(Debug, PartialEq, Eq, Subcommand)]
-enum CloneAction {
-    /// Clone and track a repository.
-    Add {
-        /// Repository URL, or GitHub `owner/name` (cloned over ssh); a local path that
-        /// shape needs a leading `./`.
-        repo: String,
-    },
-    /// Stop tracking and remove a repository.
-    Remove {
-        /// Repository slug (`owner/name`).
-        repo: String,
-        /// Delete even when the root holds uncommitted, unpushed, stashed or foreign work.
-        #[arg(long)]
-        force: bool,
-    },
+/// `serve.log`, rotated to `serve.log.1` once it reaches its cap. The check runs
+/// before each write, and the formatter writes a whole line at a time, so a rotation
+/// never splits one.
+struct LogFile {
+    cap: u64,
+    file: Mutex<(File, u64)>,
+    path: PathBuf,
+}
+
+impl LogFile {
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the log's one constructor; the rotation test gives it its second caller"
+        )
+    )]
+    fn open(path: PathBuf, cap: u64) -> io::Result<Self> {
+        let file = append(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            cap,
+            file: Mutex::new((file, size)),
+            path,
+        })
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "a log line is one write and one flush; the vectored forms add nothing"
+)]
+impl Write for &LogFile {
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if file.1 >= self.cap {
+            fs::rename(&self.path, self.path.with_extension("log.1"))?;
+            *file = (append(&self.path)?, 0);
+        }
+        let written = file.0.write(buf)?;
+        file.1 = file
+            .1
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        drop(file);
+        Ok(written)
+    }
 }
 
 /// `grove tree <action>`.
@@ -161,53 +247,52 @@ enum TreeAction {
     },
 }
 
-/// The CLI entry point, split from `main` so it is reachable from tests.
-#[must_use]
-pub fn run() -> ExitCode {
-    match dispatch(&Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("grove: {e}");
-            ExitCode::from(e.exit_code())
-        }
-    }
+fn append(path: &Path) -> io::Result<File> {
+    File::options().append(true).create(true).open(path)
 }
 
-fn dispatch(cli: &Cli) -> Result<(), CliError> {
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the one dispatch of the clap tree; the tests give it its second caller"
+    )
+)]
+fn dispatch(cli: Cli) -> Result<(), CliError> {
     let home = || grove_home();
     let api = ApiClient::from_env;
 
-    match &cli.command {
+    match cli.command {
         Some(Command::Apply) => commands::apply(&home()),
         Some(Command::Clone { action }) => match action {
-            CloneAction::Add { repo } => commands::clone_add(&home(), &api()?, repo),
+            CloneAction::Add { repo } => commands::clone_add(&home(), &api()?, &repo),
             CloneAction::Remove { repo, force } => {
-                commands::clone_remove(&home(), &api()?, repo, *force)
+                commands::clone_remove(&home(), &api()?, &repo, force)
             }
         },
         Some(Command::Doctor { slug, dry_run, fix }) => {
-            commands::doctor(&home(), &api()?, slug.as_deref(), *dry_run, *fix)
+            commands::doctor(&home(), &api()?, slug.as_deref(), dry_run, fix)
         }
         Some(Command::Off) => ServerControl::from_env()?.off(),
         Some(Command::Ok) => api()?.ok().map(|line| println!("{line}")),
         Some(Command::On) => ServerControl::from_env()?.on(),
         Some(Command::Reboot) => ServerControl::from_env()?.reboot(),
         Some(Command::Serve) => serve(),
-        Some(Command::Setup { remove }) => setup::setup(*remove),
-        Some(Command::Sync { slug }) => commands::sync(&home(), &api()?, slug),
+        Some(Command::Setup { remove }) => setup::setup(remove),
+        Some(Command::Sync { slug }) => commands::sync(&home(), &api()?, &slug),
         Some(Command::Tree { action }) => match action {
             TreeAction::Add { repo, branch, base } => {
-                commands::tree_add(&home(), &api()?, repo, branch, base.as_deref())
+                commands::tree_add(&home(), &api()?, &repo, &branch, base.as_deref())
             }
             TreeAction::List { repo, verbose } => {
-                commands::tree_list(&home(), &api()?, repo, *verbose)
+                commands::tree_list(&home(), &api()?, &repo, verbose)
             }
             TreeAction::Remove { repo, name } => {
-                commands::tree_remove(&home(), &api()?, repo, name)
+                commands::tree_remove(&home(), &api()?, &repo, &name)
             }
         },
         Some(Command::Upgrade { check, back, retry }) => {
-            setup::upgrade(&[("--check", *check), ("--back", *back), ("--retry", *retry)])
+            setup::upgrade(&[("--check", check), ("--back", back), ("--retry", retry)])
         }
         Some(Command::Version) => {
             println!("grove {VERSION}");
@@ -227,28 +312,73 @@ fn dispatch(cli: &Cli) -> Result<(), CliError> {
 /// the launcher and the daemon, because three copies of it are three chances for
 /// `grove serve`, `grove on` and the offline realizer to disagree about which home
 /// they are for.
-fn grove_home() -> std::path::PathBuf {
+fn grove_home() -> PathBuf {
     grove_ops::home()
 }
 
-/// How long the process waits, after the daemon's own bounded drain, for blocking
-/// work to leave the runtime.
+/// Three sinks, one subscriber, and a panic hook that writes to them first.
 ///
-/// Dropping a tokio runtime blocks until every **started** blocking task finishes —
-/// unbounded, silent, and up to `GROVE_CLONE_TIMEOUT_SECS` (an hour) for a clone. An
-/// operator watching `grove serve` refuse to exit has nothing to read and nothing to
-/// wait for. `shutdown_timeout` turns that into a bound the process can log; a task
-/// still running when it expires is left to the process exit that follows, which
-/// carried law 11 makes recoverable.
+/// `$GROVE_HOME/serve.log` is the daemon's own ([`LogFile`]); **stderr** carries the
+/// same lines to a terminal or a pipe (colour only on a terminal), never to a file.
+/// `GROVE_LOG` takes an `EnvFilter` directive (`grove_daemon=debug`); the default is
+/// `info`.
 ///
-/// Short, because `Daemon::serve` has already spent its own drain budget on exactly
-/// this work: the two together stay inside `grove off`'s 10 s grace and the server
-/// agent's `ExitTimeOut`, which `grove setup` writes from that same grace.
-const RUNTIME_DRAIN: Duration = Duration::from_secs(2);
+/// The ring is the third sink — what `GET /api/events` streams to a UI — and it
+/// carries its **own** level (`GROVE_LOG_RING`, `info` by default), so turning the
+/// file log up to debug does not flood every attached dashboard. Each layer filters
+/// itself, which is why the writers' filters are per-layer rather than global.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`grove serve`'s one logging setup; the panic test gives it its second caller"
+    )
+)]
+fn init_logging(home: &Path, logs: &Arc<LogRing>) -> Result<(), CliError> {
+    let path = home.join("serve.log");
+    let file = fs::create_dir_all(home)
+        .and_then(|()| LogFile::open(path.clone(), LOG_CAP))
+        .map_err(|error| CliError::Daemon(format!("open {}: {error}", path.display())))?;
+    let filter = || EnvFilter::try_from_env("GROVE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // a stderr that is a file is the agent's `serve.err`, which must not copy the log
+    let stderr =
+        fstat(io::stderr()).is_ok_and(|stat| !FileType::from_raw_mode(stat.st_mode).is_file());
+    registry()
+        .with(stderr.then(|| {
+            fmt::layer()
+                .with_writer(io::stderr)
+                .with_ansi(io::stderr().is_terminal())
+                .with_filter(filter())
+        }))
+        .with(
+            fmt::layer()
+                .with_writer(Arc::new(file))
+                .with_ansi(false)
+                .with_filter(filter()),
+        )
+        .with(logs.layer())
+        .try_init()
+        .unwrap_or_default();
+    let default = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, "grove server panicked");
+        default(info);
+    }));
+    Ok(())
+}
 
-/// The size `serve.log` reaches before it is renamed to `serve.log.1`, replacing the
-/// one generation kept.
-const LOG_CAP: u64 = 10 << 20;
+/// The CLI entry point, split from `main` so it is reachable from tests.
+#[inline]
+#[must_use]
+pub fn run() -> ExitCode {
+    match dispatch(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("grove: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
 
 /// Run the daemon in this process until it drains.
 ///
@@ -258,29 +388,39 @@ const LOG_CAP: u64 = 10 << 20;
 /// a drain, a startup error, a panic — leaves a line in `$GROVE_HOME/serve.log`. No
 /// `exit` anywhere: the process ends by returning from here.
 // ※ stop-signals-drain
+#[expect(
+    clippy::single_call_fn,
+    reason = "the `grove serve` subcommand's entry"
+)]
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio::select! expands to a remainder that rotates its first branch"
+)]
 fn serve() -> Result<(), CliError> {
     let config = Config::from_env();
     // Before the subscriber, because the subscriber is what feeds it — and before the
     // daemon, because a ring created at bind time would miss everything said during
     // boot, which is exactly what an operator opening a dashboard after a bad start
     // needs to see.
-    let level = config.as_ref().map_or(DEFAULT_LEVEL, |c| c.log_level);
+    let level = config
+        .as_ref()
+        .map_or(DEFAULT_LEVEL, |loaded| loaded.log_level);
     let logs = Arc::new(LogRing::new(Arc::new(SystemClock), level));
     init_logging(&grove_home(), &logs)?;
     tracing::info!(
         version = VERSION,
-        pid = std::process::id(),
+        pid = process::id(),
         "grove server starting"
     );
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| CliError::Daemon(format!("build runtime: {e}")))?;
-    grove_ops::git::supervise();
+        .map_err(|error| CliError::Daemon(format!("build runtime: {error}")))?;
+    git::supervise();
 
     let outcome = runtime.block_on(async {
         // registered before the bind, so a stop sent while booting is held, not fatal
-        let on = |kind| signal(kind).map_err(|e| CliError::Daemon(format!("signal: {e}")));
+        let on = |kind| signal(kind).map_err(|error| CliError::Daemon(format!("signal: {error}")));
         let (mut term, mut int, mut hup) = (
             on(SignalKind::terminate())?,
             on(SignalKind::interrupt())?,
@@ -312,7 +452,7 @@ fn serve() -> Result<(), CliError> {
         })
     });
 
-    grove_ops::git::kill_children();
+    git::kill_children();
     // Bounded and *said out loud*, rather than the silent unbounded block a bare
     // `drop(runtime)` performs — see [`RUNTIME_DRAIN`].
     let clock = SystemClock;
@@ -324,108 +464,27 @@ fn serve() -> Result<(), CliError> {
             "left blocking work running at exit"
         );
     }
-    match &outcome {
+    match outcome.as_ref() {
         Ok(reason) => tracing::info!(%reason, "grove server stopped"),
         Err(reason) => tracing::error!(%reason, "grove server stopped"),
     }
     outcome.map(drop)
 }
 
-/// Three sinks, one subscriber, and a panic hook that writes to them first.
-///
-/// `$GROVE_HOME/serve.log` is the daemon's own ([`LogFile`]); **stderr** carries the
-/// same lines to a terminal or a pipe (colour only on a terminal), never to a file.
-/// `GROVE_LOG` takes an `EnvFilter` directive (`grove_daemon=debug`); the default is
-/// `info`.
-///
-/// The ring is the third sink — what `GET /api/events` streams to a UI — and it
-/// carries its **own** level (`GROVE_LOG_RING`, `info` by default), so turning the
-/// file log up to debug does not flood every attached dashboard. Each layer filters
-/// itself, which is why the writers' filters are per-layer rather than global.
-fn init_logging(home: &std::path::Path, logs: &Arc<LogRing>) -> Result<(), CliError> {
-    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
-    use tracing_subscriber::util::SubscriberInitExt as _;
-
-    let path = home.join("serve.log");
-    let file = std::fs::create_dir_all(home)
-        .and_then(|()| LogFile::open(path.clone(), LOG_CAP))
-        .map_err(|e| CliError::Daemon(format!("open {}: {e}", path.display())))?;
-    let filter = || {
-        tracing_subscriber::EnvFilter::try_from_env("GROVE_LOG")
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
-    };
-    // a stderr that is a file is the agent's `serve.err`, which must not copy the log
-    let stderr = rustix::fs::fstat(std::io::stderr())
-        .is_ok_and(|st| !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file());
-    let _ = tracing_subscriber::registry()
-        .with(stderr.then(|| {
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-                .with_filter(filter())
-        }))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(Arc::new(file))
-                .with_ansi(false)
-                .with_filter(filter()),
-        )
-        .with(logs.layer())
-        .try_init();
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!(panic = %info, "grove server panicked");
-        default(info);
-    }));
-    Ok(())
-}
-
-/// `serve.log`, rotated to `serve.log.1` once it reaches its cap. The check runs
-/// before each write, and the formatter writes a whole line at a time, so a rotation
-/// never splits one.
-struct LogFile {
-    cap: u64,
-    file: Mutex<(File, u64)>,
-    path: PathBuf,
-}
-
-impl LogFile {
-    fn open(path: PathBuf, cap: u64) -> std::io::Result<Self> {
-        let file = append(&path)?;
-        let size = file.metadata()?.len();
-        Ok(Self {
-            cap,
-            file: Mutex::new((file, size)),
-            path,
-        })
-    }
-}
-
-fn append(path: &std::path::Path) -> std::io::Result<File> {
-    File::options().append(true).create(true).open(path)
-}
-
-impl std::io::Write for &LogFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        if file.1 >= self.cap {
-            std::fs::rename(&self.path, self.path.with_extension("log.1"))?;
-            *file = (append(&self.path)?, 0);
-        }
-        let n = file.0.write(buf)?;
-        file.1 += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CloneAction, Command, TreeAction, dispatch};
-    use clap::{CommandFactory, Parser};
+    use std::fs;
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::thread;
+
+    use clap::{CommandFactory as _, Parser as _};
+    use grove_daemon::LogRing;
+    use grove_daemon::logs::DEFAULT_LEVEL;
+    use grove_ops::clock::SystemClock;
+    use tempfile::TempDir;
+
+    use super::{Cli, CloneAction, Command, LogFile, TreeAction, dispatch, init_logging};
 
     fn parse(args: &[&str]) -> Option<Command> {
         Cli::parse_from([&["grove"], args].concat()).command
@@ -459,7 +518,10 @@ mod tests {
             parse(&["sync", "o/r"]),
             Some(Command::Sync { slug: "o/r".into() })
         );
-        assert!(Cli::try_parse_from(["grove", "sync"]).is_err());
+        assert!(
+            Cli::try_parse_from(["grove", "sync"]).is_err(),
+            "a bare sync is a usage error"
+        );
     }
 
     #[test]
@@ -479,7 +541,10 @@ mod tests {
                 }
             })
         );
-        assert!(Cli::try_parse_from(["grove", "clone"]).is_err());
+        assert!(
+            Cli::try_parse_from(["grove", "clone"]).is_err(),
+            "a bare clone is a usage error"
+        );
     }
 
     #[test]
@@ -582,7 +647,10 @@ mod tests {
                 retry: false
             })
         );
-        assert!(Cli::try_parse_from(["grove", "upgrade", "--check", "--retry"]).is_err());
+        assert!(
+            Cli::try_parse_from(["grove", "upgrade", "--check", "--retry"]).is_err(),
+            "the upgrade modes exclude one another"
+        );
     }
 
     /// A bare invocation is not an error, and an unknown subcommand is — clap's own
@@ -590,7 +658,10 @@ mod tests {
     #[test]
     fn a_bare_invocation_parses_and_an_unknown_one_does_not() {
         assert!(Cli::parse_from(["grove"]).command.is_none());
-        assert!(Cli::try_parse_from(["grove", "no-such-command"]).is_err());
+        assert!(
+            Cli::try_parse_from(["grove", "no-such-command"]).is_err(),
+            "an unknown subcommand is a usage error"
+        );
     }
 
     #[test]
@@ -603,7 +674,7 @@ mod tests {
     #[test]
     fn pure_commands_dispatch_ok() {
         for command in [None, Some(Command::Version)] {
-            assert!(dispatch(&Cli { command }).is_ok());
+            dispatch(Cli { command }).unwrap();
         }
     }
 
@@ -611,14 +682,13 @@ mod tests {
     /// next line starts a fresh one.
     #[test]
     fn the_log_rotates_one_generation_at_its_cap() {
-        use std::io::Write as _;
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("serve.log");
-        std::fs::write(&path, "old\n").unwrap();
-        let log = super::LogFile::open(path.clone(), 4).unwrap();
+        fs::write(&path, "old\n").unwrap();
+        let log = LogFile::open(path.clone(), 4).unwrap();
         (&log).write_all(b"new\n").unwrap();
         (&log).flush().unwrap();
-        let read = |p| std::fs::read_to_string(p).unwrap();
+        let read = |file| fs::read_to_string(file).unwrap();
         assert_eq!(read(tmp.path().join("serve.log.1")), "old\n");
         assert_eq!(read(path), "new\n");
     }
@@ -626,14 +696,11 @@ mod tests {
     /// A panic reaches the log before the default hook runs, so a death leaves a line.
     #[test]
     fn a_panic_is_logged() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ring = std::sync::Arc::new(grove_daemon::LogRing::new(
-            std::sync::Arc::new(grove_ops::clock::SystemClock),
-            grove_daemon::logs::DEFAULT_LEVEL,
-        ));
-        super::init_logging(tmp.path(), &ring).unwrap();
-        assert!(std::thread::spawn(|| panic!("boom")).join().is_err());
-        let log = std::fs::read_to_string(tmp.path().join("serve.log")).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let ring = Arc::new(LogRing::new(Arc::new(SystemClock), DEFAULT_LEVEL));
+        init_logging(tmp.path(), &ring).unwrap();
+        drop(thread::spawn(|| panic!("boom")).join().unwrap_err());
+        let log = fs::read_to_string(tmp.path().join("serve.log")).unwrap();
         assert!(
             log.contains("grove server panicked") && log.contains("boom"),
             "{log}"

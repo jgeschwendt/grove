@@ -7,6 +7,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{Request, State};
+use axum::http::header::{HOST, ORIGIN};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -47,10 +48,11 @@ const LOOPBACK_ORIGINS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 /// still names the attacker. Every route, reads and the event stream included. A
 /// missing or unparseable `Host` fails closed — no browser omits it, and every
 /// client grove ships addresses the daemon by the literal it bound.
+#[inline]
 pub async fn host(State(bind): State<SocketAddr>, request: Request, next: Next) -> Response {
     let allowed = request
         .headers()
-        .get(axum::http::header::HOST)
+        .get(HOST)
         .and_then(|host| authority_host(host.to_str().ok()?))
         .is_some_and(|host| {
             LOOPBACK_ORIGINS
@@ -73,6 +75,7 @@ pub async fn host(State(bind): State<SocketAddr>, request: Request, next: Next) 
 /// `{:degraded,_}`, and its endpoint was listening before the post-boot ready signal
 /// — so a request arriving in that window was served. Carried as written; in v2 the
 /// window runs from `Daemon::bind` to the watcher's first roots read.
+#[inline]
 pub async fn readiness(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if !is_api(path) || READINESS_WHITELIST.contains(&path) {
@@ -100,6 +103,7 @@ pub async fn readiness(State(state): State<AppState>, request: Request, next: Ne
 /// present a loopback origin. Closing that needs request authentication, which is
 /// the work this guard stands in for.
 // ※ mutation-guard
+#[inline]
 pub async fn mutation(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let safe = matches!(
@@ -109,14 +113,13 @@ pub async fn mutation(request: Request, next: Next) -> Response {
     if safe || !is_api(path) {
         return next.run(request).await;
     }
-    let allowed = match request.headers().get(axum::http::header::ORIGIN) {
-        None => true,
-        Some(origin) => origin
+    let allowed = request.headers().get(ORIGIN).is_none_or(|origin| {
+        origin
             .to_str()
             .ok()
             .and_then(origin_host)
-            .is_some_and(|host| LOOPBACK_ORIGINS.contains(&host)),
-    };
+            .is_some_and(|host| LOOPBACK_ORIGINS.contains(&host))
+    });
     if allowed {
         return next.run(request).await;
     }
@@ -139,6 +142,13 @@ fn is_api(path: &str) -> bool {
 /// bare host, an authority carrying userinfo — and a `None` host is refused, so the
 /// unparseable cases fail closed rather than matching an empty string against the
 /// allowlist.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the one non-test caller is `mutation`; the tests call it directly"
+    )
+)]
 fn origin_host(origin: &str) -> Option<&str> {
     authority_host(origin.split_once("://")?.1.split(['/', '?', '#']).next()?)
 }
@@ -204,9 +214,9 @@ mod tests {
             ("/api/roots", Some("[::1]:7777"), StatusCode::OK),
             ("/api/roots", Some("127.9.9.9:7777"), StatusCode::OK),
         ] {
-            let request = host
-                .into_iter()
-                .fold(Request::get(path), |r, h| r.header(HOST, h));
+            let request = host.into_iter().fold(Request::get(path), |builder, name| {
+                builder.header(HOST, name)
+            });
             let response = app
                 .clone()
                 .oneshot(request.body(Body::empty()).unwrap())
@@ -252,7 +262,7 @@ mod tests {
             "userinfo could disguise the real host"
         );
         for host in [origin_host("null"), origin_host("http://")] {
-            assert!(!host.is_some_and(|h| LOOPBACK_ORIGINS.contains(&h)));
+            assert!(!host.is_some_and(|name| LOOPBACK_ORIGINS.contains(&name)));
         }
     }
 

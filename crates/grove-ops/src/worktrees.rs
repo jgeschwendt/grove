@@ -1,42 +1,63 @@
-//! Worktrees: a branch checked out under a root. **Declared** in the manifest (so
-//! it can carry settings git can't hold) and **realized** in git. Reconcile is
-//! two-way *additive* — create declared-but-missing, adopt in-git-but-undeclared
-//! — and never deletes. See `docs/worktrees.html`.
+//! Worktrees: a branch checked out under a root.
+//!
+//! **Declared** in the manifest (so it can carry settings git can't hold) and
+//! **realized** in git. Reconcile is two-way *additive* — create declared-but-missing,
+//! adopt in-git-but-undeclared — and never deletes. See `docs/worktrees.html`.
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::roots::{bare_dir, code_dir, manifest_path};
+use crate::env::{self, Fix};
+use crate::pool::{self, Promotion};
+use crate::roots::{self, bare_dir, code_dir, manifest_path};
 use crate::wire::WorktreeOutcomeStatus;
 use crate::{Error, git, manifest};
 
-/// A dotted name can never be a checkout: git refuses a ref component that begins
-/// with a dot, so no branch — and therefore no directory [`name_for`] derives from one
-/// — is ever spelled this way. A code dir holds checkouts and only checkouts, so a
-/// dotted entry there is somebody else's artefact and grove neither declares nor
-/// adopts it. A predicate rather than a list, because the rule is about what git
-/// permits, not about an enumerable set of names.
-pub(crate) fn is_reserved(name: &str) -> bool {
-    name.starts_with('.')
-}
-
-/// The directory name a branch checks out under: `feature/x` → `feature-x`.
+/// One line of a [`reconcile`] report: what happened to a single worktree in the
+/// additive convergence.
 ///
-/// The one branch-to-directory rule in grove. The trunk is named by it exactly as
-/// every user worktree is, so the trunk directory is not a special name — it is
-/// whichever checkout the manifest's `trunk` (or the bare's HEAD) points at.
-#[must_use]
-pub fn name_for(branch: &str) -> String {
-    branch.replace('/', "-")
+/// `recreated` — a declared-but-missing checkout re-realized; `adopted` — an
+/// undeclared in-git worktree written into the manifest; `failed` — a recreate that
+/// git refused (surfaced, never swallowed, so a wedged worktree is operator-visible
+/// rather than silently retried forever).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain wire record, built by literal in reconcile and its report tests"
+)]
+pub struct WorktreeOutcome {
+    /// The worktree's directory name.
+    pub name: String,
+    /// What happened to it.
+    pub status: WorktreeOutcomeStatus,
+    /// The reason git refused, when `status` is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A worktree with both views: what the manifest declares and whether git has it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "grove-api's wire test builds it with a struct literal"
+)]
 pub struct WorktreeStatus {
+    /// The worktree's directory name.
     pub name: String,
+    /// The branch the manifest declares for this worktree.
     pub branch: String,
+    /// The base the branch was declared to fork from, when one was named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// Realized in git (`git worktree list`).
@@ -55,28 +76,38 @@ pub struct WorktreeStatus {
     pub status: Option<git::Status>,
 }
 
-/// One line of a [`reconcile`] report: what happened to a single worktree in the
-/// additive convergence. `recreated` — a declared-but-missing checkout re-realized;
-/// `adopted` — an undeclared in-git worktree written into the manifest; `failed` — a
-/// recreate that git refused (surfaced, never swallowed, so a wedged worktree is
-/// operator-visible rather than silently retried forever).
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct WorktreeOutcome {
-    pub name: String,
-    pub status: WorktreeOutcomeStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+/// A dotted name can never be a checkout: git refuses a ref component that begins
+/// with a dot, so no branch — and therefore no directory [`name_for`] derives from one
+/// — is ever spelled this way. A code dir holds checkouts and only checkouts, so a
+/// dotted entry there is somebody else's artefact and grove neither declares nor
+/// adopts it. A predicate rather than a list, because the rule is about what git
+/// permits, not about an enumerable set of names.
+pub(crate) fn is_reserved(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// The directory name a branch checks out under: `feature/x` → `feature-x`.
+///
+/// The one branch-to-directory rule in grove. The trunk is named by it exactly as
+/// every user worktree is, so the trunk directory is not a special name — it is
+/// whichever checkout the manifest's `trunk` (or the bare's HEAD) points at.
+#[inline]
+#[must_use]
+pub fn name_for(branch: &str) -> String {
+    branch.replace('/', "-")
 }
 
 fn worktree_dir(home: &Path, slug: &str, name: &str) -> PathBuf {
     code_dir(home, slug).join(name)
 }
 
-/// Declare a worktree without realizing it — every user-facing declaration's one
-/// door. The manifest refuses a name another branch already holds; this refuses the
+/// Declare a worktree without realizing it — every user-facing declaration's one door.
+///
+/// The manifest refuses a name another branch already holds; this refuses the
 /// trunk's own directory, case-folded as APFS folds it, which the manifest cannot see
 /// (the trunk may be the bare's `HEAD`) and which `roots::converge_trunk` would
 /// otherwise refuse on every pass.
+#[inline]
 pub fn declare(
     home: &Path,
     slug: &str,
@@ -84,27 +115,30 @@ pub fn declare(
     branch: &str,
     base: Option<&str>,
 ) -> Result<(), Error> {
-    if let Ok(t) = crate::roots::trunk(home, slug)
-        && t.name.eq_ignore_ascii_case(name)
+    if let Ok(trunk) = roots::trunk(home, slug)
+        && trunk.name.eq_ignore_ascii_case(name)
     {
         return Err(Error::Conflict(format!(
             "`{name}` names the trunk checkout `{}` of {slug}; a worktree cannot take its \
              directory",
-            t.name
+            trunk.name
         )));
     }
     manifest::add_worktree(&manifest_path(home), slug, name, branch, base).map_err(Error::io)
 }
 
 /// Declare a worktree, then realize it — **claiming a warm pool slot when one is
-/// there**, and cold-checking-out when none is. Declaration persists, so a failed
-/// realize is retried by `reconcile` — same contract as roots.
+/// there**, and cold-checking-out when none is.
+///
+/// Declaration persists, so a failed realize is retried by `reconcile` — same
+/// contract as roots.
 ///
 /// The pool is claimed here, in the one function every realizer reaches, rather than
 /// at a caller: `grove tree add` with a daemon up declares and lets the engine's
 /// reconcile do the work, offline it calls this directly, and a hand-edited manifest
 /// arrives through `reconcile` — three entry points, one claim. A pool wired to only
 /// one of them is a pool that pays for itself and is never redeemed.
+#[inline]
 pub fn create(
     home: &Path,
     slug: &str,
@@ -118,12 +152,12 @@ pub fn create(
     // exactly the window that matters: between a `trunk` edit and the reconcile that
     // applies it, where `HEAD` still names the branch the root is leaving. A root
     // whose trunk cannot be resolved (no bare yet) keeps git's default.
-    let trunk = crate::roots::trunk(home, slug).ok().map(|t| t.branch);
+    let trunk = roots::trunk(home, slug).ok().map(|found| found.branch);
     let base = base.or(trunk.as_deref());
     // Declared before the promote, so a refused name never has a slot attached to its
     // branch and moved into place first.
     declare(home, slug, name, branch, base)?;
-    if crate::pool::promote(home, slug, name, branch, base)? == crate::pool::Promotion::Promoted {
+    if pool::promote(home, slug, name, branch, base)? == Promotion::Promoted {
         return Ok(());
     }
     git::worktree_add(
@@ -135,7 +169,7 @@ pub fn create(
     .map_err(Error::git)?;
     // Provision the new worktree's environment (declared shares). Best-effort: a
     // share hiccup must not fail the checkout — `reconcile`/`doctor` retries it.
-    let _ = crate::env::materialize(home, Some(slug), crate::env::Fix::Safe);
+    drop(env::materialize(home, Some(slug), Fix::Safe));
     Ok(())
 }
 
@@ -150,6 +184,7 @@ pub fn create(
 ///
 /// Undeclared is [`Error::NotDeclared`], matching the daemon route's 404 rather than
 /// v1's cheerful `removed <name>` at exit 0 over a worktree that never existed.
+#[inline]
 pub fn remove(home: &Path, slug: &str, name: &str) -> Result<(), Error> {
     // Validate the slug before it becomes a filesystem path — the same chokepoint
     // roots::remove applies, since both build a path we hand to git/the FS.
@@ -170,14 +205,14 @@ pub fn remove(home: &Path, slug: &str, name: &str) -> Result<(), Error> {
         && actual(home, slug)
             .map_err(Error::git)?
             .iter()
-            .any(|(n, _)| n == name)
+            .any(|entry| entry.0 == name)
     {
         // Never `--force`: take back grove's own shares so they can't block the
         // remove, and lay them again if git still refuses over a user's file.
-        let _ = crate::env::unlay(home, slug, name);
+        drop(env::unlay(home, slug, name));
         git::worktree_remove(&bare, &dir)
             .inspect_err(|_| {
-                let _ = crate::env::materialize(home, Some(slug), crate::env::Fix::Safe);
+                drop(env::materialize(home, Some(slug), Fix::Safe));
             })
             .map_err(Error::git)?;
     } else if bare.exists() {
@@ -193,6 +228,7 @@ pub fn remove(home: &Path, slug: &str, name: &str) -> Result<(), Error> {
 
 /// Declared ⋈ actual — every worktree with its present/declared status. Surfaces
 /// undeclared-in-git ones too, so the UI sees reality before the next adopt.
+#[inline]
 pub fn list(home: &Path, slug: &str) -> Result<Vec<WorktreeStatus>, Error> {
     let declared = manifest::list_worktrees(&manifest_path(home), slug).map_err(Error::io)?;
     let actual = actual(home, slug).map_err(Error::git)?;
@@ -201,39 +237,42 @@ pub fn list(home: &Path, slug: &str) -> Result<Vec<WorktreeStatus>, Error> {
 
     let mut out: Vec<WorktreeStatus> = declared
         .iter()
-        .map(|d| {
-            let present = actual.iter().any(|(n, _)| n == &d.name);
+        .map(|decl| {
+            let present = actual.iter().any(|entry| entry.0 == decl.name);
             WorktreeStatus {
-                name: d.name.clone(),
-                branch: d.branch.clone(),
-                base: d.base.clone(),
-                present,
+                base: decl.base.clone(),
+                branch: decl.branch.clone(),
                 declared: true,
-                status: present.then(|| checkout_status(&code, &d.name)).flatten(),
+                name: decl.name.clone(),
+                present,
+                status: present
+                    .then(|| checkout_status(&code, &decl.name))
+                    .flatten(),
             }
         })
         .collect();
 
-    for (name, branch) in &actual {
+    for entry in &actual {
+        let name = &entry.0;
         // An undeclared worktree is surfaced only when it carries a branch (an
         // adoption candidate). A detached undeclared checkout has no branch to
         // record and isn't adoptable, so it stays out of the list — a declared
         // detached one is already covered above via `present`.
-        if let Some(branch) = branch
-            && !declared.iter().any(|d| &d.name == name)
+        if let Some(branch) = entry.1.as_ref()
+            && !declared.iter().any(|decl| &decl.name == name)
         {
             out.push(WorktreeStatus {
-                name: name.clone(),
-                branch: branch.clone(),
                 base: None,
-                present: true,
+                branch: branch.clone(),
                 declared: false,
+                name: name.clone(),
+                present: true,
                 status: checkout_status(&code, name),
             });
         }
     }
 
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(out)
 }
 
@@ -248,13 +287,15 @@ fn checkout_status(code: &Path, name: &str) -> Option<git::Status> {
     git::status(&code.join(name)).ok()
 }
 
-/// The number of warm pool slots under [`crate::pool::pool_dir`] git knows about. The
-/// engine reads the observed count from here to converge toward the declared
+/// The number of warm pool slots under [`crate::pool::pool_dir`] git knows about.
+///
+/// The engine reads the observed count from here to converge toward the declared
 /// `pool.size`; doctor/list surface it. Counts registered worktrees whose path passes
 /// under the pool (so a stray non-worktree dir doesn't inflate it).
+#[inline]
 pub fn pool_count(home: &Path, slug: &str) -> Result<usize, Error> {
-    crate::pool::slots(home, slug)
-        .map(|s| s.len())
+    pool::slots(home, slug)
+        .map(|slots| slots.len())
         .map_err(Error::git)
 }
 
@@ -265,19 +306,20 @@ pub fn pool_count(home: &Path, slug: &str) -> Result<usize, Error> {
 ///
 /// Strict is load-bearing: `starts_with` is true for the pool DIRECTORY itself, so a
 /// worktree registered at the pool would count as a warm slot — and being the lowest
-/// path, `pool::next_slot` would hand `promote` the pool's own parent to move. Nothing
+/// path, `promote`'s slot pick would take the pool's own parent to move. Nothing
 /// grove writes can land there (a declared worktree is a single segment under the code
 /// dir), which is exactly why the backstop is worth keeping: the count and the promote
 /// pick both key off it.
 pub(crate) fn under_pool(home: &Path, slug: &str, wt: &Path) -> bool {
-    let pool = crate::pool::pool_dir(home, slug);
+    let pool = pool::pool_dir(home, slug);
     let pool = pool.canonicalize().unwrap_or(pool);
     wt.canonicalize()
-        .is_ok_and(|p| p != pool && p.starts_with(&pool))
+        .is_ok_and(|path| path != pool && path.starts_with(&pool))
 }
 
-/// Two-way additive convergence (never deletes a *live* worktree): create
-/// declared-but-missing worktrees, adopt in-git-but-undeclared ones into the
+/// Two-way additive convergence (never deletes a *live* worktree).
+///
+/// Create declared-but-missing worktrees, adopt in-git-but-undeclared ones into the
 /// manifest. Returns a per-worktree report of what converged.
 ///
 /// **Prunes git-level ghosts first.** A worktree dir removed out-of-band (a stray
@@ -288,6 +330,7 @@ pub(crate) fn under_pool(home: &Path, slug: &str, wt: &Path) -> bool {
 /// deleted-then-still-registered worktree is never mistaken for live. This deletes
 /// nothing real — the working tree is already gone.
 // ※ reconcile-additive
+#[inline]
 pub fn reconcile(home: &Path, slug: &str) -> Result<Vec<WorktreeOutcome>> {
     let mpath = manifest_path(home);
     let bare = bare_dir(home, slug);
@@ -295,66 +338,69 @@ pub fn reconcile(home: &Path, slug: &str) -> Result<Vec<WorktreeOutcome>> {
 
     // Best-effort: a prune hiccup must not abort the whole reconcile.
     if bare.exists() {
-        let _ = git::worktree_prune(&bare);
+        drop(git::worktree_prune(&bare));
     }
     let actual = actual(home, slug)?;
     let mut report = Vec::new();
 
-    for d in &declared {
-        if !actual.iter().any(|(n, _)| n == &d.name) {
+    for decl in &declared {
+        if !actual.iter().any(|entry| entry.0 == decl.name) {
             // A warm slot first, exactly as `create` does: this is the path a
             // `grove tree add` against a running daemon takes (declare, then the
             // engine's reconcile realizes), so the pool has to be claimed here or a
             // declared `pool.size` is pure disk cost. `Cold` — or a promote fault,
             // whose real cause the cold attempt reports — falls through.
             if matches!(
-                crate::pool::promote(home, slug, &d.name, &d.branch, d.base.as_deref()),
-                Ok(crate::pool::Promotion::Promoted)
+                pool::promote(home, slug, &decl.name, &decl.branch, decl.base.as_deref()),
+                Ok(Promotion::Promoted)
             ) {
                 report.push(WorktreeOutcome {
-                    name: d.name.clone(),
-                    status: WorktreeOutcomeStatus::Recreated,
                     error: None,
+                    name: decl.name.clone(),
+                    status: WorktreeOutcomeStatus::Recreated,
                 });
                 continue;
             }
             match git::worktree_add(
                 &bare,
-                &worktree_dir(home, slug, &d.name),
-                &d.branch,
-                d.base.as_deref(),
+                &worktree_dir(home, slug, &decl.name),
+                &decl.branch,
+                decl.base.as_deref(),
             ) {
                 Ok(()) => report.push(WorktreeOutcome {
-                    name: d.name.clone(),
-                    status: WorktreeOutcomeStatus::Recreated,
                     error: None,
+                    name: decl.name.clone(),
+                    status: WorktreeOutcomeStatus::Recreated,
                 }),
                 // Surface the failure instead of the old `let _ =`: a recreate that
                 // git refuses is reported (name + reason), not silently dropped.
-                Err(e) => report.push(WorktreeOutcome {
-                    name: d.name.clone(),
+                Err(error) => report.push(WorktreeOutcome {
+                    error: Some(format!("{error:#}")),
+                    name: decl.name.clone(),
                     status: WorktreeOutcomeStatus::Failed,
-                    error: Some(format!("{e:#}")),
                 }),
             }
         }
     }
 
-    for (name, branch) in &actual {
+    for entry in &actual {
+        let name = &entry.0;
         // Adoption needs a branch to record, so a detached checkout is never adopted.
         // A *declared* detached worktree is left entirely alone (present above → no
         // recreate; here → not adopted); an *undeclared* detached one is skipped until
         // it carries a branch.
-        let undeclared = !declared.iter().any(|d| d.name.eq_ignore_ascii_case(name));
-        if let Some(branch) = branch
+        let undeclared = !declared
+            .iter()
+            .any(|decl| decl.name.eq_ignore_ascii_case(name));
+        if let Some(branch) = entry.1.as_ref()
             && undeclared
             && manifest::validate_name(name).is_ok()
         {
             manifest::add_worktree(&mpath, slug, name, branch, None)?;
             report.push(WorktreeOutcome {
+                error: None,
                 name: name.clone(),
                 status: WorktreeOutcomeStatus::Adopted,
-                error: None,
             });
         }
     }
@@ -383,8 +429,8 @@ fn actual(home: &Path, slug: &str) -> Result<Vec<(String, Option<String>)>> {
     // there is no longer anything in its *name* to tell it apart. Which one it is is a
     // manifest question, asked once per pass. Unresolvable (a root with no bare yet)
     // excludes nothing — there are no worktrees to classify in that state anyway.
-    let trunk = crate::roots::trunk(home, slug).ok();
-    let trunk = trunk.as_ref().map(|t| t.name.as_str());
+    let trunk = roots::trunk(home, slug).ok();
+    let trunk = trunk.as_ref().map(|found| found.name.as_str());
     let mut out = Vec::new();
     for wt in git::worktree_list(&bare)? {
         let Some(name) = adoptable_name(&code, trunk, &wt.path) else {
@@ -406,6 +452,10 @@ fn actual(home: &Path, slug: &str) -> Result<Vec<(String, Option<String>)>> {
 /// - the **trunk**, which is a checkout the root owns rather than a worktree the
 ///   manifest declares: adopting it would put grove's own integration checkout in
 ///   `worktrees.<name>`, where a `tree remove` could delete it.
+#[expect(
+    clippy::single_call_fn,
+    reason = "its `?`s return None to skip a worktree, which a block inside actual's loop could not"
+)]
 fn adoptable_name(code: &Path, trunk: Option<&str>, wt: &Path) -> Option<String> {
     // git reports canonical paths; canonicalize again to match the canonical `code`,
     // falling back to the reported path if the dir was removed out-of-band.
@@ -415,41 +465,29 @@ fn adoptable_name(code: &Path, trunk: Option<&str>, wt: &Path) -> Option<String>
     let name = segs.next()?.as_os_str().to_str()?;
     // A direct child only, never nested below the code dir; a `..` or `.` is dotted.
     // The trunk by directory, not spelling: on APFS git reports a twin's spelling.
-    let trunk = trunk.is_some_and(|t| t == name || same_dir(&code.join(t), &code.join(name)));
-    (segs.next().is_none() && !is_reserved(name) && !trunk).then(|| name.to_string())
+    let trunk = trunk.is_some_and(|trunk_name| {
+        trunk_name == name || same_dir(&code.join(trunk_name), &code.join(name))
+    });
+    (segs.next().is_none() && !is_reserved(name) && !trunk).then(|| name.to_owned())
 }
 
 /// Do two paths name one directory? A case or Unicode twin does on a folding
 /// filesystem (APFS by default) and does not on a case-sensitive one, which no
 /// comparison of the names alone can tell apart. Never through a symlink: a link to
 /// the trunk is not the trunk's directory.
-pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!((a.symlink_metadata(), b.symlink_metadata()),
-        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+pub(crate) fn same_dir(first: &Path, second: &Path) -> bool {
+    matches!((first.symlink_metadata(), second.symlink_metadata()),
+        (Ok(left), Ok(right)) if (left.dev(), left.ino()) == (right.dev(), right.ino()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
+
     use tempfile::TempDir;
 
-    fn git(cwd: &Path, args: &[&str]) {
-        assert!(
-            crate::git::git_command()
-                .args(args)
-                .current_dir(cwd)
-                .status()
-                .unwrap()
-                .success(),
-            "git {args:?}"
-        );
-    }
-
-    /// A home with one cloned root `o/r` (bare + a `main` trunk checkout).
-    fn home_with_root(tmp: &TempDir) -> PathBuf {
-        crate::testfix::home_with_root(tmp)
-    }
+    use super::*;
+    use crate::testfix::{git, home_with_root};
 
     /// The warm pool is claimed by the realizer, not by one caller — so a slot is
     /// redeemed whether the worktree arrives through `grove tree add` offline
@@ -461,7 +499,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = home_with_root(&tmp);
 
-        crate::pool::fill(&home, "o/r").unwrap();
+        pool::fill(&home, "o/r").map(drop).unwrap();
         assert_eq!(pool_count(&home, "o/r").unwrap(), 1);
         create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         assert!(home.join("code/o/r/feat/README.md").is_file());
@@ -472,8 +510,8 @@ mod tests {
         );
 
         // The daemon's path: declare only, then let reconcile realize it.
-        crate::pool::fill(&home, "o/r").unwrap();
-        crate::manifest::add_worktree(
+        pool::fill(&home, "o/r").map(drop).unwrap();
+        manifest::add_worktree(
             &manifest_path(&home),
             "o/r",
             "second",
@@ -483,9 +521,8 @@ mod tests {
         .unwrap();
         let report = reconcile(&home, "o/r").unwrap();
         assert!(
-            report
-                .iter()
-                .any(|o| o.name == "second" && o.status == WorktreeOutcomeStatus::Recreated),
+            report.iter().any(|outcome| outcome.name == "second"
+                && outcome.status == WorktreeOutcomeStatus::Recreated),
             "{report:?}"
         );
         assert!(home.join("code/o/r/second/README.md").is_file());
@@ -525,11 +562,11 @@ mod tests {
     /// the repo — so git sees both as untracked in every worktree — plus `feat`.
     fn home_with_shares(tmp: &TempDir) -> PathBuf {
         let home = home_with_root(tmp);
-        let m = manifest_path(&home);
-        std::fs::write(home.join("code/o/r/main/.envrc"), "x").unwrap();
-        std::fs::write(home.join("code/o/r/main/local.json"), "{}").unwrap();
-        crate::manifest::add_share(&m, "o/r", "symlink", &[".envrc"]).unwrap();
-        crate::manifest::add_share(&m, "o/r", "copy", &["local.json"]).unwrap();
+        let mpath = manifest_path(&home);
+        fs::write(home.join("code/o/r/main/.envrc"), "x").unwrap();
+        fs::write(home.join("code/o/r/main/local.json"), "{}").unwrap();
+        manifest::add_share(&mpath, "o/r", "symlink", &[".envrc"]).unwrap();
+        manifest::add_share(&mpath, "o/r", "copy", &["local.json"]).unwrap();
         create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         home
     }
@@ -553,10 +590,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = home_with_shares(&tmp);
         let feat = home.join("code/o/r/feat");
-        std::fs::write(feat.join("local.json"), "edited").unwrap();
+        fs::write(feat.join("local.json"), "edited").unwrap();
         assert_eq!(remove(&home, "o/r", "feat").unwrap_err().code(), "git");
         assert_eq!(
-            std::fs::read_to_string(feat.join("local.json")).unwrap(),
+            fs::read_to_string(feat.join("local.json")).unwrap(),
             "edited"
         );
         assert!(feat.join(".envrc").is_symlink());
@@ -569,9 +606,9 @@ mod tests {
         for mode in ["symlink", "copy"] {
             let tmp = TempDir::new().unwrap();
             let home = home_with_root(&tmp);
-            crate::manifest::add_share(&manifest_path(&home), "o/r", mode, &["README.md"]).unwrap();
+            manifest::add_share(&manifest_path(&home), "o/r", mode, &["README.md"]).unwrap();
             create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
-            remove(&home, "o/r", "feat").unwrap_or_else(|e| panic!("{mode}: {e}"));
+            remove(&home, "o/r", "feat").unwrap_or_else(|error| panic!("{mode}: {error}"));
         }
     }
 
@@ -585,7 +622,7 @@ mod tests {
         let main = home.join("code/o/r/main");
         for twin in ["Main", "main"] {
             manifest::add_worktree(&manifest_path(&home), "o/r", twin, "main", None).unwrap();
-            let _ = crate::env::unlay(&home, "o/r", twin);
+            drop(env::unlay(&home, "o/r", twin));
             remove(&home, "o/r", twin).unwrap();
             assert!(main.join(".envrc").is_file() && main.join("README.md").is_file());
         }
@@ -601,14 +638,14 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let home = home_with_root(&tmp);
             create(&home, "o/r", live, "live", Some("main")).unwrap();
-            std::fs::write(bare_dir(&home, "o/r").join("info/exclude"), "secret.env").unwrap();
+            fs::write(bare_dir(&home, "o/r").join("info/exclude"), "secret.env").unwrap();
             let secret = code_dir(&home, "o/r").join(live).join("secret.env");
-            std::fs::write(&secret, "s").unwrap();
+            fs::write(&secret, "s").unwrap();
             let mpath = manifest_path(&home);
             let mut doc: toml_edit::DocumentMut =
-                std::fs::read_to_string(&mpath).unwrap().parse().unwrap();
+                fs::read_to_string(&mpath).unwrap().parse().unwrap();
             doc["roots"]["o/r"]["worktrees"][twin]["branch"] = toml_edit::value("twin");
-            std::fs::write(&mpath, doc.to_string()).unwrap();
+            fs::write(&mpath, doc.to_string()).unwrap();
             remove(&home, "o/r", twin).unwrap();
             assert!(secret.is_file(), "{live:?}");
             assert_eq!(
@@ -624,9 +661,9 @@ mod tests {
     fn worktree_outcome_serializes_to_the_same_wire_shape_as_before() {
         assert_eq!(
             serde_json::to_value(WorktreeOutcome {
+                error: None,
                 name: "feat".into(),
                 status: WorktreeOutcomeStatus::Recreated,
-                error: None,
             })
             .unwrap(),
             serde_json::json!({"name": "feat", "status": "recreated"})
@@ -648,7 +685,7 @@ mod tests {
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
         let trunk = code.join("main");
         git(&trunk, &["checkout", "-q", "-b", "canary"]);
-        std::fs::write(trunk.join("AHEAD.md"), "canary only").unwrap();
+        fs::write(trunk.join("AHEAD.md"), "canary only").unwrap();
         git(&trunk, &[&id[..], &["add", "."]].concat());
         git(
             &trunk,
@@ -656,10 +693,9 @@ mod tests {
         );
         git(&trunk, &["checkout", "-q", "main"]);
         let mpath = manifest_path(&home);
-        let mut doc: toml_edit::DocumentMut =
-            std::fs::read_to_string(&mpath).unwrap().parse().unwrap();
+        let mut doc: toml_edit::DocumentMut = fs::read_to_string(&mpath).unwrap().parse().unwrap();
         doc["roots"]["o/r"]["trunk"] = toml_edit::value("canary");
-        std::fs::write(&mpath, doc.to_string()).unwrap();
+        fs::write(&mpath, doc.to_string()).unwrap();
 
         create(&home, "o/r", "feat", "feature/x", None).unwrap();
 
@@ -692,7 +728,7 @@ mod tests {
 
         let mpath = manifest_path(&home);
         manifest::add_worktree(&mpath, "o/r", "feature-x", "feature/x", None).unwrap();
-        crate::pool::fill(&home, "o/r").unwrap();
+        pool::fill(&home, "o/r").map(drop).unwrap();
         let err = create(&home, "o/r", "feature-x", "feature-x", None).unwrap_err();
         assert!(
             err.to_string()
@@ -749,17 +785,16 @@ mod tests {
         );
 
         // Visible immediately as present-but-undeclared...
-        let s = list(&home, "o/r")
+        let listed = list(&home, "o/r")
             .unwrap()
             .into_iter()
             .find(|w| w.name == "stray")
             .unwrap();
-        assert!(s.present && !s.declared);
+        assert!(listed.present && !listed.declared);
 
         // ...then reconcile writes it into the manifest.
-        reconcile(&home, "o/r").unwrap();
-        let declared =
-            manifest::list_worktrees(&crate::roots::manifest_path(&home), "o/r").unwrap();
+        drop(reconcile(&home, "o/r").unwrap());
+        let declared = manifest::list_worktrees(&manifest_path(&home), "o/r").unwrap();
         assert!(
             declared
                 .iter()
@@ -774,8 +809,8 @@ mod tests {
         let bare = bare_dir(&home, "o/r");
         // A slot in the root's pool carrying a BRANCH (not detached) — a basename-only
         // exclusion would have listed/adopted it; the path-based rule must not.
-        let slot = crate::pool::pool_dir(&home, "o/r").join("slot-1");
-        std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        let slot = pool::pool_dir(&home, "o/r").join("slot-1");
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
         git(
             &bare,
             &[
@@ -795,9 +830,8 @@ mod tests {
                 .all(|w| w.name != "slot-1"),
             "pool slot never listed"
         );
-        reconcile(&home, "o/r").unwrap();
-        let declared =
-            manifest::list_worktrees(&crate::roots::manifest_path(&home), "o/r").unwrap();
+        drop(reconcile(&home, "o/r").unwrap());
+        let declared = manifest::list_worktrees(&manifest_path(&home), "o/r").unwrap();
         assert!(
             declared.iter().all(|w| w.name != "slot-1"),
             "pool slot never adopted"
@@ -827,7 +861,7 @@ mod tests {
         );
         assert!(!home.join("code/o/r/feat").exists());
 
-        reconcile(&home, "o/r").unwrap();
+        drop(reconcile(&home, "o/r").unwrap());
         assert!(home.join("code/o/r/feat/README.md").exists(), "recreated");
     }
 
@@ -842,15 +876,14 @@ mod tests {
         create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
 
         let dir = home.join("code/o/r/feat");
-        std::fs::remove_dir_all(&dir).unwrap(); // stray `rm -rf`, still registered in git
+        fs::remove_dir_all(&dir).unwrap(); // stray `rm -rf`, still registered in git
         assert!(!dir.exists());
 
         let report = reconcile(&home, "o/r").unwrap();
         assert!(dir.join("README.md").exists(), "recreated after prune");
         assert!(
-            report
-                .iter()
-                .any(|o| o.name == "feat" && o.status == WorktreeOutcomeStatus::Recreated),
+            report.iter().any(|outcome| outcome.name == "feat"
+                && outcome.status == WorktreeOutcomeStatus::Recreated),
             "recreate surfaced in the report: {report:?}"
         );
     }
@@ -866,7 +899,7 @@ mod tests {
 
         let bare = bare_dir(&home, "o/r");
         let dir = home.join("code/o/r/feat");
-        std::fs::remove_dir_all(&dir).unwrap(); // still registered in git
+        fs::remove_dir_all(&dir).unwrap(); // still registered in git
 
         remove(&home, "o/r", "feat").unwrap();
 
@@ -880,7 +913,7 @@ mod tests {
                 != Some("feat")),
             "git no longer lists the pruned worktree"
         );
-        reconcile(&home, "o/r").unwrap();
+        drop(reconcile(&home, "o/r").unwrap());
         assert!(
             list(&home, "o/r").unwrap().iter().all(|w| w.name != "feat"),
             "reconcile does not resurrect the deleted worktree"
@@ -896,20 +929,13 @@ mod tests {
         let home = home_with_root(&tmp);
         // `w` holds branch `shared`; declare `w2` on the SAME branch, manifest-only.
         create(&home, "o/r", "w", "shared", Some("main")).unwrap();
-        manifest::add_worktree(
-            &crate::roots::manifest_path(&home),
-            "o/r",
-            "w2",
-            "shared",
-            None,
-        )
-        .unwrap();
+        manifest::add_worktree(&manifest_path(&home), "o/r", "w2", "shared", None).unwrap();
 
         // reconcile can't check out `shared` a second time → w2 recreate fails.
         let report = reconcile(&home, "o/r").unwrap();
         let failed = report
             .iter()
-            .find(|o| o.name == "w2")
+            .find(|outcome| outcome.name == "w2")
             .expect("w2 in the report");
         assert_eq!(failed.status, WorktreeOutcomeStatus::Failed);
         // git reworded this (older: "already checked out"; newer: "already used
@@ -937,17 +963,20 @@ mod tests {
         git(&wt, &["switch", "--detach"]);
 
         // Presence survives the detach: still present + declared at `list`.
-        let s = list(&home, "o/r")
+        let listed = list(&home, "o/r")
             .unwrap()
             .into_iter()
             .find(|w| w.name == "feat")
             .expect("declared worktree still listed");
-        assert!(s.present && s.declared, "detached worktree present: {s:?}");
+        assert!(
+            listed.present && listed.declared,
+            "detached worktree present: {listed:?}"
+        );
 
         // Reconcile leaves it alone — no recreate, no failed outcome for `feat`.
         let report = reconcile(&home, "o/r").unwrap();
         assert!(
-            report.iter().all(|o| o.name != "feat"),
+            report.iter().all(|outcome| outcome.name != "feat"),
             "detached declared worktree neither recreated nor failed: {report:?}"
         );
         assert!(wt.join("README.md").exists(), "worktree left intact");
@@ -963,7 +992,7 @@ mod tests {
         let bare = bare_dir(&home, "o/r");
         // A worktree OUTSIDE the root dir entirely.
         let outside = tmp.path().join("elsewhere/x");
-        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
         git(
             &bare,
             &[
@@ -980,9 +1009,8 @@ mod tests {
             list(&home, "o/r").unwrap().iter().all(|w| w.name != "x"),
             "out-of-tree worktree not listed under the root"
         );
-        reconcile(&home, "o/r").unwrap();
-        let declared =
-            manifest::list_worktrees(&crate::roots::manifest_path(&home), "o/r").unwrap();
+        drop(reconcile(&home, "o/r").unwrap());
+        let declared = manifest::list_worktrees(&manifest_path(&home), "o/r").unwrap();
         assert!(
             declared.iter().all(|w| w.name != "x"),
             "out-of-tree worktree not adopted into the manifest"

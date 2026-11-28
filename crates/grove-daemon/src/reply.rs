@@ -17,51 +17,54 @@ use grove_api::{ApiError, Envelope, ErrorCode};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::logs::redact;
+
 /// A route's answer: an HTTP status paired with the envelope body.
+#[derive(Debug)]
 pub struct Reply<T> {
-    status: StatusCode,
     body: Envelope<T>,
+    status: StatusCode,
 }
 
 impl<T> Reply<T> {
-    /// `200 OK` carrying `data`.
-    pub const fn ok(data: T) -> Self {
-        Self {
-            status: StatusCode::OK,
-            body: Envelope::ok(data),
-        }
-    }
-
     /// A failure envelope under `status`.
+    #[inline]
     #[must_use]
     pub const fn fail(status: StatusCode, error: ApiError) -> Self {
         Self {
-            status,
             body: Envelope::Err(error),
+            status,
+        }
+    }
+
+    /// `200 OK` carrying `data`.
+    #[inline]
+    pub const fn ok(data: T) -> Self {
+        Self {
+            body: Envelope::ok(data),
+            status: StatusCode::OK,
         }
     }
 }
 
 impl<T: Serialize> IntoResponse for Reply<T> {
+    #[inline]
     fn into_response(self) -> Response {
         // Serialized by hand rather than through `Json` so a serialization failure
         // is still an envelope: `Json`'s own error path writes a bare text body,
         // which would be the one response on this surface that isn't the contract.
         match serde_json::to_value(&self.body) {
-            Ok(mut body) => {
-                scrub(&mut body);
-                (
-                    self.status,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    body.to_string(),
-                )
-                    .into_response()
-            }
-            Err(e) => error_response(
+            Ok(body) => (
+                self.status,
+                [(header::CONTENT_TYPE, "application/json")],
+                scrub(body).to_string(),
+            )
+                .into_response(),
+            Err(reason) => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ApiError::new(
                     ErrorCode::Error,
-                    format!("response serialization failed: {e}"),
+                    format!("response serialization failed: {reason}"),
                 ),
             ),
         }
@@ -74,17 +77,22 @@ impl<T: Serialize> IntoResponse for Reply<T> {
 /// passes rather than at each field that might carry one. `stream::wire` runs the
 /// same pass over every SSE frame, so the manifest keeps a URL whole and the wire
 /// never does.
-pub(crate) fn scrub(value: &mut Value) {
+pub(crate) fn scrub(value: Value) -> Value {
     match value {
-        Value::String(s) => *s = crate::logs::redact(s),
-        Value::Array(items) => items.iter_mut().for_each(scrub),
-        Value::Object(map) => map.values_mut().for_each(scrub),
-        _ => {}
+        Value::String(text) => Value::String(redact(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(scrub).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, inner)| (key, scrub(inner)))
+                .collect(),
+        ),
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_)) => other,
     }
 }
 
 /// A failure response with no payload type in hand — the guards and the router
 /// fallbacks, which answer before any route's `data` type is known.
+#[inline]
 #[must_use]
 pub fn error_response(status: StatusCode, error: ApiError) -> Response {
     Reply::<Value>::fail(status, error).into_response()
@@ -95,12 +103,13 @@ mod tests {
     use super::{Reply, error_response};
     use axum::body::to_bytes;
     use axum::http::StatusCode;
-    use axum::response::IntoResponse;
+    use axum::response::{IntoResponse as _, Response};
     use grove_api::routes::{HealthData, HealthStatus};
     use grove_api::{ApiError, ErrorCode};
     use serde_json::{Value, json};
+    use std::collections::HashMap;
 
-    async fn body_of(response: axum::response::Response) -> Value {
+    async fn body_of(response: Response) -> Value {
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
@@ -127,7 +136,7 @@ mod tests {
     /// A body that cannot be serialized still answers in the envelope, at 500.
     #[tokio::test]
     async fn an_unserializable_reply_is_an_error_envelope() {
-        let response = Reply::ok(std::collections::HashMap::from([((1, 2), 3)])).into_response();
+        let response = Reply::ok(HashMap::from([((1, 2), 3)])).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             body_of(response).await,

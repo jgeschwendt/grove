@@ -44,13 +44,21 @@
 //! `status` keeps answering while a clone drags for minutes — v1's invariant "no
 //! foreground ops call inside an engine callback", carried.
 
+#![expect(
+    clippy::pub_use,
+    reason = "the engine's surface is flat: consumers name these as engine::X, and a lint attribute on a `use` is ignored"
+)]
+
 mod permits;
 mod set;
 mod status;
 
-use std::path::PathBuf;
+use std::cmp::Ordering::{Equal, Greater, Less};
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use grove_api::events::{Event, TaskKind, TaskOutcome};
 use grove_api::policy::{
@@ -58,7 +66,8 @@ use grove_api::policy::{
 };
 use grove_api::status::{RootStatus, SyncNote};
 use grove_ops::clock::Clock;
-use grove_ops::roots::{Applied, SyncReport};
+use grove_ops::roots::{self, Applied, SyncReport};
+use grove_ops::{pool, worktrees};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::EventBus;
@@ -81,12 +90,119 @@ pub use status::{DiskStatus, Transition, disk_status, next_status};
 /// the reconcile is dispatched, not when it reaches a permit.
 pub const DEFAULT_CLONE_LIMIT: usize = 4;
 
-/// What the dashboard's sync surface reads: is one pending or running, and what did
-/// the last one leave behind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SyncInfo {
-    pub syncing: bool,
-    pub note: Option<SyncNote>,
+/// What a background task brings back. `Crashed` is v1's `:DOWN` on a bg task: the
+/// op produced no result at all, which is a different fact from an op that failed.
+enum BgOutcome {
+    Crashed,
+    /// The reconcile never ran: no clone permit was free, and the lane was released
+    /// rather than held while one came available. Re-armed and parked, not failed.
+    Deferred,
+    Fill(Result<usize, grove_ops::Error>),
+    Reconcile(Result<Applied, grove_ops::Error>, Option<PoolRead>),
+    Sync(Result<SyncReport, grove_ops::Error>),
+}
+
+/// Everything an engine needs from the daemon around it. One value, cloned per
+/// engine — the fields are all handles.
+#[derive(Clone)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct Deps {
+    /// The clock every engine's deadlines and waits run on.
+    pub clock: Arc<dyn Clock>,
+    /// The clone bound and its waiter registry, shared across every root.
+    pub clones: Arc<ClonePermits>,
+    /// The bus every engine publishes its task and sync events on.
+    pub events: EventBus,
+    /// The grove home the declared roots live under.
+    pub home: PathBuf,
+    /// The per-root lanes every git-writing op runs on.
+    pub lanes: Arc<Lanes>,
+}
+
+/// The driver's state. Owned by exactly one task, so none of it is behind a lock:
+/// every read and write happens in the message loop below.
+struct Driver {
+    bg: Option<TaskKind>,
+    deps: Deps,
+    /// Why the last reconcile left this root `degraded`.
+    ///
+    /// Written by every path that *enters* `degraded` and read only while the status
+    /// is still that, so a text can neither be missing under a fresh degrade nor
+    /// outlive the one it describes — [`Driver::status_info`] is where the second
+    /// half of that is enforced.
+    error: Option<String>,
+    /// A pool converge failed; wait for the next real event rather than
+    /// re-dispatching into the same failure on a still-true level condition.
+    fill_blocked: bool,
+    /// A freed permit's wake-up, held only for the [`Driver::drive`] it triggered: a
+    /// reconcile dispatched there carries it into its try, and anything else declines
+    /// it on the spot so the next parked driver is woken instead.
+    poke: Option<Poke>,
+    /// The observed warm-slot count — **a hint, not truth**. The one cache in a
+    /// files-authoritative system, and audited as such: `pool.fill` re-observes disk
+    /// before mutating, so a stale hint costs at most one no-op fill, never an
+    /// over-fill.
+    pool: usize,
+    reconcile_pending: bool,
+    slug: Arc<str>,
+    status: RootStatus,
+    /// Set by [`Engine::stop`], read at the head of the lane by a queued reconcile.
+    stopped: Arc<AtomicBool>,
+    sync_note: Option<SyncNote>,
+    sync_pending: bool,
+    /// The declared warm-slot target, re-read by every reconcile task.
+    target: usize,
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+/// A handle on one root's engine. Cloning it addresses the same driver.
+#[derive(Clone, Debug)]
+pub struct Engine {
+    slug: Arc<str>,
+    stopped: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+/// Why an engine could not answer.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the one way an engine fails to answer; consumers match it whole"
+)]
+pub enum EngineError {
+    /// The driver is gone — the root was undeclared, or the daemon is shutting down.
+    NoEngine,
+}
+
+/// The driver's mailbox vocabulary.
+enum Msg {
+    BgDone(TaskKind, BgOutcome, Option<ClonePermit>),
+    /// A clone permit came free and this driver was at the front of the registry:
+    /// re-drive the reconcile that deferred, handing it the poke to consume.
+    PermitFreed(Poke),
+    /// The manifest changed (or was re-announced): re-derive, mark a reconcile.
+    RootsChanged,
+    Status(oneshot::Sender<StatusInfo>),
+    Stop,
+    /// Accept-only: set the flag, kick the driver, answer at once.
+    Sync(oneshot::Sender<()>),
+    SyncInfo(oneshot::Sender<SyncInfo>),
+}
+
+/// What a reconcile learned about the root's warm pool while it held the lane: the
+/// declared target, and what is actually on disk.
+///
+/// Both, not just the target: the observed count is the driver's convergence input
+/// and a reconcile is where a slot gets *claimed* (a declared-but-missing worktree
+/// promotes one), so reading only the target leaves the hint stale-high and starves
+/// the refill that should follow.
+#[derive(Clone, Copy, Debug)]
+struct PoolRead {
+    observed: usize,
+    target: usize,
 }
 
 /// A root's cached status and, while it is `degraded`, the text of the failure that
@@ -102,32 +218,34 @@ pub struct SyncInfo {
 /// `status-is-a-cache`): a restarted daemon re-derives the status from disk and
 /// re-earns the text on its next reconcile.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct StatusInfo {
-    pub status: RootStatus,
+    /// Why the root is `degraded`, while it is.
     pub error: Option<String>,
+    /// The root's cached status.
+    pub status: RootStatus,
 }
 
-/// Why an engine could not answer.
-#[derive(Debug)]
-pub enum EngineError {
-    /// The driver is gone — the root was undeclared, or the daemon is shutting down.
-    NoEngine,
+/// What the dashboard's sync surface reads: is one pending or running, and what did
+/// the last one leave behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct SyncInfo {
+    /// What the last sync left behind, if it left a note.
+    pub note: Option<SyncNote>,
+    /// Whether a sync is pending or running.
+    pub syncing: bool,
 }
 
-/// Everything an engine needs from the daemon around it. One value, cloned per
-/// engine — the fields are all handles.
-#[derive(Clone)]
-pub struct Deps {
-    pub home: PathBuf,
-    pub lanes: Arc<Lanes>,
-    pub events: EventBus,
-    pub clock: Arc<dyn Clock>,
-    /// The clone bound and its waiter registry, shared across every root.
-    pub clones: Arc<ClonePermits>,
-}
-
-impl std::fmt::Debug for Deps {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Deps {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Deps")
             .field("home", &self.home)
             .field("clones", &self.clones.available())
@@ -135,111 +253,92 @@ impl std::fmt::Debug for Deps {
     }
 }
 
-/// A handle on one root's engine. Cloning it addresses the same driver.
-#[derive(Clone, Debug)]
-pub struct Engine {
-    slug: Arc<str>,
-    tx: mpsc::UnboundedSender<Msg>,
-    stopped: Arc<AtomicBool>,
-}
-
-/// The driver's mailbox vocabulary.
-enum Msg {
-    /// The manifest changed (or was re-announced): re-derive, mark a reconcile.
-    RootsChanged,
-    Status(oneshot::Sender<StatusInfo>),
-    SyncInfo(oneshot::Sender<SyncInfo>),
-    /// Accept-only: set the flag, kick the driver, answer at once.
-    Sync(oneshot::Sender<()>),
-    /// A clone permit came free and this driver was at the front of the registry:
-    /// re-drive the reconcile that deferred, handing it the poke to consume.
-    PermitFreed(Poke),
-    BgDone(TaskKind, BgOutcome, Option<ClonePermit>),
-    Stop,
-}
-
-/// What a background task brings back. `Crashed` is v1's `:DOWN` on a bg task: the
-/// op produced no result at all, which is a different fact from an op that failed.
-enum BgOutcome {
-    Reconcile(Result<Applied, grove_ops::Error>, Option<PoolRead>),
-    /// The reconcile never ran: no clone permit was free, and the lane was released
-    /// rather than held while one came available. Re-armed and parked, not failed.
-    Deferred,
-    Sync(Result<SyncReport, grove_ops::Error>),
-    Fill(Result<usize, grove_ops::Error>),
-    Crashed,
-}
-
-/// What a reconcile learned about the root's warm pool while it held the lane: the
-/// declared target, and what is actually on disk.
-///
-/// Both, not just the target: the observed count is the driver's convergence input
-/// and a reconcile is where a slot gets *claimed* (a declared-but-missing worktree
-/// promotes one), so reading only the target leaves the hint stale-high and starves
-/// the refill that should follow.
-#[derive(Clone, Copy, Debug)]
-struct PoolRead {
-    target: u32,
-    observed: usize,
-}
-
 impl Engine {
+    async fn ask<T>(&self, msg: impl FnOnce(oneshot::Sender<T>) -> Msg) -> Result<T, EngineError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(msg(tx))
+            .map_err(|_error| EngineError::NoEngine)?;
+        rx.await.map_err(|_error| EngineError::NoEngine)
+    }
+
+    /// Tell the engine the declared set changed. Fire-and-forget: the engine
+    /// re-derives and re-dispatches a reconcile on its own schedule.
+    #[inline]
+    pub fn roots_changed(&self) {
+        // a stopped driver has nobody to tell
+        self.tx.send(Msg::RootsChanged).unwrap_or_default();
+    }
+
+    /// The root this engine drives.
+    #[inline]
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+
     /// Start a driver for `slug` and return its handle.
     ///
     /// The engine begins `unknown` with a reconcile pending and derives from disk in
     /// its first loop iteration — never inside `start`, so a caller starting a dozen
     /// engines is not serialized behind a dozen filesystem reads.
+    #[expect(
+        clippy::impl_trait_in_params,
+        reason = "callers pass both &str and String"
+    )]
+    #[inline]
     #[must_use]
     pub fn start(deps: Deps, slug: impl Into<String>) -> Self {
         let slug: Arc<str> = Arc::from(slug.into());
         let (tx, rx) = mpsc::unbounded_channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let driver = Driver {
-            slug: Arc::clone(&slug),
-            deps,
-            status: RootStatus::Unknown,
-            error: None,
-            target: 0,
-            pool: 0,
             bg: None,
+            deps,
+            error: None,
             fill_blocked: false,
             poke: None,
+            pool: 0,
             reconcile_pending: true,
-            sync_pending: false,
-            sync_note: None,
-            tx: tx.clone(),
+            slug: Arc::clone(&slug),
+            status: RootStatus::Unknown,
             stopped: Arc::clone(&stopped),
+            sync_note: None,
+            sync_pending: false,
+            target: 0,
+            tx: tx.clone(),
         };
-        tokio::spawn(driver.run(rx));
-        Self { slug, tx, stopped }
-    }
-
-    /// The root this engine drives.
-    #[must_use]
-    pub fn slug(&self) -> &str {
-        &self.slug
-    }
-
-    /// Tell the engine the declared set changed. Fire-and-forget: the engine
-    /// re-derives and re-dispatches a reconcile on its own schedule.
-    pub fn roots_changed(&self) {
-        let _ = self.tx.send(Msg::RootsChanged);
+        drop(tokio::spawn(driver.run(rx)));
+        Self { slug, stopped, tx }
     }
 
     /// This root's cached status.
+    #[inline]
     pub async fn status(&self) -> Result<RootStatus, EngineError> {
         self.status_info().await.map(|info| info.status)
     }
 
     /// This root's cached status and, while it is `degraded`, why — the pair every
     /// view that renders a degraded root needs. See [`StatusInfo`].
+    #[inline]
     pub async fn status_info(&self) -> Result<StatusInfo, EngineError> {
         self.ask(Msg::Status).await
     }
 
-    /// Whether a sync is pending or running, and the last one's note.
-    pub async fn sync_info(&self) -> Result<SyncInfo, EngineError> {
-        self.ask(Msg::SyncInfo).await
+    /// Stop the driver.
+    ///
+    /// Explicit rather than "drop the last handle": a background task holds a sender
+    /// so it can report its outcome, so an undeclared root would otherwise stay alive
+    /// for the length of its in-flight clone. A reconcile still queued on the lane
+    /// never begins — it neither takes a clone permit nor reaches `realize` — but
+    /// grove-ops work already running cannot be cancelled: it runs to completion and
+    /// reports to a mailbox nobody reads.
+    #[inline]
+    pub fn stop(&self) {
+        // Stop first: a deferral that sees the flag must land behind it, or the dying
+        // driver parks for a poke it never takes.
+        self.tx.send(Msg::Stop).unwrap_or_default();
+        self.stopped.store(true, Ordering::Release);
     }
 
     /// Request a sync. **Accept-only** (invariant `push-only`): this returns as soon
@@ -251,148 +350,177 @@ impl Engine {
     /// `ready`, so the completion broadcast follows the root reaching it. A
     /// `degraded` root — which the engine leaves only on a dispatched reconcile —
     /// holds the request, and `syncing`, until one arrives.
+    #[inline]
     pub async fn sync(&self) -> Result<(), EngineError> {
         self.ask(Msg::Sync).await
     }
 
-    /// Stop the driver.
-    ///
-    /// Explicit rather than "drop the last handle": a background task holds a sender
-    /// so it can report its outcome, so an undeclared root would otherwise stay alive
-    /// for the length of its in-flight clone. A reconcile still queued on the lane
-    /// never begins — it neither takes a clone permit nor reaches `realize` — but
-    /// grove-ops work already running cannot be cancelled: it runs to completion and
-    /// reports to a mailbox nobody reads.
-    pub fn stop(&self) {
-        // Stop first: a deferral that sees the flag must land behind it, or the dying
-        // driver parks for a poke it never takes.
-        let _ = self.tx.send(Msg::Stop);
-        self.stopped.store(true, Ordering::Release);
+    /// Whether a sync is pending or running, and the last one's note.
+    #[inline]
+    pub async fn sync_info(&self) -> Result<SyncInfo, EngineError> {
+        self.ask(Msg::SyncInfo).await
     }
-
-    async fn ask<T>(&self, msg: impl FnOnce(oneshot::Sender<T>) -> Msg) -> Result<T, EngineError> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(msg(tx)).map_err(|_| EngineError::NoEngine)?;
-        rx.await.map_err(|_| EngineError::NoEngine)
-    }
-}
-
-/// The driver's state. Owned by exactly one task, so none of it is behind a lock:
-/// every read and write happens in the message loop below.
-struct Driver {
-    slug: Arc<str>,
-    deps: Deps,
-    status: RootStatus,
-    /// Why the last reconcile left this root `degraded`.
-    ///
-    /// Written by every path that *enters* `degraded` and read only while the status
-    /// is still that, so a text can neither be missing under a fresh degrade nor
-    /// outlive the one it describes — [`Driver::status_info`] is where the second
-    /// half of that is enforced.
-    error: Option<String>,
-    /// The declared warm-slot target, re-read by every reconcile task.
-    target: u32,
-    /// The observed warm-slot count — **a hint, not truth**. The one cache in a
-    /// files-authoritative system, and audited as such: `pool.fill` re-observes disk
-    /// before mutating, so a stale hint costs at most one no-op fill, never an
-    /// over-fill.
-    pool: usize,
-    bg: Option<TaskKind>,
-    /// A pool converge failed; wait for the next real event rather than
-    /// re-dispatching into the same failure on a still-true level condition.
-    fill_blocked: bool,
-    /// A freed permit's wake-up, held only for the [`Driver::drive`] it triggered: a
-    /// reconcile dispatched there carries it into its try, and anything else declines
-    /// it on the spot so the next parked driver is woken instead.
-    poke: Option<Poke>,
-    reconcile_pending: bool,
-    sync_pending: bool,
-    sync_note: Option<SyncNote>,
-    tx: mpsc::UnboundedSender<Msg>,
-    /// Set by [`Engine::stop`], read at the head of the lane by a queued reconcile.
-    stopped: Arc<AtomicBool>,
 }
 
 impl Driver {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
-        // Derive before the first drive, exactly as v1 derived in `handle_continue`
-        // rather than `init`: the engine is addressable the moment `start` returns,
-        // and the disk read happens on this task.
-        self.derive();
-        self.drive();
-
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                Msg::RootsChanged => {
-                    self.derive();
-                    self.fill_blocked = false;
-                    self.reconcile_pending = true;
-                    self.drive();
+    fn apply_reconcile(&mut self, applied: Result<Applied, grove_ops::Error>) -> TaskOutcome {
+        match applied {
+            Ok(applied) => {
+                let (status, outcome) = match classify_reconcile(applied.status) {
+                    RootDisposition::Ready => (RootStatus::Ready, TaskOutcome::Ok),
+                    RootDisposition::Degraded => (RootStatus::Degraded, TaskOutcome::Failed),
+                };
+                if status != self.status {
+                    tracing::info!(
+                        slug = %self.slug, status = %status, outcome = ?applied.status,
+                        "engine reconciled"
+                    );
                 }
-                Msg::Status(reply) => {
-                    let _ = reply.send(self.status_info());
+                self.status = status;
+                // Backed off another realizer's clone in flight: nothing this engine
+                // watches fires when it ends, so its marker's lock is the event. A
+                // detached thread, not a lane job or a blocking task — the wait spans
+                // the whole clone and its passes, and neither the lane nor runtime
+                // shutdown may.
+                if applied.error.as_deref() == Some(roots::IN_FLIGHT) {
+                    let (home, slug, tx) = (
+                        self.deps.home.clone(),
+                        Arc::clone(&self.slug),
+                        self.tx.clone(),
+                    );
+                    drop(thread::spawn(move || {
+                        if roots::await_clone(&home, &slug) {
+                            tx.send(Msg::RootsChanged).unwrap_or_default();
+                        }
+                    }));
                 }
-                Msg::SyncInfo(reply) => {
-                    let _ = reply.send(SyncInfo {
-                        syncing: self.sync_pending || self.bg == Some(TaskKind::Sync),
-                        note: self.sync_note,
-                    });
-                }
-                Msg::Sync(reply) => {
-                    self.sync_pending = true;
-                    self.drive();
-                    // Broadcast on *accept*, so every attached view shows the
-                    // in-flight state immediately — not only the client that asked.
-                    self.publish_sync_changed();
-                    let _ = reply.send(());
-                }
-                Msg::PermitFreed(poke) => {
-                    self.poke = Some(poke);
-                    self.drive();
-                    self.poke = None;
-                }
-                Msg::BgDone(kind, outcome, permit) => self.bg_done(kind, outcome, permit),
-                Msg::Stop => break,
+                // The op's own sentence, verbatim: `realize` writes the remedy into
+                // it (`grove doctor --fix` for a legacy root, which entries to move
+                // for an occupied one), and anything this end composed instead would
+                // be a second, worse rendering of a fact ops already phrased.
+                self.error = applied.error;
+                outcome
+            }
+            // A *terminal* fault will not heal on the next manifest event — a
+            // would-clobber conflict or a malformed declaration is stuck until a
+            // human edits the manifest, and that edit is itself the event that
+            // re-drives us. So stop at `degraded`, where doctor can see it, instead
+            // of re-deriving back to `cloning` and retrying forever.
+            Err(error) if classify_error(&error) == ErrorDisposition::Terminal => {
+                tracing::warn!(
+                    slug = %self.slug, code = error.code(), error = %error,
+                    "reconcile hit a terminal ops fault; degrading"
+                );
+                self.error = Some(error.to_string());
+                self.status = RootStatus::Degraded;
+                TaskOutcome::Failed
+            }
+            // Transient (`network`/`git`/`io`, or a root undeclared out from under
+            // us): not a clone *failure*. The attempt is over, so trust disk plainly
+            // rather than stranding the now-stale `cloning`, and wait for the next
+            // event. A genuine clone failure arrives as `Applied{status: failed}`
+            // above, not here.
+            Err(error) => {
+                tracing::warn!(
+                    slug = %self.slug, error = %error,
+                    "reconcile errored; re-deriving from disk"
+                );
+                self.status = next_status(
+                    self.status,
+                    Transition::ReconcileError(disk_status(&self.deps.home, &self.slug)),
+                );
+                TaskOutcome::Failed
             }
         }
-        tracing::debug!(slug = %self.slug, status = %self.status, "engine stopped");
     }
 
-    // ── the driver ──────────────────────────────────────────────────────────────
+    /// A background task returned nothing at all. v1's `:DOWN` handling, verbatim in
+    /// consequence: a reconcile crash degrades **this root only**, a sync crash
+    /// leaves a `failed` note, a fill crash is logged and forgotten.
+    fn bg_crashed(&mut self, kind: TaskKind) -> TaskOutcome {
+        match kind {
+            TaskKind::Reconcile => {
+                tracing::warn!(slug = %self.slug, "reconcile task crashed; degrading root");
+                self.error = Some("the reconcile task crashed".into());
+                self.status = RootStatus::Degraded;
+            }
+            TaskKind::Sync => {
+                tracing::warn!(slug = %self.slug, "root sync task crashed");
+                self.sync_note = Some(SyncNote::Failed);
+                self.publish_sync_changed();
+            }
+            TaskKind::Fill => {
+                self.fill_blocked = true;
+                tracing::warn!(slug = %self.slug, "pool converge task crashed");
+            }
+        }
+        TaskOutcome::Failed
+    }
 
-    /// Pick the next background op, or leave the slot alone.
-    // ※ push-only
-    fn drive(&mut self) {
-        if self.bg.is_some() {
-            return;
+    /// A background op landed: free the slot, apply the outcome, re-drive.
+    ///
+    /// `permit` is a cloning reconcile's permit, held for exactly as long as this
+    /// function runs. Dropping it here — after `task_finished` is published — is what
+    /// makes the clone bound observable from the event stream: an unrealized root's
+    /// started/finished pair brackets a held permit exactly.
+    fn bg_done(&mut self, kind: TaskKind, outcome: BgOutcome, permit: Option<ClonePermit>) {
+        self.bg = None;
+        let result = match outcome {
+            // A deferred reconcile never ran: nothing to report, nothing to publish.
+            // It is re-armed and the driver parks for a poke. Parked here, with the
+            // slot already free, rather than in the lane job: a poke sent before this
+            // deferral landed would find `bg` occupied and be declined, and the driver
+            // would wait for a wake-up already spent. A permit freed since the failed
+            // try is not lost either — the park itself pokes for it.
+            BgOutcome::Deferred => {
+                self.deps.clones.park(&self.tx);
+                self.reconcile_pending = true;
+                self.status = next_status(
+                    self.status,
+                    Transition::Derive(disk_status(&self.deps.home, &self.slug)),
+                );
+                return;
+            }
+            BgOutcome::Reconcile(applied, read) => {
+                // Applied first and separately, so a pool read that succeeded still
+                // lands when the reconcile beside it errored.
+                if let Some(read) = read {
+                    self.target = read.target;
+                    // Truth, not a decrement: a reconcile is where a declared
+                    // worktree CLAIMS a slot, so the hint would otherwise sit
+                    // stale-high and starve the refill that should follow.
+                    self.pool = read.observed;
+                }
+                self.fill_blocked = false;
+                self.apply_reconcile(applied)
+            }
+            BgOutcome::Sync(report) => {
+                self.fill_blocked = false;
+                self.sync_done(report)
+            }
+            BgOutcome::Fill(count) => self.fill_done(count),
+            BgOutcome::Crashed => self.bg_crashed(kind),
+        };
+        self.publish(Event::TaskFinished {
+            slug: self.slug.to_string(),
+            kind,
+            outcome: result,
+        });
+        drop(permit);
+        self.drive();
+    }
+
+    /// Re-derive from disk. Never downgrades a transient the driver owns — see
+    /// [`next_status`].
+    fn derive(&mut self) {
+        let status = next_status(
+            self.status,
+            Transition::Derive(disk_status(&self.deps.home, &self.slug)),
+        );
+        if status != self.status {
+            tracing::info!(slug = %self.slug, from = %self.status, to = %status, "engine status");
         }
-        if self.reconcile_pending {
-            self.reconcile_pending = false;
-            self.status = next_status(self.status, Transition::ReconcileDispatched);
-            self.dispatch(TaskKind::Reconcile);
-            return;
-        }
-        if self.sync_pending && self.status == RootStatus::Ready {
-            self.sync_pending = false;
-            self.dispatch(TaskKind::Sync);
-            return;
-        }
-        // Both directions: below target, add a slot; above it — a lowered or deleted
-        // `pool.size` — give one back. One-way convergence left a root that dropped
-        // from 2 to 0 holding both checkouts forever, with doctor reporting `2/0` and
-        // no command that could fix it.
-        //
-        // `fill_blocked` is the failure latch law 8 requires. Without it a fill that
-        // keeps failing re-dispatches the instant it lands — the level condition is
-        // still true — and the root spins on git at full speed, forever. The latch
-        // clears on the next real event (a manifest change, or a reconcile/sync that
-        // moved the root), which is exactly "the next event is the retry".
-        if self.status == RootStatus::Ready
-            && self.pool != self.target as usize
-            && !self.fill_blocked
-        {
-            self.dispatch(TaskKind::Fill);
-        }
+        self.status = status;
     }
 
     /// Take the background slot and run `kind` on this root's lane.
@@ -459,7 +587,7 @@ impl Driver {
         let tx = self.tx.clone();
         let stopped = Arc::clone(&self.stopped);
 
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let outcome = match kind {
                 TaskKind::Reconcile => {
                     let job = {
@@ -483,7 +611,7 @@ impl Driver {
                             };
                             started(&events, &slug, kind);
                             Some((
-                                grove_ops::roots::reconcile_one(&home, &slug),
+                                roots::reconcile_one(&home, &slug),
                                 // Folded into the same lane job as v1 folded it: the
                                 // declared target is a manifest read that would
                                 // otherwise queue behind the very clone it follows.
@@ -493,8 +621,8 @@ impl Driver {
                         }
                     };
                     match lanes.run(&slug, Priority::Background, job).await {
-                        Ok(Some((applied, pool, permit))) => {
-                            return finish(&tx, kind, BgOutcome::Reconcile(applied, pool), permit);
+                        Ok(Some((applied, read, permit))) => {
+                            return finish(&tx, kind, BgOutcome::Reconcile(applied, read), permit);
                         }
                         // No permit was free. The lane is already released; the driver
                         // parks for a poke, then tries again. A job the lane never ran
@@ -508,7 +636,7 @@ impl Driver {
                         let (home, slug, events) = (home.clone(), slug.clone(), events.clone());
                         move || {
                             started(&events, &slug, kind);
-                            grove_ops::roots::sync(&home, &slug)
+                            roots::sync(&home, &slug)
                         }
                     };
                     lanes
@@ -524,13 +652,11 @@ impl Driver {
                         // no-op rather than an over-fill (or an over-reclaim).
                         move || {
                             started(&events, &slug, kind);
-                            let observed = grove_ops::worktrees::pool_count(&home, &slug)?;
-                            match observed.cmp(&(target as usize)) {
-                                std::cmp::Ordering::Less => grove_ops::pool::fill(&home, &slug),
-                                std::cmp::Ordering::Greater => {
-                                    grove_ops::pool::reclaim(&home, &slug)
-                                }
-                                std::cmp::Ordering::Equal => Ok(observed),
+                            let observed = worktrees::pool_count(&home, &slug)?;
+                            match observed.cmp(&target) {
+                                Less => pool::fill(&home, &slug),
+                                Greater => pool::reclaim(&home, &slug),
+                                Equal => Ok(observed),
                             }
                         }
                     };
@@ -541,133 +667,135 @@ impl Driver {
                 }
             };
             finish(&tx, kind, outcome, None);
-        });
+        }));
     }
 
-    /// A background op landed: free the slot, apply the outcome, re-drive.
-    ///
-    /// `permit` is a cloning reconcile's permit, held for exactly as long as this
-    /// function runs. Dropping it here — after `task_finished` is published — is what
-    /// makes the clone bound observable from the event stream: an unrealized root's
-    /// started/finished pair brackets a held permit exactly.
-    fn bg_done(&mut self, kind: TaskKind, outcome: BgOutcome, permit: Option<ClonePermit>) {
-        self.bg = None;
-        let result = match outcome {
-            // A deferred reconcile never ran: nothing to report, nothing to publish.
-            // It is re-armed and the driver parks for a poke. Parked here, with the
-            // slot already free, rather than in the lane job: a poke sent before this
-            // deferral landed would find `bg` occupied and be declined, and the driver
-            // would wait for a wake-up already spent. A permit freed since the failed
-            // try is not lost either — the park itself pokes for it.
-            BgOutcome::Deferred => {
-                self.deps.clones.park(&self.tx);
-                self.reconcile_pending = true;
-                self.status = next_status(
-                    self.status,
-                    Transition::Derive(disk_status(&self.deps.home, &self.slug)),
-                );
-                return;
-            }
-            BgOutcome::Reconcile(applied, pool) => {
-                // Applied first and separately, so a pool read that succeeded still
-                // lands when the reconcile beside it errored.
-                if let Some(pool) = pool {
-                    self.target = pool.target;
-                    // Truth, not a decrement: a reconcile is where a declared
-                    // worktree CLAIMS a slot, so the hint would otherwise sit
-                    // stale-high and starve the refill that should follow.
-                    self.pool = pool.observed;
-                }
-                self.fill_blocked = false;
-                self.apply_reconcile(applied)
-            }
-            BgOutcome::Sync(report) => {
-                self.fill_blocked = false;
-                self.sync_done(report)
-            }
-            BgOutcome::Fill(count) => self.fill_done(count),
-            BgOutcome::Crashed => self.bg_crashed(kind),
-        };
-        self.publish(Event::TaskFinished {
-            slug: self.slug.to_string(),
-            kind,
-            outcome: result,
-        });
-        drop(permit);
-        self.drive();
+    /// Pick the next background op, or leave the slot alone.
+    // ※ push-only
+    fn drive(&mut self) {
+        if self.bg.is_some() {
+            return;
+        }
+        if self.reconcile_pending {
+            self.reconcile_pending = false;
+            self.status = next_status(self.status, Transition::ReconcileDispatched);
+            self.dispatch(TaskKind::Reconcile);
+            return;
+        }
+        if self.sync_pending && self.status == RootStatus::Ready {
+            self.sync_pending = false;
+            self.dispatch(TaskKind::Sync);
+            return;
+        }
+        // Both directions: below target, add a slot; above it — a lowered or deleted
+        // `pool.size` — give one back. One-way convergence left a root that dropped
+        // from 2 to 0 holding both checkouts forever, with doctor reporting `2/0` and
+        // no command that could fix it.
+        //
+        // `fill_blocked` is the failure latch law 8 requires. Without it a fill that
+        // keeps failing re-dispatches the instant it lands — the level condition is
+        // still true — and the root spins on git at full speed, forever. The latch
+        // clears on the next real event (a manifest change, or a reconcile/sync that
+        // moved the root), which is exactly "the next event is the retry".
+        if self.status == RootStatus::Ready && self.pool != self.target && !self.fill_blocked {
+            self.dispatch(TaskKind::Fill);
+        }
     }
 
-    // ── reconcile ───────────────────────────────────────────────────────────────
-
-    fn apply_reconcile(&mut self, applied: Result<Applied, grove_ops::Error>) -> TaskOutcome {
-        match applied {
-            Ok(applied) => {
-                let (status, outcome) = match classify_reconcile(applied.status) {
-                    RootDisposition::Ready => (RootStatus::Ready, TaskOutcome::Ok),
-                    RootDisposition::Degraded => (RootStatus::Degraded, TaskOutcome::Failed),
-                };
-                if status != self.status {
-                    tracing::info!(
-                        slug = %self.slug, status = %status, outcome = ?applied.status,
-                        "engine reconciled"
-                    );
-                }
-                self.status = status;
-                // Backed off another realizer's clone in flight: nothing this engine
-                // watches fires when it ends, so its marker's lock is the event. A
-                // detached thread, not a lane job or a blocking task — the wait spans
-                // the whole clone and its passes, and neither the lane nor runtime
-                // shutdown may.
-                if applied.error.as_deref() == Some(grove_ops::roots::IN_FLIGHT) {
-                    let (home, slug, tx) =
-                        (self.deps.home.clone(), self.slug.clone(), self.tx.clone());
-                    std::thread::spawn(move || {
-                        if grove_ops::roots::await_clone(&home, &slug) {
-                            let _ = tx.send(Msg::RootsChanged);
-                        }
-                    });
-                }
-                // The op's own sentence, verbatim: `realize` writes the remedy into
-                // it (`grove doctor --fix` for a legacy root, which entries to move
-                // for an occupied one), and anything this end composed instead would
-                // be a second, worse rendering of a fact ops already phrased.
-                self.error = applied.error;
-                outcome
+    fn fill_done(&mut self, count: Result<usize, grove_ops::Error>) -> TaskOutcome {
+        match count {
+            Ok(pool) => {
+                self.pool = pool;
+                tracing::info!(slug = %self.slug, pool, target = self.target, "pool converged");
+                TaskOutcome::Ok
             }
-            // A *terminal* fault will not heal on the next manifest event — a
-            // would-clobber conflict or a malformed declaration is stuck until a
-            // human edits the manifest, and that edit is itself the event that
-            // re-drives us. So stop at `degraded`, where doctor can see it, instead
-            // of re-deriving back to `cloning` and retrying forever.
-            Err(e) if classify_error(&e) == ErrorDisposition::Terminal => {
+            Err(error) => {
+                // Latch, or the still-true level condition re-dispatches this the
+                // instant it lands and the root spins on git forever.
+                self.fill_blocked = true;
                 tracing::warn!(
-                    slug = %self.slug, code = e.code(), error = %e,
-                    "reconcile hit a terminal ops fault; degrading"
-                );
-                self.error = Some(e.to_string());
-                self.status = RootStatus::Degraded;
-                TaskOutcome::Failed
-            }
-            // Transient (`network`/`git`/`io`, or a root undeclared out from under
-            // us): not a clone *failure*. The attempt is over, so trust disk plainly
-            // rather than stranding the now-stale `cloning`, and wait for the next
-            // event. A genuine clone failure arrives as `Applied{status: failed}`
-            // above, not here.
-            Err(e) => {
-                tracing::warn!(
-                    slug = %self.slug, error = %e,
-                    "reconcile errored; re-deriving from disk"
-                );
-                self.status = next_status(
-                    self.status,
-                    Transition::ReconcileError(disk_status(&self.deps.home, &self.slug)),
+                    slug = %self.slug, error = %error,
+                    "pool converge failed; waiting for the next event"
                 );
                 TaskOutcome::Failed
             }
         }
     }
 
-    // ── sync ────────────────────────────────────────────────────────────────────
+    fn publish(&self, event: Event) {
+        self.deps.events.publish(event);
+    }
+
+    fn publish_sync_changed(&self) {
+        self.publish(Event::RootSyncChanged {
+            slug: self.slug.to_string(),
+        });
+    }
+
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
+        // Derive before the first drive, exactly as v1 derived in `handle_continue`
+        // rather than `init`: the engine is addressable the moment `start` returns,
+        // and the disk read happens on this task.
+        self.derive();
+        self.drive();
+
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                Msg::RootsChanged => {
+                    self.derive();
+                    self.fill_blocked = false;
+                    self.reconcile_pending = true;
+                    self.drive();
+                }
+                Msg::Status(reply) => {
+                    reply.send(self.status_info()).unwrap_or_default();
+                }
+                Msg::SyncInfo(reply) => {
+                    reply
+                        .send(SyncInfo {
+                            note: self.sync_note,
+                            syncing: self.sync_pending || self.bg == Some(TaskKind::Sync),
+                        })
+                        .unwrap_or_default();
+                }
+                Msg::Sync(reply) => {
+                    self.sync_pending = true;
+                    self.drive();
+                    // Broadcast on *accept*, so every attached view shows the
+                    // in-flight state immediately — not only the client that asked.
+                    self.publish_sync_changed();
+                    reply.send(()).unwrap_or_default();
+                }
+                Msg::PermitFreed(poke) => {
+                    self.poke = Some(poke);
+                    self.drive();
+                    self.poke = None;
+                }
+                Msg::BgDone(kind, outcome, permit) => self.bg_done(kind, outcome, permit),
+                Msg::Stop => break,
+            }
+        }
+        tracing::debug!(slug = %self.slug, status = %self.status, "engine stopped");
+    }
+
+    /// The status, and the failure text only while the status is still the one that
+    /// text describes.
+    ///
+    /// Masked here rather than cleared on the way out of `degraded` because the ways
+    /// out are many — a derive from disk, a dispatched reconcile, an applied one —
+    /// and each would have to remember. The ways *in* are three, each of which sets
+    /// the text, so this one read is where the pairing is total.
+    fn status_info(&self) -> StatusInfo {
+        StatusInfo {
+            // Whole here: a failed clone's sentence quotes its URL, token and
+            // all, and both serving paths scrub it on the way out (`crate::reply`).
+            error: self
+                .error
+                .clone()
+                .filter(|_| self.status == RootStatus::Degraded),
+            status: self.status,
+        }
+    }
 
     fn sync_done(&mut self, report: Result<SyncReport, grove_ops::Error>) -> TaskOutcome {
         let outcome = match report {
@@ -687,8 +815,8 @@ impl Driver {
                 );
                 TaskOutcome::Ok
             }
-            Err(e) => {
-                tracing::warn!(slug = %self.slug, error = %e, "root sync failed");
+            Err(error) => {
+                tracing::warn!(slug = %self.slug, error = %error, "root sync failed");
                 self.sync_note = Some(SyncNote::Failed);
                 TaskOutcome::Failed
             }
@@ -696,95 +824,32 @@ impl Driver {
         self.publish_sync_changed();
         outcome
     }
+}
 
-    // ── pool fill ───────────────────────────────────────────────────────────────
+/// Hand the outcome — and a reconcile's clone permit — back to the driver.
+fn finish(
+    tx: &mpsc::UnboundedSender<Msg>,
+    kind: TaskKind,
+    outcome: BgOutcome,
+    permit: Option<ClonePermit>,
+) {
+    tx.send(Msg::BgDone(kind, outcome, permit))
+        .unwrap_or_default();
+}
 
-    fn fill_done(&mut self, count: Result<usize, grove_ops::Error>) -> TaskOutcome {
-        match count {
-            Ok(pool) => {
-                self.pool = pool;
-                tracing::info!(slug = %self.slug, pool, target = self.target, "pool converged");
-                TaskOutcome::Ok
-            }
-            Err(e) => {
-                // Latch, or the still-true level condition re-dispatches this the
-                // instant it lands and the root spins on git forever.
-                self.fill_blocked = true;
-                tracing::warn!(
-                    slug = %self.slug, error = %e,
-                    "pool converge failed; waiting for the next event"
-                );
-                TaskOutcome::Failed
-            }
-        }
-    }
-
-    /// A background task returned nothing at all. v1's `:DOWN` handling, verbatim in
-    /// consequence: a reconcile crash degrades **this root only**, a sync crash
-    /// leaves a `failed` note, a fill crash is logged and forgotten.
-    fn bg_crashed(&mut self, kind: TaskKind) -> TaskOutcome {
-        match kind {
-            TaskKind::Reconcile => {
-                tracing::warn!(slug = %self.slug, "reconcile task crashed; degrading root");
-                self.error = Some("the reconcile task crashed".into());
-                self.status = RootStatus::Degraded;
-            }
-            TaskKind::Sync => {
-                tracing::warn!(slug = %self.slug, "root sync task crashed");
-                self.sync_note = Some(SyncNote::Failed);
-                self.publish_sync_changed();
-            }
-            TaskKind::Fill => {
-                self.fill_blocked = true;
-                tracing::warn!(slug = %self.slug, "pool converge task crashed");
-            }
-        }
-        TaskOutcome::Failed
-    }
-
-    // ── status ──────────────────────────────────────────────────────────────────
-
-    /// Re-derive from disk. Never downgrades a transient the driver owns — see
-    /// [`next_status`].
-    fn derive(&mut self) {
-        let status = next_status(
-            self.status,
-            Transition::Derive(disk_status(&self.deps.home, &self.slug)),
-        );
-        if status != self.status {
-            tracing::info!(slug = %self.slug, from = %self.status, to = %status, "engine status");
-        }
-        self.status = status;
-    }
-
-    /// The status, and the failure text only while the status is still the one that
-    /// text describes.
-    ///
-    /// Masked here rather than cleared on the way out of `degraded` because the ways
-    /// out are many — a derive from disk, a dispatched reconcile, an applied one —
-    /// and each would have to remember. The ways *in* are three, each of which sets
-    /// the text, so this one read is where the pairing is total.
-    fn status_info(&self) -> StatusInfo {
-        StatusInfo {
-            status: self.status,
-            error: match self.status {
-                // Whole here: a failed clone's sentence quotes its URL, token and
-                // all, and both serving paths scrub it on the way out (`crate::reply`).
-                RootStatus::Degraded => self.error.clone(),
-                _ => None,
-            },
-        }
-    }
-
-    fn publish(&self, event: Event) {
-        self.deps.events.publish(event);
-    }
-
-    fn publish_sync_changed(&self) {
-        self.publish(Event::RootSyncChanged {
-            slug: self.slug.to_string(),
-        });
-    }
+/// The root's warm-pool facts, read inside the reconcile's lane job: what the
+/// manifest declares and what is on disk. `None` if either read failed — the driver
+/// then keeps the values it had rather than converging on a guess.
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step of the reconcile's lane job, short-circuiting its second read"
+)]
+fn pool_read(home: &Path, slug: &str) -> Option<PoolRead> {
+    let target = usize::try_from(pool::size(home, slug).ok()?).ok()?;
+    Some(PoolRead {
+        observed: worktrees::pool_count(home, slug).ok()?,
+        target,
+    })
 }
 
 /// Announce that a background op is now running, from inside its own lane job — so
@@ -795,24 +860,4 @@ fn started(events: &EventBus, slug: &str, kind: TaskKind) {
         slug: slug.to_owned(),
         kind,
     });
-}
-
-/// Hand the outcome — and a reconcile's clone permit — back to the driver.
-fn finish(
-    tx: &mpsc::UnboundedSender<Msg>,
-    kind: TaskKind,
-    outcome: BgOutcome,
-    permit: Option<ClonePermit>,
-) {
-    let _ = tx.send(Msg::BgDone(kind, outcome, permit));
-}
-
-/// The root's warm-pool facts, read inside the reconcile's lane job: what the
-/// manifest declares and what is on disk. `None` if either read failed — the driver
-/// then keeps the values it had rather than converging on a guess.
-fn pool_read(home: &std::path::Path, slug: &str) -> Option<PoolRead> {
-    Some(PoolRead {
-        target: grove_ops::pool::size(home, slug).ok()?,
-        observed: grove_ops::worktrees::pool_count(home, slug).ok()?,
-    })
 }

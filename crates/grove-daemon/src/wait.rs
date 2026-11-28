@@ -21,6 +21,7 @@
 use std::time::Duration;
 
 use grove_ops::clock::{Clock, Deadline};
+use tokio::time::sleep;
 
 /// The longest a wait sleeps before re-reading the injected clock. Also the upper
 /// bound on how late a fake-clock `advance()` is noticed.
@@ -30,13 +31,13 @@ pub const TICK: Duration = Duration::from_millis(50);
 ///
 /// Cancellation-safe: the deadline is absolute, so a caller that drops this future
 /// in a `select!` and rebuilds it next iteration waits exactly as long in total.
-pub async fn until(deadline: Deadline, clock: &(impl Clock + ?Sized)) {
+pub async fn until<C: Clock + ?Sized>(deadline: Deadline, clock: &C) {
     loop {
         let remaining = deadline.remaining(clock);
         if remaining.is_zero() {
             return;
         }
-        tokio::time::sleep(remaining.min(TICK)).await;
+        sleep(remaining.min(TICK)).await;
     }
 }
 
@@ -50,10 +51,14 @@ pub async fn until(deadline: Deadline, clock: &(impl Clock + ?Sized)) {
 ///
 /// Giving up drops `work`. Every caller here is a *read* whose lane job runs to
 /// completion regardless (see `Lanes::run`), so nothing is left half-applied.
-pub async fn within<T>(
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio::select! expands to a remainder"
+)]
+pub async fn within<T, C: Clock + ?Sized, W: Future<Output = T>>(
     deadline: Deadline,
-    clock: &(impl Clock + ?Sized),
-    work: impl Future<Output = T>,
+    clock: &C,
+    work: W,
 ) -> Option<T> {
     tokio::select! {
         biased;
@@ -65,15 +70,18 @@ pub async fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::{TICK, until, within};
-    use grove_ops::clock::{Clock, SystemClock, TestClock};
+    use grove_ops::clock::{Clock as _, SystemClock, TestClock};
+    use std::future::pending;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::spawn;
+    use tokio::time::{sleep, timeout};
 
     #[tokio::test]
     async fn a_passed_deadline_resolves_immediately() {
         let clock = SystemClock;
         let deadline = clock.deadline(Duration::ZERO);
-        tokio::time::timeout(Duration::from_secs(1), until(deadline, &clock))
+        timeout(Duration::from_secs(1), until(deadline, &clock))
             .await
             .expect("an expired deadline does not wait");
     }
@@ -85,12 +93,12 @@ mod tests {
         let clock = Arc::new(TestClock::new());
         let deadline = clock.deadline(Duration::from_secs(60));
         let mover = Arc::clone(&clock);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        drop(spawn(async move {
+            sleep(Duration::from_millis(1)).await;
             mover.advance(Duration::from_secs(60));
-        });
+        }));
 
-        tokio::time::timeout(TICK * 20, until(deadline, &*clock))
+        timeout(TICK * 20, until(deadline, &*clock))
             .await
             .expect("the advance is observed within a tick");
     }
@@ -108,11 +116,11 @@ mod tests {
 
         let deadline = clock.deadline(Duration::from_secs(30));
         let mover = Arc::clone(&clock);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        drop(spawn(async move {
+            sleep(Duration::from_millis(1)).await;
             mover.advance(Duration::from_secs(30));
-        });
-        let never = within(deadline, &*clock, std::future::pending::<u8>()).await;
+        }));
+        let never = within(deadline, &*clock, pending::<u8>()).await;
         assert_eq!(
             never, None,
             "the advance ended a 30 s budget in milliseconds"
@@ -125,9 +133,7 @@ mod tests {
         let clock = TestClock::new();
         let deadline = clock.deadline(Duration::from_secs(60));
         assert!(
-            tokio::time::timeout(TICK * 3, until(deadline, &clock))
-                .await
-                .is_err(),
+            timeout(TICK * 3, until(deadline, &clock)).await.is_err(),
             "time must not move on its own"
         );
     }

@@ -17,9 +17,10 @@
 use grove_api::Event;
 use tokio::sync::broadcast;
 
-/// How many events a lagging subscriber may fall behind before it is told to
-/// re-read instead. Sized for a burst: one boot of a large home publishes a
-/// `roots_changed` plus a started/finished pair per root.
+/// How many events a lagging subscriber may fall behind before it must re-read.
+///
+/// Sized for a burst: one boot of a large home publishes a `roots_changed` plus a
+/// started/finished pair per root.
 pub const CAPACITY: usize = 256;
 
 /// A handle on the bus. Cheap to clone; publishing from a clone reaches every
@@ -31,6 +32,7 @@ pub struct EventBus {
 
 impl EventBus {
     /// A bus with [`CAPACITY`] slots.
+    #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -43,6 +45,7 @@ impl EventBus {
     /// Never fails and never blocks: `broadcast::Sender::send` errors only when
     /// nobody is listening, which is the normal state of a daemon with no UI
     /// attached — an event nobody wanted is not a fault.
+    #[inline]
     pub fn publish(&self, event: Event) {
         // The bus is typed on the whole frame vocabulary because everything it
         // carries goes out one wire; only the four state events belong *on* it. A
@@ -54,10 +57,11 @@ impl EventBus {
             "only state events belong on the bus: {}",
             event.name()
         );
-        let _ = self.tx.send(event);
+        self.tx.send(event).map(drop).unwrap_or_default();
     }
 
     /// A receiver seeing every event published from now on.
+    #[inline]
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
@@ -65,6 +69,7 @@ impl EventBus {
 
     /// How many subscribers are attached — the daemon's own introspection, and how
     /// a test asserts it is actually listening before it triggers work.
+    #[inline]
     #[must_use]
     pub fn subscribers(&self) -> usize {
         self.tx.receiver_count()
@@ -72,6 +77,7 @@ impl EventBus {
 }
 
 impl Default for EventBus {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -92,8 +98,8 @@ mod tests {
     #[tokio::test]
     async fn every_subscriber_sees_every_event() {
         let bus = EventBus::new();
-        let mut a = bus.subscribe();
-        let mut b = bus.subscribe();
+        let mut first = bus.subscribe();
+        let mut second = bus.subscribe();
         assert_eq!(bus.subscribers(), 2);
 
         bus.publish(roots("o/r"));
@@ -102,7 +108,7 @@ mod tests {
             kind: TaskKind::Reconcile,
         });
 
-        for rx in [&mut a, &mut b] {
+        for rx in [&mut first, &mut second] {
             assert_eq!(rx.recv().await.unwrap(), roots("o/r"));
             assert!(matches!(
                 rx.recv().await.unwrap(),

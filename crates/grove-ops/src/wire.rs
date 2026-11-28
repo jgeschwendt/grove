@@ -22,23 +22,24 @@
 //! reads the fixture, so downstream it is still a silently-blank badge. Re-bless with
 //! `BLESS_WIRE=1 cargo test -p grove-api`.
 
-use serde::{Deserialize, Serialize};
-
-/// Reconcile outcome — [`crate::roots::Applied::status`] from `reconcile_one`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReconcileStatus {
-    /// A cold clone just landed the bare repo.
-    Cloned,
-    /// The bare repo was already present on disk.
-    Present,
-    /// The clone/guard failed — the root is unusable.
-    Failed,
+/// Promote result — the `pool.promote` dispatch `status`.
+pub mod promotion {
+    /// No promote happened; the caller falls back to a cold create. The `reason`
+    /// field then carries a `pool::ColdReason`.
+    pub const COLD: &str = "cold";
+    /// A warm slot was claimed as the requested worktree.
+    pub const PROMOTED: &str = "promoted";
 }
+
+use serde::{Deserialize, Serialize};
 
 /// Adopt outcome — [`crate::roots::Applied::status`] from `adopt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every variant exhaustively"
+)]
 pub enum AdoptStatus {
     /// An undeclared on-disk bare was written into the manifest.
     Adopted,
@@ -46,23 +47,34 @@ pub enum AdoptStatus {
     Skipped,
 }
 
+/// Reconcile outcome — [`crate::roots::Applied::status`] from `reconcile_one`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every variant exhaustively"
+)]
+pub enum ReconcileStatus {
+    /// A cold clone just landed the bare repo.
+    Cloned,
+    /// The clone/guard failed — the root is unusable.
+    Failed,
+    /// The bare repo was already present on disk.
+    Present,
+}
+
 /// Worktree reconcile outcome — [`crate::worktrees::WorktreeOutcome::status`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every variant exhaustively"
+)]
 pub enum WorktreeOutcomeStatus {
-    /// A declared-but-missing checkout was re-realized.
-    Recreated,
     /// An in-git-but-undeclared worktree was written into the manifest.
     Adopted,
     /// The realize/adopt failed for one worktree (others still processed).
     Failed,
-}
-
-/// Promote result — the `pool.promote` dispatch `status`.
-pub mod promotion {
-    /// A warm slot was claimed as the requested worktree.
-    pub const PROMOTED: &str = "promoted";
-    /// No promote happened; the caller falls back to a cold create. The `reason`
-    /// field then carries a `pool::ColdReason`.
-    pub const COLD: &str = "cold";
+    /// A declared-but-missing checkout was re-realized.
+    Recreated,
 }

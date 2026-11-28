@@ -65,6 +65,7 @@ impl SyncNote {
     /// [`crate::policy::is_fast_forward_note`], with the outcome carried rather than
     /// discarded. Total over `FastForward`, so a new outcome there stops this
     /// compiling until it is classified.
+    #[inline]
     #[must_use]
     pub const fn of(outcome: FastForward) -> Option<Self> {
         match outcome {
@@ -82,34 +83,43 @@ impl SyncNote {
 /// cleared by a later ready signal, because `grove upgrade`'s health smoke depends on a
 /// degraded daemon staying visibly degraded until it is replaced.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every lifecycle state"
+)]
 #[serde(rename_all = "lowercase", tag = "status")]
 pub enum BootStatus {
     /// Starting up; the readiness gate 503s everything but the whitelist.
     Booting,
+    /// A fault that survives a `mark_ready` — reported with its reason.
+    Degraded {
+        /// What degraded the boot.
+        reason: String,
+    },
     /// Serving.
     Ready,
     /// Draining after a shutdown request; the whitelist still answers.
     Stopping,
-    /// A fault that survives a `mark_ready` — reported with its reason.
-    Degraded { reason: String },
 }
 
 impl BootStatus {
     /// The bare state token, without the reason — what `error.data.status` carries.
+    #[inline]
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
-        match self {
+        match *self {
             Self::Booting => "booting",
+            Self::Degraded { .. } => "degraded",
             Self::Ready => "ready",
             Self::Stopping => "stopping",
-            Self::Degraded { .. } => "degraded",
         }
     }
 
     /// Only `ready` serves non-whitelisted routes.
+    #[inline]
     #[must_use]
     pub const fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
+        matches!(*self, Self::Ready)
     }
 }
 

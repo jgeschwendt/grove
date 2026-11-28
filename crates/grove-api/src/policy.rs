@@ -17,52 +17,40 @@ use grove_ops::Error;
 use grove_ops::git::FastForward;
 use grove_ops::wire::ReconcileStatus;
 
-/// What a reconcile outcome means for the root's engine state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RootDisposition {
-    /// The root is realized; the engine may sync, fill, and promote.
-    Ready,
-    /// The root is not usable; the engine stops until something changes.
-    Degraded,
-}
+/// v1's `fast_forward_note`.
+pub const FAST_FORWARD_NOTE: [FastForward; 2] = [FastForward::Diverged, FastForward::Dirty];
+
+/// v1's `reconcile_degraded`.
+pub const RECONCILE_DEGRADED: [ReconcileStatus; 1] = [ReconcileStatus::Failed];
 
 /// v1's `reconcile_ready`.
 pub const RECONCILE_READY: [ReconcileStatus; 2] =
     [ReconcileStatus::Cloned, ReconcileStatus::Present];
 
-/// v1's `reconcile_degraded`.
-pub const RECONCILE_DEGRADED: [ReconcileStatus; 1] = [ReconcileStatus::Failed];
-
-/// The reconcile partition, total by construction: every outcome is ready or
-/// degraded, and there is no third answer for one to fall through into.
-#[must_use]
-pub const fn classify_reconcile(status: ReconcileStatus) -> RootDisposition {
-    match status {
-        ReconcileStatus::Cloned | ReconcileStatus::Present => RootDisposition::Ready,
-        ReconcileStatus::Failed => RootDisposition::Degraded,
-    }
-}
-
-/// v1's `fast_forward_note`.
-pub const FAST_FORWARD_NOTE: [FastForward; 2] = [FastForward::Diverged, FastForward::Dirty];
-
-/// Is this fast-forward outcome a *note* — a trunk sync deliberately declined,
-/// reported and left alone (carried law 9) — rather than an ordinary success?
-#[must_use]
-pub const fn is_fast_forward_note(outcome: FastForward) -> bool {
-    match outcome {
-        FastForward::Diverged | FastForward::Dirty => true,
-        FastForward::Updated | FastForward::AlreadyCurrent => false,
-    }
-}
-
 /// What an ops failure means for the engine's next move.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the engine matches every disposition"
+)]
 pub enum ErrorDisposition {
     /// Retrying cannot help: degrade the root and stop until something changes.
     Terminal,
     /// A failure the next event may clear; re-derive from disk and wait.
     Transient,
+}
+
+/// What a reconcile outcome means for the root's engine state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the engine matches every disposition"
+)]
+pub enum RootDisposition {
+    /// The root is not usable; the engine stops until something changes.
+    Degraded,
+    /// The root is realized; the engine may sync, fill, and promote.
+    Ready,
 }
 
 /// v1's `terminal_error_codes`, applied to a real failure rather than its spelling.
@@ -71,9 +59,10 @@ pub enum ErrorDisposition {
 /// terminal pair, while the CLI's exit-code map groups `invalid_input` with
 /// `network`/`git`/`io`. Two unrelated partitions over one taxonomy; both are
 /// contract.
+#[inline]
 #[must_use]
 pub const fn classify_error(err: &Error) -> ErrorDisposition {
-    match err {
+    match *err {
         Error::Conflict(_) | Error::InvalidInput(_) => ErrorDisposition::Terminal,
         Error::NotDeclared(_)
         | Error::NotReady(_)
@@ -83,8 +72,33 @@ pub const fn classify_error(err: &Error) -> ErrorDisposition {
     }
 }
 
+/// The reconcile partition, total by construction: every outcome is ready or
+/// degraded, and there is no third answer for one to fall through into.
+#[inline]
+#[must_use]
+pub const fn classify_reconcile(status: ReconcileStatus) -> RootDisposition {
+    match status {
+        ReconcileStatus::Cloned | ReconcileStatus::Present => RootDisposition::Ready,
+        ReconcileStatus::Failed => RootDisposition::Degraded,
+    }
+}
+
+/// Is this fast-forward outcome a *note* rather than an ordinary success?
+///
+/// A note is a trunk sync deliberately declined, reported and left alone (carried
+/// law 9).
+#[inline]
+#[must_use]
+pub const fn is_fast_forward_note(outcome: FastForward) -> bool {
+    match outcome {
+        FastForward::Diverged | FastForward::Dirty => true,
+        FastForward::Updated | FastForward::AlreadyCurrent => false,
+    }
+}
+
 /// The terminal codes as wire strings, read off real `Error` values so a rename in
 /// `Error::code` travels here rather than leaving a stale literal behind.
+#[inline]
 #[must_use]
 pub fn terminal_error_codes() -> [&'static str; 2] {
     [
@@ -125,7 +139,7 @@ mod tests {
         assert!(
             !RECONCILE_READY
                 .iter()
-                .any(|r| RECONCILE_DEGRADED.contains(r)),
+                .any(|ready| RECONCILE_DEGRADED.contains(ready)),
             "the two halves overlap"
         );
     }
@@ -143,20 +157,20 @@ mod tests {
     /// other category is transient.
     #[test]
     fn terminal_codes_are_exactly_conflict_and_invalid_input() {
-        let m = String::new;
+        let empty = String::new;
         let terminal = terminal_error_codes();
         assert_eq!(terminal, ["conflict", "invalid_input"]);
 
-        for err in [Error::Conflict(m()), Error::InvalidInput(m())] {
+        for err in [Error::Conflict(empty()), Error::InvalidInput(empty())] {
             assert!(terminal.contains(&err.code()), "{}", err.code());
             assert_eq!(classify_error(&err), ErrorDisposition::Terminal);
         }
         for err in [
-            Error::NotDeclared(m()),
-            Error::NotReady(m()),
-            Error::Network(m()),
-            Error::Git(m()),
-            Error::Io(m()),
+            Error::NotDeclared(empty()),
+            Error::NotReady(empty()),
+            Error::Network(empty()),
+            Error::Git(empty()),
+            Error::Io(empty()),
         ] {
             assert!(!terminal.contains(&err.code()), "{}", err.code());
             assert_eq!(classify_error(&err), ErrorDisposition::Transient);
