@@ -25,7 +25,7 @@ grove-ops = { path = "../grove-ops" }
 hotswap = { git = "https://github.com/jgeschwendt/hotswap", rev = "56fa1127290df9aba20ca5a18eec061c26d2fa29" }
 # Signals + `waitpid` for the drain ladder, which needs to distinguish "exited" from
 # "still alive" without racing a reaped child; `getuid` for the launchd domain.
-nix = { version = "0.31", features = ["process", "signal", "user"] }
+nix = { version = "0.32", features = ["process", "signal", "user"] }
 # Loopback HTTP only: the readiness, identity and drain probes. Blocking because the
 # CLI is one-shot — `grove serve` builds the only runtime in this binary, and none of
 # these probes run inside it.
