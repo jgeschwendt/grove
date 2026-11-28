@@ -172,6 +172,10 @@ mod_module_files = "allow"
 # `session::Session`, `roots::roots`… repeating the module name reads fine here.
 module_name_repetitions = "allow"
 modulo_arithmetic = "warn"
+# After `cargo update` and the major bumps, what remains is upstream's pins: gix (held at 0.90
+# by the 1.94 toolchain) holds base64 0.22, getrandom 0.4 and hashbrown 0.14/0.16, opentelemetry_sdk's
+# rand holds getrandom 0.3, and prost-derive and tracing-attributes hold syn 2.
+multiple_crate_versions = "allow"
 multiple_inherent_impl = "warn"
 multiple_unsafe_ops_per_block = "warn"
 mutex_atomic = "warn"
