@@ -21,91 +21,67 @@
 //! startup log rather than guessed — a pre-picked port would race whatever else on the
 //! machine takes it between the pick and the bind.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+use std::{fs, thread};
 
-use grove_ops::clock::{Clock, SystemClock};
-use grove_ops::testfix;
+use grove_ops::clock::{Clock as _, SystemClock};
+use grove_ops::{roots, testfix};
+use nix::sys::signal;
+use nix::unistd::Pid;
 use tempfile::TempDir;
 
-const SLUG: &str = "o/r";
+use crate::common::grove_bin;
+
 const BRANCH: &str = "feature/x";
 const NAME: &str = "feature-x";
+
+/// Gap between `realized` polls — the same event-poor busy-wait `ServerControl` runs,
+/// and bounded the same way, off the clock seam.
+const POLL: Duration = Duration::from_millis(50);
 
 /// How long the served flow waits for the daemon to realize a declaration. Generous:
 /// the work is a real clone plus a real `git worktree add`, queued on the root's lane
 /// behind whatever the reconcile pass is already doing.
 const REALIZE_BUDGET: Duration = Duration::from_secs(30);
 
-/// Gap between `realized` polls — the same event-poor busy-wait `ServerControl` runs,
-/// and bounded the same way, off the clock seam.
-const POLL: Duration = Duration::from_millis(50);
+const SLUG: &str = "o/r";
 
 /// What one `grove …` invocation produced.
 struct Run {
     code: i32,
-    stdout: String,
     stderr: String,
+    stdout: String,
 }
 
 impl Run {
+    /// Succeeded, and said every `needle` on stdout.
     #[track_caller]
-    fn ok(self) -> Self {
+    fn passes(&self, needles: &[&str]) {
         assert_eq!(
             self.code, 0,
             "expected success\n--- stdout ---\n{}\n--- stderr ---\n{}",
             self.stdout, self.stderr
         );
-        self
+        for needle in needles {
+            assert!(
+                self.stdout.contains(needle),
+                "stdout missing {needle:?}\n--- stdout ---\n{}",
+                self.stdout
+            );
+        }
     }
-
-    #[track_caller]
-    fn says(self, needle: &str) -> Self {
-        assert!(
-            self.stdout.contains(needle),
-            "stdout missing {needle:?}\n--- stdout ---\n{}",
-            self.stdout
-        );
-        self
-    }
-}
-
-/// Run the real binary with `home` and, when given, a daemon address.
-fn grove(home: &Path, bind: Option<&str>, args: &[&str]) -> Run {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_grove"));
-    cmd.args(args)
-        .env("GROVE_HOME", home)
-        // The watch is opportunistic coverage for hand-edits; the CLI's nudge is the
-        // reliable path and the one under test. Leaving it on would let an autonomous
-        // convergence pass, rather than the command, be what realized a declaration.
-        .env("GROVE_MANIFEST_FS_WATCH", "0")
-        .env_remove("GROVE_BIND");
-    hermetic_roots(&mut cmd, home);
-    if let Some(bind) = bind {
-        cmd.env("GROVE_BIND", bind);
-    }
-    let out = cmd.output().expect("the grove binary runs");
-    Run {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
-}
-
-/// Point a child's `HOME` inside the scratch, so nothing it resolves off `HOME` lands in
-/// the operator's own.
-fn hermetic_roots(cmd: &mut Command, home: &Path) {
-    cmd.env("HOME", scratch_dir(home));
 }
 
 /// A `grove serve` child, killed when the test's binding goes out of scope — including
 /// on a panic, so a failed assertion never strands a daemon holding a port.
 struct Serving {
-    child: Child,
     addr: String,
+    child: Child,
     #[expect(
         dead_code,
         reason = "held so the drain thread's sink outlives the child; read only when \
@@ -116,9 +92,106 @@ struct Serving {
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().unwrap_or_default();
+        drop(self.child.wait());
     }
+}
+
+/// Move the fixture source one commit ahead of everything cloned from it, so a sync
+/// has something to fast-forward onto. Inside the test's own scratch, so it touches
+/// nothing else.
+fn ahead(src: &str) {
+    let src = Path::new(src);
+    fs::write(src.join("AHEAD.md"), "ahead").unwrap();
+    let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
+    testfix::git(src, &[&id[..], &["add", "."]].concat());
+    testfix::git(src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
+}
+
+fn code_dir(home: &Path) -> PathBuf {
+    roots::code_dir(home, SLUG)
+}
+
+/// Run the real binary with `home` and, when given, a daemon address.
+fn grove(home: &Path, bind: Option<&str>, args: &[&str]) -> Run {
+    let mut cmd = Command::new(grove_bin());
+    let _: &mut Command = cmd
+        .args(args)
+        .env("GROVE_HOME", home)
+        // The watch is opportunistic coverage for hand-edits; the CLI's nudge is the
+        // reliable path and the one under test. Leaving it on would let an autonomous
+        // convergence pass, rather than the command, be what realized a declaration.
+        .env("GROVE_MANIFEST_FS_WATCH", "0")
+        .env_remove("GROVE_BIND");
+    hermetic_roots(&mut cmd, home);
+    if let Some(bind) = bind {
+        let _: &mut Command = cmd.env("GROVE_BIND", bind);
+    }
+    let out = cmd.output().expect("the grove binary runs");
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+    }
+}
+
+/// Point a child's `HOME` inside the scratch the workspace home was laid inside, so
+/// nothing it resolves off `HOME` lands in the operator's own — derived from the one
+/// path every helper here already takes, rather than threaded through this file's
+/// every call site.
+fn hermetic_roots(cmd: &mut Command, home: &Path) {
+    let _: &mut Command = cmd.env(
+        "HOME",
+        home.parent().expect("the home lives inside the scratch"),
+    );
+}
+
+/// Pull the bound address out of the daemon's startup line, whose `bind=` field is
+/// the only place a port-0 daemon's real port is published.
+///
+/// The line is stripped of ANSI escapes first: `tracing-subscriber`'s formatter
+/// colours its field names, and `\u{1b}[3mbind\u{1b}[0m\u{1b}[2m=\u{1b}[0m` does not
+/// start with `bind=`.
+#[expect(
+    clippy::single_call_fn,
+    reason = "run once per log line on the drain thread"
+)]
+fn listening_addr(line: &str) -> Option<String> {
+    // drop CSI sequences (`ESC [ … <final byte>`) from the log line
+    let line = {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(symbol) = chars.next() {
+            if symbol != '\u{1b}' {
+                out.push(symbol);
+                continue;
+            }
+            // Skip the `[`, then everything up to and including the final byte (@–~).
+            for skipped in chars.by_ref() {
+                if ('@'..='~').contains(&skipped) && skipped != '[' {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    if !line.contains("grove server listening") {
+        return None;
+    }
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("bind="))
+        .map(str::to_owned)
+}
+
+/// A home directory and a local fixture repo to clone from, both inside one scratch
+/// that reclaims them together.
+fn scratch(tmp: &TempDir) -> (PathBuf, String) {
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    // The slug `clone add` derives is the source's last two path segments.
+    let src = tmp.path().join("src/o/r");
+    testfix::fixture_repo(&src);
+    (home, src.to_str().unwrap().to_owned())
 }
 
 /// Start `grove serve` on port 0, wait until it says what port it got, then until its
@@ -128,8 +201,9 @@ impl Drop for Serving {
 /// address is found: a daemon whose log pipe fills blocks in `write`, and a test that
 /// stopped reading would wedge the very thing it is driving.
 fn serve(home: &Path) -> Serving {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_grove"));
-    cmd.arg("serve")
+    let mut cmd = Command::new(grove_bin());
+    let _: &mut Command = cmd
+        .arg("serve")
         .env("GROVE_HOME", home)
         .env("GROVE_BIND", "127.0.0.1:0")
         .env("GROVE_MANIFEST_FS_WATCH", "0")
@@ -140,64 +214,29 @@ fn serve(home: &Path) -> Serving {
 
     let stderr = child.stderr.take().expect("stderr is piped");
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn({
+    let (tx, rx) = mpsc::channel();
+    drop(thread::spawn({
         let log = Arc::clone(&log);
         move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(addr) = listening_addr(&line) {
-                    let _ = tx.send(addr);
+                    tx.send(addr).unwrap_or_default();
                 }
                 log.lock().unwrap().push(line);
             }
         }
-    });
+    }));
 
-    let addr = rx.recv_timeout(REALIZE_BUDGET).unwrap_or_else(|e| {
+    let addr = rx.recv_timeout(REALIZE_BUDGET).unwrap_or_else(|error| {
         panic!(
-            "the daemon never announced its bind ({e}): {:?}",
+            "the daemon never announced its bind ({error}): {:?}",
             log.lock()
         )
     });
     until("answered ready", || {
         grove(home, Some(&addr), &["ok"]).code == 0
     });
-    Serving { child, addr, log }
-}
-
-/// Pull the bound address out of the daemon's startup line, whose `bind=` field is
-/// the only place a port-0 daemon's real port is published.
-///
-/// The line is stripped of ANSI escapes first: `tracing-subscriber`'s formatter
-/// colours its field names, and `\u{1b}[3mbind\u{1b}[0m\u{1b}[2m=\u{1b}[0m` does not
-/// start with `bind=`.
-fn listening_addr(line: &str) -> Option<String> {
-    let line = strip_ansi(line);
-    if !line.contains("grove server listening") {
-        return None;
-    }
-    line.split_whitespace()
-        .find_map(|field| field.strip_prefix("bind="))
-        .map(str::to_owned)
-}
-
-/// Drop CSI sequences (`ESC [ … <final byte>`) from a log line.
-fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        // Skip the `[`, then everything up to and including the final byte (@–~).
-        for c in chars.by_ref() {
-            if ('@'..='~').contains(&c) && c != '[' {
-                break;
-            }
-        }
-    }
-    out
+    Serving { addr, child, log }
 }
 
 /// Poll `done` until it holds or the budget runs out, off the clock seam.
@@ -211,57 +250,12 @@ fn until(what: &str, done: impl Fn() -> bool) {
             "the daemon never {what} inside {}s",
             REALIZE_BUDGET.as_secs()
         );
-        std::thread::sleep(POLL);
+        thread::sleep(POLL);
     }
 }
 
-/// Move the fixture source one commit ahead of everything cloned from it, so a sync
-/// has something to fast-forward onto. Inside the test's own scratch, so it touches
-/// nothing else.
-fn ahead(src: &str) {
-    let src = Path::new(src);
-    std::fs::write(src.join("AHEAD.md"), "ahead").unwrap();
-    let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-    testfix::git(src, &[&id[..], &["add", "."]].concat());
-    testfix::git(src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
-}
-
-/// A home directory and a local fixture repo to clone from, both inside one scratch
-/// that reclaims them together.
-fn scratch(tmp: &TempDir) -> (PathBuf, String) {
-    let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    // The slug `clone add` derives is the source's last two path segments.
-    let src = tmp.path().join("src/o/r");
-    testfix::fixture_repo(&src);
-    (home, src.to_str().unwrap().to_owned())
-}
-
-fn code_dir(home: &Path) -> PathBuf {
-    grove_ops::roots::code_dir(home, SLUG)
-}
-
-/// The scratch the workspace home was laid inside, and with it the redirected `HOME` —
-/// derived from the one path every helper here already takes,
-/// rather than threaded through this file's every call site.
-fn scratch_dir(home: &Path) -> PathBuf {
-    home.parent()
-        .expect("the home lives inside the scratch")
-        .to_owned()
-}
-
-/// The bare and the trunk checkout through the layout helpers rather than by hand —
-/// an e2e test that spelled either would pin the layout twice.
-fn bare_dir(home: &Path) -> PathBuf {
-    grove_ops::roots::bare_dir(home, SLUG)
-}
-
-fn trunk_dir(home: &Path) -> PathBuf {
-    grove_ops::roots::trunk_dir(home, SLUG)
-}
-
 fn manifest(home: &Path) -> String {
-    std::fs::read_to_string(home.join("manifest.toml")).unwrap_or_default()
+    fs::read_to_string(home.join("manifest.toml")).unwrap_or_default()
 }
 
 /// The whole served lifecycle through the real binary: declare → the daemon realizes →
@@ -276,15 +270,14 @@ fn slow_the_served_flow_drives_a_real_daemon() {
     let (home, src) = scratch(&tmp);
     let daemon = serve(&home);
     let bind = Some(daemon.addr.as_str());
+    let trunk_dir = || roots::trunk_dir(&home, SLUG);
 
-    grove(&home, bind, &["ok"]).ok().says("grove server:");
+    grove(&home, bind, &["ok"]).passes(&["grove server:"]);
 
     // clone add — declared here, cloned there.
-    grove(&home, bind, &["clone", "add", &src])
-        .ok()
-        .says("grove server is realizing it");
+    grove(&home, bind, &["clone", "add", &src]).passes(&["grove server is realizing it"]);
     assert!(manifest(&home).contains(r#"[roots."o/r"]"#), "declared");
-    until("cloned the root", || trunk_dir(&home).is_dir());
+    until("cloned the root", || trunk_dir().is_dir());
 
     // tree add — same shape, one level down. The name is the branch with `/` folded.
     grove(
@@ -292,56 +285,42 @@ fn slow_the_served_flow_drives_a_real_daemon() {
         bind,
         &["tree", "add", SLUG, BRANCH, "--base", "main"],
     )
-    .ok()
-    .says("grove server is creating it");
+    .passes(&["grove server is creating it"]);
     until("created the worktree", || {
         code_dir(&home).join(NAME).is_dir()
     });
 
     // tree list against a running daemon reports what only the daemon knows — the
     // engine status and the pool level — beside the worktrees.
-    grove(&home, bind, &["tree", "list", SLUG])
-        .ok()
-        .says("root o/r:")
-        .says("pool 0/0")
-        .says(NAME);
+    grove(&home, bind, &["tree", "list", SLUG]).passes(&["root o/r:", "pool 0/0", NAME]);
 
-    grove(&home, bind, &["doctor", SLUG]).ok().says("check ");
+    grove(&home, bind, &["doctor", SLUG]).passes(&["check "]);
 
     // sync — the one delegating command that is *not* synchronous. It exits on the
     // ack, so the trunk is still where it was; the daemon's engine moves it, and the
     // wait below is exactly what an operator does with `grove tree list`.
     ahead(&src);
-    grove(&home, bind, &["sync", SLUG])
-        .ok()
-        .says("sync accepted for o/r");
+    grove(&home, bind, &["sync", SLUG]).passes(&["sync accepted for o/r"]);
     until("fast-forwarded the trunk", || {
-        trunk_dir(&home).join("AHEAD.md").is_file()
+        trunk_dir().join("AHEAD.md").is_file()
     });
 
     // The destructive pair, both synchronous through the daemon: by the time the
     // command has exited, the daemon has already done the work on the root's lane.
-    grove(&home, bind, &["tree", "remove", SLUG, NAME])
-        .ok()
-        .says("grove server is deleting it");
+    grove(&home, bind, &["tree", "remove", SLUG, NAME]).passes(&["grove server is deleting it"]);
     assert!(!code_dir(&home).join(NAME).exists(), "the worktree is gone");
 
-    grove(&home, bind, &["clone", "remove", SLUG])
-        .ok()
-        .says("grove server is deleting it");
+    grove(&home, bind, &["clone", "remove", SLUG]).passes(&["grove server is deleting it"]);
     assert!(!code_dir(&home).exists(), "the checkouts are gone");
     assert!(
-        !grove_ops::roots::root_dir(&home, SLUG).exists(),
+        !roots::root_dir(&home, SLUG).exists(),
         "and so is everything grove owned for the root"
     );
     assert!(!manifest(&home).contains(r#"[roots."o/r"]"#), "undeclared");
 
     // `off` with no pid file is the served-mode drain: identify the listener as grove,
     // POST the shutdown, wait for the port to close.
-    grove(&home, bind, &["off"])
-        .ok()
-        .says("grove server stopped");
-    grove(&home, bind, &["ok"]);
+    grove(&home, bind, &["off"]).passes(&["grove server stopped"]);
     assert_eq!(
         grove(&home, bind, &["ok"]).code,
         4,
@@ -360,46 +339,36 @@ fn slow_the_offline_flow_realizes_in_process() {
 
     assert_eq!(grove(&home, bind, &["ok"]).code, 4, "no daemon is exit 4");
 
-    grove(&home, bind, &["clone", "add", &src])
-        .ok()
-        .says("cloned  o/r");
-    assert!(bare_dir(&home).is_dir(), "the bare is here");
-    assert!(trunk_dir(&home).is_dir(), "and the trunk");
+    grove(&home, bind, &["clone", "add", &src]).passes(&["cloned  o/r"]);
+    // through the layout helpers rather than by hand — an e2e test that spelled either
+    // would pin the layout twice
+    assert!(roots::bare_dir(&home, SLUG).is_dir(), "the bare is here");
+    assert!(roots::trunk_dir(&home, SLUG).is_dir(), "and the trunk");
 
     grove(
         &home,
         bind,
         &["tree", "add", SLUG, BRANCH, "--base", "main"],
     )
-    .ok()
-    .says("created worktree");
+    .passes(&["created worktree"]);
     assert!(code_dir(&home).join(NAME).is_dir(), "realized in-process");
 
-    grove(&home, bind, &["tree", "list", SLUG])
-        .ok()
-        .says(NAME)
-        .says(BRANCH);
+    grove(&home, bind, &["tree", "list", SLUG]).passes(&[NAME, BRANCH]);
 
     // `--verbose` adds grove's own directory for this root; the default listing does
     // not, which is the whole point of the flag.
-    let root = grove_ops::roots::root_dir(&home, SLUG)
-        .display()
-        .to_string();
+    let root = roots::root_dir(&home, SLUG).display().to_string();
     assert!(
         !grove(&home, bind, &["tree", "list", SLUG])
             .stdout
             .contains(&root)
     );
-    grove(&home, bind, &["tree", "list", SLUG, "--verbose"])
-        .ok()
-        .says(&root);
+    grove(&home, bind, &["tree", "list", SLUG, "--verbose"]).passes(&[root.as_str()]);
 
     // The workspace file is the editor's view of the same join, written on demand —
     // and once it exists, a `tree` mutation says it has gone stale.
-    grove(&home, bind, &["workspace"])
-        .ok()
-        .says("grove.code-workspace");
-    let workspace = std::fs::read_to_string(home.join("grove.code-workspace")).unwrap();
+    grove(&home, bind, &["workspace"]).passes(&["grove.code-workspace"]);
+    let workspace = fs::read_to_string(home.join("grove.code-workspace")).unwrap();
     assert!(workspace.contains("o/r · main"), "{workspace}");
     assert!(
         workspace.contains(&code_dir(&home).join(NAME).display().to_string()),
@@ -408,50 +377,41 @@ fn slow_the_offline_flow_realizes_in_process() {
 
     // Doctor offline runs the same share pass plus the plumbing checks, and derives
     // the one status a filesystem can support.
-    grove(&home, bind, &["doctor", SLUG])
-        .ok()
-        .says("check manifest: 1 ok");
+    grove(&home, bind, &["doctor", SLUG]).passes(&["check manifest: 1 ok"]);
 
     // sync offline: this process is the realizer, so the fetch has already happened by
     // the time the command exits — and the report the delegating arm cannot give is
     // printed instead of an ack.
     ahead(&src);
-    grove(&home, bind, &["sync", SLUG])
-        .ok()
-        .says("synced o/r: fetched, trunk updated")
-        .says("  tip ");
-    assert!(trunk_dir(&home).join("AHEAD.md").is_file());
+    grove(&home, bind, &["sync", SLUG]).passes(&["synced o/r: fetched, trunk updated", "  tip "]);
+    assert!(roots::trunk_dir(&home, SLUG).join("AHEAD.md").is_file());
 
     // `apply` never delegates, so it is the same command in both worlds — here it is
     // a no-op over an already-realized home, which must still be exit 0.
-    grove(&home, bind, &["apply"]).ok().says("present o/r");
+    grove(&home, bind, &["apply"]).passes(&["present o/r"]);
 
-    grove(&home, bind, &["tree", "remove", SLUG, NAME])
-        .ok()
-        .says("removed worktree")
-        .says("workspace file is stale: run grove workspace");
+    grove(&home, bind, &["tree", "remove", SLUG, NAME]).passes(&[
+        "removed worktree",
+        "workspace file is stale: run grove workspace",
+    ]);
     assert!(!code_dir(&home).join(NAME).exists());
 
-    grove(&home, bind, &["clone", "remove", SLUG])
-        .ok()
-        .says("removed o/r");
+    grove(&home, bind, &["clone", "remove", SLUG]).passes(&["removed o/r"]);
     assert!(!code_dir(&home).exists());
-    assert!(!grove_ops::roots::root_dir(&home, SLUG).exists());
+    assert!(!roots::root_dir(&home, SLUG).exists());
     assert!(!manifest(&home).contains(r#"[roots."o/r"]"#), "undeclared");
 
     // And the exit codes an operator reads. Listing a root that is not there is not an
     // error — a read of nothing is an empty list — while creating a worktree under one
     // cannot work.
-    grove(&home, bind, &["tree", "list", "o/nope"])
-        .ok()
-        .says("no worktrees for o/nope");
+    grove(&home, bind, &["tree", "list", "o/nope"]).passes(&["no worktrees for o/nope"]);
     assert_eq!(grove(&home, bind, &["tree", "add", "o/nope", "x"]).code, 1);
     // Removing what was never declared is exit 3 and deletes nothing — `<home>/code/
     // <slug>` is a real directory whether or not grove put it there, and the offline
     // arm used to `remove_dir_all` any valid-shaped slug and report success.
     let stranger = home.join("code/mine/notes");
-    std::fs::create_dir_all(&stranger).unwrap();
-    std::fs::write(stranger.join("IMPORTANT.txt"), "not grove's").unwrap();
+    fs::create_dir_all(&stranger).unwrap();
+    fs::write(stranger.join("IMPORTANT.txt"), "not grove's").unwrap();
     assert_eq!(
         grove(&home, bind, &["clone", "remove", "mine/notes"]).code,
         3
@@ -461,7 +421,7 @@ fn slow_the_offline_flow_realizes_in_process() {
         grove(&home, bind, &["tree", "remove", "o/nope", "x"]).code,
         3
     );
-    grove(&home, bind, &["version"]).ok().says("grove 0.");
+    grove(&home, bind, &["version"]).passes(&["grove 0."]);
 }
 
 /// The daemon's own startup refusal is a daemon failure: a non-loopback bind never
@@ -480,14 +440,14 @@ fn serve_refuses_a_non_loopback_bind_at_exit_4() {
 #[test]
 fn every_stop_signal_drains_and_exits_0_with_an_exit_line() {
     use nix::sys::signal::Signal::{SIGHUP, SIGINT, SIGTERM};
-    for (signal, name) in [(SIGTERM, "SIGTERM"), (SIGINT, "SIGINT"), (SIGHUP, "SIGHUP")] {
+    for (stop, name) in [(SIGTERM, "SIGTERM"), (SIGINT, "SIGINT"), (SIGHUP, "SIGHUP")] {
         let tmp = TempDir::new().unwrap();
         let (home, _) = scratch(&tmp);
         let mut daemon = serve(&home);
         let pid = daemon.child.id();
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), signal).unwrap();
+        signal::kill(Pid::from_raw(pid.cast_signed()), stop).unwrap();
         assert!(daemon.child.wait().unwrap().success(), "{name}");
-        let log = std::fs::read_to_string(home.join("serve.log")).unwrap();
+        let log = fs::read_to_string(home.join("serve.log")).unwrap();
         assert!(log.contains(&format!("pid={pid}")), "{log}");
         assert!(
             log.contains(&format!("grove server stopped reason={name}")),
@@ -500,22 +460,22 @@ fn every_stop_signal_drains_and_exits_0_with_an_exit_line() {
 /// still does its work.
 #[test]
 fn a_daemon_of_another_version_is_named_with_the_fix() {
-    use std::io::{Read, Write};
     let tmp = TempDir::new().unwrap();
     let (home, _) = scratch(&tmp);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = listener.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
+    drop(thread::spawn(move || {
         let body = r#"{"ok":true,"data":{"status":"ready","version":"0.0.0-skew","home":"/x"}}"#;
-        for mut s in listener.incoming().flatten() {
-            let _ = s.read(&mut [0u8; 1024]);
+        for mut stream in listener.incoming().flatten() {
+            drop(stream.read(&mut [0u8; 1024]));
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-            let _ = s.write_all((head + body).as_bytes());
+            stream
+                .write_all(format!("{head}{body}").as_bytes())
+                .unwrap_or_default();
         }
-    });
-    let run = grove(&home, Some(&bind), &["ok"])
-        .ok()
-        .says("(v0.0.0-skew)");
+    }));
+    let run = grove(&home, Some(&bind), &["ok"]);
+    run.passes(&["(v0.0.0-skew)"]);
     assert!(
         run.stderr
             .contains("is 0.0.0-skew; restart it: `grove reboot`\n"),
@@ -529,20 +489,20 @@ fn a_daemon_of_another_version_is_named_with_the_fix() {
 /// daemon that answered and could not be understood is worth saying so.
 #[test]
 fn a_daemon_hanging_up_mid_snapshot_lists_from_disk_silently() {
-    use std::io::{Read, Write};
     let tmp = TempDir::new().unwrap();
     let (home, _) = scratch(&tmp);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = listener.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
-        for mut s in listener.incoming().flatten() {
-            let _ = s.read(&mut [0u8; 1024]);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{");
+    drop(thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            drop(stream.read(&mut [0u8; 1024]));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{")
+                .unwrap_or_default();
         }
-    });
-    let run = grove(&home, Some(&bind), &["tree", "list", SLUG])
-        .ok()
-        .says("no worktrees for o/r");
+    }));
+    let run = grove(&home, Some(&bind), &["tree", "list", SLUG]);
+    run.passes(&["no worktrees for o/r"]);
     assert_eq!(run.stderr, "");
 }
 
@@ -553,7 +513,7 @@ fn an_unclonable_root_fails_the_apply() {
     let tmp = TempDir::new().unwrap();
     let (home, src) = scratch(&tmp);
     let toml = format!("[roots.\"{SLUG}\"]\nurl = \"{src}/missing\"\n");
-    std::fs::write(home.join("manifest.toml"), toml).unwrap();
+    fs::write(home.join("manifest.toml"), toml).unwrap();
     let run = grove(&home, None, &["apply"]);
     assert_eq!(run.code, 1, "{}", run.stderr);
     assert!(run.stderr.contains("failed  o/r: "), "{}", run.stderr);

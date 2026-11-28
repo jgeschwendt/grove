@@ -25,28 +25,32 @@
 //! subscriber.
 
 use std::collections::VecDeque;
+use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::UNIX_EPOCH;
 
 use grove_api::events::{LogField, LogLevel, LogLine};
 use grove_ops::clock::Clock;
 use tokio::sync::broadcast;
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
-use tracing::{Level, Metadata, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 
 /// How many lines the ring holds. v1's `LogBuffer` size, carried.
 pub const CAPACITY: usize = 500;
 
-/// How many lines a live subscriber may fall behind before it is told how many it
-/// lost. Smaller than the ring: a subscriber this far behind is not going to catch
+/// How many lines a live subscriber may fall behind before it is told how many it lost.
+///
+/// Smaller than the ring: a subscriber this far behind is not going to catch
 /// up, and the ring is what a reconnect reads anyway.
 pub const CHANNEL_DEPTH: usize = 256;
 
-/// The default capture level — **`debug` and `trace` are dropped**. The ring is a UI
-/// affordance, and one debug-level module can produce thousands of lines a second;
-/// what reaches an operator's screen should be what grove chose to say out loud.
-/// `GROVE_LOG_RING` raises or lowers it.
+/// The default capture level: `debug` and `trace` are dropped.
+///
+/// The ring is a UI affordance, and one debug-level module can produce thousands of
+/// lines a second; what reaches an operator's screen should be what grove chose to
+/// say out loud. `GROVE_LOG_RING` raises or lowers it.
 pub const DEFAULT_LEVEL: Level = Level::INFO;
 
 /// The structured fields a line may carry, alphabetically. Everything grove's own
@@ -64,49 +68,23 @@ pub struct LogRing {
     tx: broadcast::Sender<LogLine>,
 }
 
+impl Debug for LogRing {
+    #[expect(
+        clippy::renamed_function_params,
+        reason = "a one-letter name would trip `min_ident_chars`"
+    )]
+    #[inline]
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("LogRing")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LogRing {
-    /// A ring capturing at `level`, stamping through `clock`.
-    #[must_use]
-    pub fn new(clock: Arc<dyn Clock>, level: Level) -> Self {
-        Self {
-            clock,
-            level,
-            lines: Mutex::new(VecDeque::with_capacity(CAPACITY)),
-            tx: broadcast::channel(CHANNEL_DEPTH).0,
-        }
-    }
-
-    /// Append one line, evicting the oldest once full, and publish it.
-    ///
-    /// Public so the SSE seam can be tested without installing a global subscriber:
-    /// a process has exactly one, and a test that needed it could not run beside its
-    /// neighbours.
-    pub fn record(&self, line: LogLine) {
-        {
-            let mut lines = self.lines();
-            if lines.len() == CAPACITY {
-                lines.pop_front();
-            }
-            lines.push_back(line.clone());
-        }
-        // Errs only when nobody is attached, which is the daemon's ordinary state.
-        let _ = self.tx.send(line);
-    }
-
-    /// The ring's contents, oldest first — what a snapshot carries.
-    #[must_use]
-    pub fn recent(&self) -> Vec<LogLine> {
-        self.lines().iter().cloned().collect()
-    }
-
-    /// Every line recorded from now on.
-    #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<LogLine> {
-        self.tx.subscribe()
-    }
-
     /// The `tracing` layer that feeds this ring. Install it beside whatever else the
     /// process logs through; it writes nowhere else.
+    #[inline]
     #[must_use]
     pub fn layer(self: &Arc<Self>) -> LogLayer {
         LogLayer {
@@ -117,12 +95,37 @@ impl LogRing {
     /// Build a line from a `tracing` event's parts. Separated from the layer so the
     /// whitelist and the redaction are testable without a subscriber.
     fn line(&self, metadata: &Metadata<'_>, message: String, fields: Vec<LogField>) -> LogLine {
+        let level = match *metadata.level() {
+            Level::ERROR => LogLevel::Error,
+            Level::WARN => LogLevel::Warn,
+            Level::INFO => LogLevel::Info,
+            Level::DEBUG => LogLevel::Debug,
+            _ => LogLevel::Trace,
+        };
         LogLine {
             at_ms: self.now_ms(),
-            level: level_of(*metadata.level()),
+            level,
             target: metadata.target().to_owned(),
             message,
             fields,
+        }
+    }
+
+    /// A poisoned ring is not a reason to stop serving: the guarded value is a deque
+    /// of owned lines, so a panicking holder cannot have left it half-built.
+    fn lines(&self) -> MutexGuard<'_, VecDeque<LogLine>> {
+        self.lines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A ring capturing at `level`, stamping through `clock`.
+    #[inline]
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>, level: Level) -> Self {
+        Self {
+            clock,
+            level,
+            lines: Mutex::new(VecDeque::with_capacity(CAPACITY)),
+            tx: broadcast::channel(CHANNEL_DEPTH).0,
         }
     }
 
@@ -133,27 +136,66 @@ impl LogRing {
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock
             .wall()
-            .duration_since(std::time::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             })
     }
 
-    /// A poisoned ring is not a reason to stop serving: the guarded value is a deque
-    /// of owned lines, so a panicking holder cannot have left it half-built.
-    fn lines(&self) -> MutexGuard<'_, VecDeque<LogLine>> {
-        self.lines.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The ring's contents, oldest first — what a snapshot carries.
+    #[inline]
+    #[must_use]
+    pub fn recent(&self) -> Vec<LogLine> {
+        self.lines().iter().cloned().collect()
+    }
+
+    /// Append one line, evicting the oldest once full, and publish it.
+    ///
+    /// Public so the SSE seam can be tested without installing a global subscriber:
+    /// a process has exactly one, and a test that needed it could not run beside its
+    /// neighbours.
+    #[inline]
+    pub fn record(&self, line: LogLine) {
+        {
+            let mut lines = self.lines();
+            if lines.len() == CAPACITY {
+                let _evicted = lines.pop_front();
+            }
+            lines.push_back(line.clone());
+        }
+        // Errs only when nobody is attached, which is the daemon's ordinary state.
+        let _sent = self.tx.send(line);
+    }
+
+    /// Every line recorded from now on.
+    #[inline]
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<LogLine> {
+        self.tx.subscribe()
     }
 }
 
 /// The `tracing` layer half of a [`LogRing`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LogLayer {
     ring: Arc<LogRing>,
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "every other `Layer` hook keeps its default; this layer only listens for events"
+)]
 impl<S: Subscriber> Layer<S> for LogLayer {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+    /// Tells the subscriber not to evaluate callsites this layer would drop anyway.
+    /// A hint, not a filter: a sibling layer wanting `debug` still gets it, because
+    /// the composed hint is the most verbose of the layers'.
+    #[inline]
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::from_level(self.ring.level))
+    }
+
+    #[inline]
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
         // `Level`'s ordering is verbosity: TRACE is the greatest, ERROR the least.
         if *metadata.level() > self.ring.level {
@@ -166,20 +208,13 @@ impl<S: Subscriber> Layer<S> for LogLayer {
                 .line(metadata, collector.message, collector.fields),
         );
     }
-
-    /// Tells the subscriber not to evaluate callsites this layer would drop anyway.
-    /// A hint, not a filter: a sibling layer wanting `debug` still gets it, because
-    /// the composed hint is the most verbose of the layers'.
-    fn max_level_hint(&self) -> Option<LevelFilter> {
-        Some(LevelFilter::from_level(self.ring.level))
-    }
 }
 
 /// Pulls the message and the whitelisted fields out of one event.
 #[derive(Default)]
 struct Collector {
-    message: String,
     fields: Vec<LogField>,
+    message: String,
 }
 
 impl Collector {
@@ -195,11 +230,17 @@ impl Collector {
     }
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "typed values the whitelist never keys on fall back to `record_debug` by default"
+)]
 impl Visit for Collector {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+    #[inline]
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.push(field, &format!("{value:?}"));
     }
 
+    #[inline]
     fn record_str(&mut self, field: &Field, value: &str) {
         self.push(field, value);
     }
@@ -211,21 +252,24 @@ impl Visit for Collector {
 /// (`https://user:token@host/…`), and it reaches a log line through git's stderr as
 /// often as through a field grove wrote deliberately. v1 redacted `grove.url` on its
 /// spans; this is the same rule applied where every value passes.
+#[inline]
 #[must_use]
 pub fn redact(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(scheme) = rest.find("://") {
-        let after = &rest[scheme + 3..];
+    while let Some((head, after)) = rest.split_once("://") {
+        out.push_str(head);
+        out.push_str("://");
         // Userinfo ends at the last `@` before the authority's own delimiters: a raw
         // `@` in a password is the userinfo's, not the host's.
-        let authority = after
-            .find(['/', '?', '#', ' '])
-            .map_or(after, |end| &after[..end]);
-        out.push_str(&rest[..scheme + 3]);
-        if let Some(at) = authority.rfind('@') {
+        let (authority, _) =
+            after.split_at(after.find(['/', '?', '#', ' ']).unwrap_or(after.len()));
+        if let Some(host) = authority
+            .rfind('@')
+            .and_then(|at| after.split_at(at).1.strip_prefix('@'))
+        {
             out.push_str("***@");
-            rest = &after[at + 1..];
+            rest = host;
         } else {
             rest = after;
         }
@@ -234,19 +278,9 @@ pub fn redact(value: &str) -> String {
     out
 }
 
-/// The wire spelling of a `tracing` level.
-const fn level_of(level: Level) -> LogLevel {
-    match level {
-        Level::ERROR => LogLevel::Error,
-        Level::WARN => LogLevel::Warn,
-        Level::INFO => LogLevel::Info,
-        Level::DEBUG => LogLevel::Debug,
-        _ => LogLevel::Trace,
-    }
-}
-
 /// Parse a level name for `GROVE_LOG_RING`; anything unrecognized takes `default`
 /// rather than failing a boot over a log setting.
+#[inline]
 #[must_use]
 pub fn parse_level(raw: Option<&str>, default: Level) -> Level {
     match raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref() {
@@ -267,7 +301,8 @@ mod tests {
     use std::sync::Arc;
     use tracing::Level;
     use tracing::level_filters::LevelFilter;
-    use tracing_subscriber::layer::SubscriberExt;
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     fn ring(level: Level) -> Arc<LogRing> {
         Arc::new(LogRing::new(Arc::new(TestClock::new()), level))
@@ -279,7 +314,7 @@ mod tests {
     fn a_captured_event_becomes_a_line() {
         let ring = ring(DEFAULT_LEVEL);
         let subscriber = tracing_subscriber::registry().with(ring.layer());
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             tracing::info!(slug = "o/r", "engine reconciled");
         });
 
@@ -300,7 +335,7 @@ mod tests {
     fn an_unlisted_field_never_reaches_a_line() {
         let ring = ring(DEFAULT_LEVEL);
         let subscriber = tracing_subscriber::registry().with(ring.layer());
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             tracing::warn!(slug = "o/r", authorization = "hunter2", "careful");
         });
 
@@ -323,11 +358,11 @@ mod tests {
             let subscriber = tracing_subscriber::registry()
                 .with(ring.layer())
                 .with(LevelFilter::TRACE);
-            tracing::subscriber::with_default(subscriber, || {
+            with_default(subscriber, || {
                 tracing::debug!("chatter");
                 tracing::trace!("more");
             });
-            let levels: Vec<_> = ring.recent().into_iter().map(|l| l.level).collect();
+            let levels: Vec<_> = ring.recent().into_iter().map(|line| line.level).collect();
             assert_eq!(levels, want, "at {level}");
         }
     }
@@ -349,7 +384,7 @@ mod tests {
 
         let ring = ring(DEFAULT_LEVEL);
         let subscriber = tracing_subscriber::registry().with(ring.layer());
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             tracing::error!(error = "fatal: https://u:p@host/o/r.git", "clone failed");
         });
         assert_eq!(
@@ -364,7 +399,7 @@ mod tests {
     fn the_ring_holds_the_newest_lines_only() {
         let ring = ring(DEFAULT_LEVEL);
         let subscriber = tracing_subscriber::registry().with(ring.layer());
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             for n in 0..CAPACITY + 10 {
                 tracing::info!(count = n, "line");
             }
@@ -388,7 +423,7 @@ mod tests {
         let ring = ring(DEFAULT_LEVEL);
         let mut rx = ring.subscribe();
         let subscriber = tracing_subscriber::registry().with(ring.layer());
-        tracing::subscriber::with_default(subscriber, || tracing::info!("hello"));
+        with_default(subscriber, || tracing::info!("hello"));
 
         assert_eq!(rx.recv().await.unwrap().message, "hello");
     }

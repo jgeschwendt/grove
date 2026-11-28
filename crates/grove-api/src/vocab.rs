@@ -19,14 +19,20 @@
 //! inside of a macro call, so those declaration blocks are hand-aligned and `cargo fmt`
 //! will not fix them. The blocks are one line per variant; keep them that way.
 
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "a macro_rules is importable by path only after its definition, so the `use` follows the macros"
+)]
+
 /// The number of idents given, as a const expression — the length of the `ALL` array.
 macro_rules! count {
     () => (0usize);
     ($head:ident $($tail:ident)*) => (1usize + $crate::vocab::count!($($tail)*));
 }
 
-/// Declare a wire vocabulary: an enum plus its `ALL` list, `as_str`, and `Display`,
-/// all derived from one `Variant => "spelling"` line each.
+/// Declare a wire vocabulary from one `Variant => "spelling"` line each.
+///
+/// Emits an enum plus its `ALL` list, `as_str`, and `Display`.
 ///
 /// The spelling is a literal rather than a `rename_all` rule because the wire form is
 /// contract and the Rust name is not: nothing should be able to change the former by
@@ -42,6 +48,7 @@ macro_rules! wire_enum {
         #[derive(
             Clone, Copy, Debug, serde::Deserialize, Eq, Hash, PartialEq, serde::Serialize
         )]
+        #[expect(clippy::exhaustive_enums, reason = "a closed wire vocabulary: consumers match every member")]
         pub enum $name {
             $(
                 $(#[$variant_meta])*
@@ -58,6 +65,7 @@ macro_rules! wire_enum {
                 [$(Self::$variant),+];
 
             /// The wire spelling — the same literal serde renames the variant to.
+            #[inline]
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self {
@@ -66,8 +74,9 @@ macro_rules! wire_enum {
             }
         }
 
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        impl core::fmt::Display for $name {
+            #[inline]
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.write_str(self.as_str())
             }
         }

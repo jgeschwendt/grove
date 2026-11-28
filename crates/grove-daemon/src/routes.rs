@@ -13,6 +13,7 @@
 //! — it writes nothing, and putting it behind an in-flight clone would make an
 //! existence check wait an hour to say "no such root".
 
+use std::fmt::Display;
 use std::time::Duration;
 
 use axum::Json;
@@ -27,12 +28,21 @@ use grove_api::routes::{
     SyncRequest, VersionData,
 };
 use grove_api::{ApiError, BootStatus, ErrorCode};
+use grove_ops::Error as OpsError;
+use grove_ops::doctor as ops_doctor;
 use grove_ops::doctor::{Check, CheckKind, CheckStatus};
-use serde_json::json;
+use grove_ops::env::ShareOutcome;
+use grove_ops::layout;
+use grove_ops::pool::PoolStatus;
+use grove_ops::roots::{self, Removal};
+use grove_ops::worktrees;
+use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
 
 use crate::app::{AppState, SHUTDOWN_GRACE};
 use crate::lane::{LaneError, Priority};
 use crate::reply::{Reply, error_response};
+use crate::wait;
 
 /// How long one root has to complete its doctor pass. v1's `:doctor_lane_timeout`.
 ///
@@ -41,8 +51,20 @@ use crate::reply::{Reply, error_response};
 /// cannot hold a whole-home report open forever, not to cap honest work.
 pub const DOCTOR_BUDGET: Duration = Duration::from_secs(30);
 
+/// What one root contributes to a doctor report.
+struct RootPass {
+    checks: Vec<Check>,
+    /// This pass retired the root's legacy layout — the one finding here that leaves
+    /// an engine's cached status stale, since the root it refused to clone is now
+    /// realized on disk. See [`doctor`], which nudges it.
+    migrated: bool,
+    pools: Vec<PoolStatus>,
+    report: Vec<ShareOutcome>,
+}
+
 /// `GET /api/health` — the only 200 this route can produce says `ready`; every
 /// other boot state is a 503 error envelope carrying the state itself.
+#[inline]
 pub async fn health(State(state): State<AppState>) -> Reply<HealthData> {
     match state.boot.status() {
         BootStatus::Ready => Reply::ok(HealthData {
@@ -61,7 +83,7 @@ pub async fn health(State(state): State<AppState>) -> Reply<HealthData> {
             StatusCode::SERVICE_UNAVAILABLE,
             ApiError::new(ErrorCode::Degraded, "server degraded").with_data(data_of(&status)),
         ),
-        status => Reply::fail(
+        status @ (BootStatus::Booting | BootStatus::Stopping) => Reply::fail(
             StatusCode::SERVICE_UNAVAILABLE,
             ApiError::new(
                 ErrorCode::Unavailable,
@@ -74,6 +96,7 @@ pub async fn health(State(state): State<AppState>) -> Reply<HealthData> {
 
 /// `GET /api/daemon/version` — version plus uptime, the latter read through the
 /// clock seam.
+#[inline]
 pub async fn version(State(state): State<AppState>) -> Reply<VersionData> {
     Reply::ok(VersionData {
         version: state.config.version.clone(),
@@ -88,6 +111,7 @@ pub async fn version(State(state): State<AppState>) -> Reply<VersionData> {
 /// drain itself is scheduled after a short grace for the same reason a library
 /// never calls `exit`: the caller gets its answer, and the process ends when the
 /// accept loop stops, not when a handler decides to.
+#[inline]
 pub async fn shutdown(State(state): State<AppState>) -> Reply<ShutdownData> {
     state.boot.mark_stopping();
     if state.config.enable_shutdown {
@@ -96,9 +120,12 @@ pub async fn shutdown(State(state): State<AppState>) -> Reply<ShutdownData> {
     Reply::ok(ShutdownData::STOPPING)
 }
 
-/// `POST /api/roots/reconcile` — the reliable nudge. The CLI calls it after
-/// declaring a manifest change while a server is up (single-realizer), so
-/// convergence never depends on the fs watcher noticing the write.
+/// `POST /api/roots/reconcile` — the reliable nudge.
+///
+/// The CLI calls it after declaring a manifest change while a server is up
+/// (single-realizer), so convergence never depends on the fs watcher noticing the
+/// write.
+#[inline]
 pub async fn reconcile(State(state): State<AppState>) -> Reply<ReconcileData> {
     state.reconcile.poke();
     Reply::ok(ReconcileData::SCHEDULED)
@@ -148,6 +175,7 @@ pub async fn reconcile(State(state): State<AppState>) -> Reply<ReconcileData> {
 /// in flight"; `status` is what says whether anything can run.
 ///
 /// [`Engine::sync`]: crate::engine::Engine::sync
+#[inline]
 pub async fn sync(
     State(state): State<AppState>,
     body: Result<Json<SyncRequest>, JsonRejection>,
@@ -156,8 +184,8 @@ pub async fn sync(
         return Err(invalid_request("missing slug"));
     };
     let slug = request.slug;
-    declared(&state, &slug, |e| {
-        failed(ErrorCode::SyncFailed, "sync failed", e)
+    declared(&state, &slug, |error| {
+        failed(ErrorCode::SyncFailed, "sync failed", error)
     })
     .await?;
 
@@ -177,6 +205,7 @@ pub async fn sync(
 }
 
 /// `POST /api/roots/remove` — undeclare a root and delete it from disk.
+#[inline]
 pub async fn remove_root(
     State(state): State<AppState>,
     body: Result<Json<RemoveRootRequest>, JsonRejection>,
@@ -186,11 +215,11 @@ pub async fn remove_root(
     };
     let slug = request.slug;
     let removal = if request.force {
-        grove_ops::roots::Removal::Forced
+        Removal::Forced
     } else {
-        grove_ops::roots::Removal::Guarded
+        Removal::Guarded
     };
-    let remove_failed = |e: grove_ops::Error| failed(ErrorCode::RemoveFailed, "remove failed", e);
+    let remove_failed = |error: OpsError| failed(ErrorCode::RemoveFailed, "remove failed", error);
     declared(&state, &slug, remove_failed).await?;
 
     // On the lane: delete-on-disk-then-undeclare must not interleave with this
@@ -198,7 +227,7 @@ pub async fn remove_root(
     // root as declared-but-missing and re-clone what the operator just removed.
     lane(&state, &slug, {
         let (home, slug) = (state.config.home.clone(), slug.clone());
-        move || grove_ops::roots::remove(&home, &slug, removal)
+        move || roots::remove(&home, &slug, removal)
     })
     .await?
     .map_err(remove_failed)?;
@@ -210,6 +239,7 @@ pub async fn remove_root(
 
 /// `POST /api/worktrees/remove` — git-remove one worktree, then undeclare it. No
 /// reconcile nudge: unlike a root, a worktree has no engine to tear down.
+#[inline]
 pub async fn remove_worktree(
     State(state): State<AppState>,
     body: Result<Json<RemoveWorktreeRequest>, JsonRejection>,
@@ -218,7 +248,7 @@ pub async fn remove_worktree(
         return Err(invalid_request("missing slug or name"));
     };
     let (slug, name) = (request.slug, request.name);
-    let remove_failed = |e: grove_ops::Error| failed(ErrorCode::RemoveFailed, "remove failed", e);
+    let remove_failed = |error: OpsError| failed(ErrorCode::RemoveFailed, "remove failed", error);
     declared(&state, &slug, remove_failed).await?;
 
     // On the lane, unlike the root check: listing worktrees runs `git worktree list`
@@ -228,10 +258,10 @@ pub async fn remove_worktree(
     lane(&state, &slug, {
         let (home, slug, name) = (state.config.home.clone(), slug.clone(), name.clone());
         move || {
-            grove_ops::worktrees::list(&home, &slug)?
+            worktrees::list(&home, &slug)?
                 .iter()
-                .any(|w| w.name == name && w.declared)
-                .then(|| grove_ops::worktrees::remove(&home, &slug, &name))
+                .any(|tree| tree.name == name && tree.declared)
+                .then(|| worktrees::remove(&home, &slug, &name))
                 .transpose()
         }
     })
@@ -254,10 +284,10 @@ pub async fn remove_worktree(
 async fn declared(
     state: &AppState,
     slug: &str,
-    failed: impl FnOnce(grove_ops::Error) -> Response,
+    failed: impl FnOnce(OpsError) -> Response,
 ) -> Result<(), Response> {
     let (home, owned) = (state.config.home.clone(), slug.to_owned());
-    ops(move || grove_ops::roots::list(&home).map(|roots| roots.iter().any(|r| r.slug == owned)))
+    ops(move || roots::list(&home).map(|listed| listed.iter().any(|root| root.slug == owned)))
         .await?
         .map_err(failed)?
         .then_some(())
@@ -310,12 +340,43 @@ async fn declared(
 /// event moved it. The migration is that event, so this route delivers it — the same
 /// `roots_changed` a manifest change sends, and the reason `--fix` is the whole of
 /// the operator's recovery rather than `--fix` plus a restart.
+#[inline]
 pub async fn doctor(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Reply<DoctorData>, Response> {
-    let request = doctor_request(&headers, &body).map_err(invalid_request)?;
+    // Empty is the documented default run, anything else must be JSON and must say so.
+    // An unlabelled non-empty body is refused rather than ignored: silently dropping it
+    // turns the caller's request into a different, more destructive one.
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        DoctorRequest::default()
+    } else {
+        // axum's own `Json` rule: the `application/json` essence or any
+        // `application/…+json` structured suffix, parameters ignored
+        let declares_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .is_some_and(|essence| {
+                essence == "application/json"
+                    || (essence.starts_with("application/") && essence.ends_with("+json"))
+            });
+        if !declares_json {
+            return Err(invalid_request(
+                "doctor request body must be sent as application/json",
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_error| invalid_request("malformed doctor request"))?
+    };
     let home = state.config.home.clone();
     let scoped = request.slug.is_some();
 
@@ -324,9 +385,11 @@ pub async fn doctor(
     // run `o/r/` on a lane `o/r`'s engine does not serialize against.
     let slugs: Vec<_> = ops({
         let (home, slug) = (home.clone(), request.slug.clone());
-        move || match slug {
-            Some(slug) => grove_ops::roots::declared(&home, &slug).map(|root| vec![root]),
-            None => grove_ops::roots::list(&home),
+        move || {
+            slug.map_or_else(
+                || roots::list(&home),
+                |named| roots::declared(&home, &named).map(|root| vec![root]),
+            )
         }
     })
     .await?
@@ -338,7 +401,7 @@ pub async fn doctor(
     // The manifest is one file, so its check is one row for the whole run — off any
     // lane, because it reads no git and must answer even when every root is wedged.
     let mut data = DoctorData {
-        checks: ops(move || grove_ops::doctor::manifest_checks(&home)).await?,
+        checks: ops(move || ops_doctor::manifest_checks(&home)).await?,
         ..DoctorData::default()
     };
 
@@ -353,10 +416,10 @@ pub async fn doctor(
         .collect();
 
     let mut migrated = Vec::new();
-    for (slug, pass) in slugs.into_iter().zip(passes) {
-        let outcome = pass
+    for (slug, handle) in slugs.into_iter().zip(passes) {
+        let outcome = handle
             .await
-            .unwrap_or_else(|e| Err(format!("the doctor pass panicked: {e}")));
+            .unwrap_or_else(|error| Err(format!("the doctor pass panicked: {error}")));
         match outcome {
             Ok(pass) => {
                 if pass.migrated {
@@ -380,10 +443,10 @@ pub async fn doctor(
         // `statuses` — that is what the operator's `--fix` just cleared — and the
         // nudge is what turns it `ready` without waiting for an unrelated event.
         for slug in migrated {
-            engines.engine(&slug).await.inspect(|engine| {
+            if let Some(engine) = engines.engine(&slug).await {
                 tracing::info!(slug = %slug, "root migrated off the legacy layout; re-deriving");
                 engine.roots_changed();
-            });
+            }
         }
     }
     Ok(Reply::ok(data))
@@ -395,6 +458,10 @@ pub async fn doctor(
 /// One job because they are one round trip: splitting them would put the checks
 /// behind whatever the engine queued between the two, and read a repository the
 /// converge had already moved on from.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the body of the task `doctor` spawns once per root"
+)]
 async fn root_pass(
     state: &AppState,
     slug: String,
@@ -411,21 +478,21 @@ async fn root_pass(
             // reads sit inside this job, so they bracket the migration on the same
             // lane the migration ran on and no other writer can move the root between
             // them.
-            let was_legacy = grove_ops::layout::legacy(&home, &slug).is_some();
-            let (report, pools) = grove_ops::doctor::run(&home, Some(&slug), dry_run, fix)?;
-            Ok::<_, grove_ops::Error>(RootPass {
-                report,
+            let was_legacy = layout::legacy(&home, &slug).is_some();
+            let (report, pools) = ops_doctor::run(&home, Some(&slug), dry_run, fix)?;
+            Ok::<_, OpsError>(RootPass {
+                checks: ops_doctor::root_checks(&home, &slug),
+                migrated: was_legacy && layout::legacy(&home, &slug).is_none(),
                 pools,
-                checks: grove_ops::doctor::root_checks(&home, &slug),
-                migrated: was_legacy && grove_ops::layout::legacy(&home, &slug).is_none(),
+                report,
             })
         }
     });
 
     let deadline = state.clock.deadline(DOCTOR_BUDGET);
-    match crate::wait::within(deadline, &*state.clock, job).await {
-        Some(Ok(pass)) => pass.map_err(|e| e.to_string()),
-        Some(Err(e)) => Err(e.to_string()),
+    match wait::within(deadline, &*state.clock, job).await {
+        Some(Ok(pass)) => pass.map_err(|error| error.to_string()),
+        Some(Err(error)) => Err(error.to_string()),
         None => Err(format!(
             "the root exceeded doctor's {}s budget",
             DOCTOR_BUDGET.as_secs()
@@ -433,18 +500,11 @@ async fn root_pass(
     }
 }
 
-/// What one root contributes to a doctor report.
-struct RootPass {
-    report: Vec<grove_ops::env::ShareOutcome>,
-    pools: Vec<grove_ops::pool::PoolStatus>,
-    checks: Vec<Check>,
-    /// This pass retired the root's legacy layout — the one finding here that leaves
-    /// an engine's cached status stale, since the root it refused to clone is now
-    /// realized on disk. See [`doctor`], which nudges it.
-    migrated: bool,
-}
-
 /// The row a root that did not answer contributes to a whole-home report.
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step: it runs only for a root that missed its budget"
+)]
 fn unavailable_root(slug: &str, reason: String) -> Check {
     Check {
         check: CheckKind::Root,
@@ -455,42 +515,9 @@ fn unavailable_root(slug: &str, reason: String) -> Check {
     }
 }
 
-/// The doctor body's decode: empty is the documented default run, anything else must
-/// be JSON and must say so. An unlabelled non-empty body is refused rather than
-/// ignored — silently dropping it turns the caller's request into a different, more
-/// destructive one.
-fn doctor_request(headers: &HeaderMap, body: &[u8]) -> Result<DoctorRequest, &'static str> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(DoctorRequest::default());
-    }
-    if !is_json(headers) {
-        return Err("doctor request body must be sent as application/json");
-    }
-    serde_json::from_slice(body).map_err(|_| "malformed doctor request")
-}
-
-/// Whether the request declares a JSON body. Follows axum's own `Json` rule: the
-/// `application/json` essence or any `application/…+json` structured suffix, with
-/// parameters (`; charset=utf-8`) ignored.
-fn is_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let essence = value
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    essence == "application/json"
-        || (essence.starts_with("application/") && essence.ends_with("+json"))
-}
-
 /// No such route. Rendered in the envelope like everything else — v1's framework
 /// fallback wrote a *second* hand-built copy of the shape, and this crate has one.
+#[inline]
 pub async fn not_found() -> Response {
     error_response(
         StatusCode::NOT_FOUND,
@@ -499,6 +526,7 @@ pub async fn not_found() -> Response {
 }
 
 /// The route exists but not for this method.
+#[inline]
 pub async fn method_not_allowed() -> Response {
     error_response(
         StatusCode::METHOD_NOT_ALLOWED,
@@ -512,14 +540,14 @@ pub async fn method_not_allowed() -> Response {
 /// vocabulary, so it answers 500 `error` rather than being dressed up as a domain
 /// failure.
 async fn ops<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Result<T, Response> {
-    tokio::task::spawn_blocking(call).await.map_err(task_failed)
+    spawn_blocking(call).await.map_err(task_failed)
 }
 
 /// An op that produced no result at all.
-fn task_failed(e: impl std::fmt::Display) -> Response {
+fn task_failed(error: impl Display) -> Response {
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        ApiError::new(ErrorCode::Error, format!("ops task failed: {e}")),
+        ApiError::new(ErrorCode::Error, format!("ops task failed: {error}")),
     )
 }
 
@@ -538,16 +566,16 @@ async fn lane<T: Send + 'static>(
         .lanes
         .run(slug, Priority::Foreground, call)
         .await
-        .map_err(|e| match e {
+        .map_err(|error| match error {
             // v1's `ops_busy`: the root's queue is at its bound, which means it is
             // wedged rather than merely busy. 503 with the readiness vocabulary —
             // "come back", not "your request was wrong".
             LaneError::Busy => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                ApiError::new(ErrorCode::Unavailable, e.to_string())
+                ApiError::new(ErrorCode::Unavailable, error.to_string())
                     .with_data(json!({"slug": slug})),
             ),
-            LaneError::Lost => task_failed(e),
+            LaneError::Lost => task_failed(error),
         })
 }
 
@@ -564,6 +592,10 @@ fn invalid_request(message: &str) -> Response {
 /// on the next `roots_changed` — so this is a "come back", the same shape a saturated
 /// lane answers with. Accepting instead would drop the request on the floor while
 /// telling the caller it was recorded.
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step: it runs only when `sync` finds no engine driving the root"
+)]
 fn no_engine(slug: &str) -> Response {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -576,7 +608,7 @@ fn no_engine(slug: &str) -> Response {
 }
 
 /// A doctor run that reached the ops layer and failed there.
-fn doctor_failed(reason: impl std::fmt::Display) -> Response {
+fn doctor_failed(reason: impl Display) -> Response {
     failed(ErrorCode::DoctorFailed, "doctor failed", reason)
 }
 
@@ -584,7 +616,7 @@ fn doctor_failed(reason: impl std::fmt::Display) -> Response {
 /// or a sync whose manifest would not read. `error.data.reason` carries the ops
 /// message; the category (`grove_ops::Error::code`) stays out of the HTTP code,
 /// which classifies the *request*, not the operation.
-fn failed(code: ErrorCode, message: &str, reason: impl std::fmt::Display) -> Response {
+fn failed(code: ErrorCode, message: &str, reason: impl Display) -> Response {
     error_response(
         StatusCode::UNPROCESSABLE_ENTITY,
         ApiError::new(code, message).with_data(json!({"reason": reason.to_string()})),
@@ -593,7 +625,7 @@ fn failed(code: ErrorCode, message: &str, reason: impl std::fmt::Display) -> Res
 
 /// A boot status as `error.data` — `{"status":"stopping"}`, or the degraded variant
 /// with its reason beside it.
-fn data_of(status: &BootStatus) -> serde_json::Value {
+fn data_of(status: &BootStatus) -> Value {
     serde_json::to_value(status).unwrap_or_else(|_| json!({"status": status.as_str()}))
 }
 
@@ -603,13 +635,14 @@ mod tests {
     use crate::app::{AppState, router};
     use crate::config::Config;
     use crate::logs::LogRing;
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use axum::http::header::{CONTENT_TYPE, HOST};
     use axum::http::{Request, StatusCode};
     use grove_api::BootStatus;
     use grove_ops::clock::{Clock, SystemClock};
     use grove_ops::testfix;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use std::fs::remove_file;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tower::ServiceExt as _;
@@ -650,7 +683,7 @@ mod tests {
             &bare,
             &["worktree", "add", "-q", "-b", "x", "../wt", "main"],
         );
-        std::fs::remove_file(&marker).ok();
+        remove_file(&marker).unwrap_or_default();
 
         let config = Config::new(&home, SocketAddr::from(([127, 0, 0, 1], 7777))).unwrap();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -669,8 +702,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-        let envelope: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await;
+        let envelope: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
         assert_eq!(envelope["error"]["code"], "not_found");
         assert!(!marker.exists(), "the foreign repo's fsmonitor ran");
         assert_eq!(state.lanes.active(), 0, "a foreign slug keyed a lane");

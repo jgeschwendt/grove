@@ -1,5 +1,6 @@
 [package]
 name = "grove-daemon"
+autotests = false
 categories.workspace = true
 description = "grove's resident daemon: per-root engines, the event stream and the loopback HTTP API, on tokio and axum"
 edition.workspace = true
@@ -11,6 +12,10 @@ version.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 # axum 0.8 over hyper 1: the whole HTTP surface is seven routes and three guards, so
 # the router, the three `from_fn` middlewares and `axum::serve`'s graceful shutdown are

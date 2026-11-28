@@ -1,5 +1,6 @@
 [package]
 name = "grove-ops"
+autotests = false
 categories.workspace = true
 description = "grove's domain layer: manifest, git, roots, worktrees, the warm pool and shares, called in-process"
 edition.workspace = true
@@ -43,7 +44,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
 opentelemetry_sdk = "0.33"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 # Listed here only so `test-util` can turn it on; grove-ops' own tests take it from
 # [dev-dependencies] below, where it is unconditional.
 tempfile = { version = "3", optional = true }
@@ -52,4 +52,9 @@ toml_edit = "0.25"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

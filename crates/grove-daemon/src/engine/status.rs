@@ -11,14 +11,19 @@
 use std::path::Path;
 
 use grove_api::status::RootStatus;
+use grove_ops::roots::{bare_dir, trunk_dir};
 
 /// What disk says about a root, and the *only* filesystem read the engine does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the whole disk vocabulary; next_status matches it exhaustively"
+)]
 pub enum DiskStatus {
-    /// The bare clone and the trunk checkout are both there.
-    Ready,
     /// One or both are absent.
     Missing,
+    /// The bare clone and the trunk checkout are both there.
+    Ready,
 }
 
 /// Why the status is being recomputed.
@@ -27,12 +32,16 @@ pub enum DiskStatus {
 /// cannot accidentally be handed one — and cannot pay for a filesystem read it does
 /// not use. v1 passed `nil` there and relied on clause order to ignore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the whole transition vocabulary; next_status matches it exhaustively"
+)]
 pub enum Transition {
+    /// An event asked for a fresh derivation.
+    Derive(DiskStatus),
     /// A reconcile just went out. Disk is deliberately not consulted: the dispatch
     /// precedes any read, and the point is to surface the *intent* to clone.
     ReconcileDispatched,
-    /// An event asked for a fresh derivation.
-    Derive(DiskStatus),
     /// A reconcile ended in a transport-level error rather than an outcome.
     ReconcileError(DiskStatus),
 }
@@ -48,6 +57,7 @@ pub enum Transition {
 ///   disk verdict.
 /// - **`ReconcileError`** — the attempt is over, so trust disk *plainly*: preserving
 ///   `cloning` here would strand a transient that nothing is going to clear.
+#[inline]
 #[must_use]
 // ※ status-is-a-cache
 pub const fn next_status(current: RootStatus, transition: Transition) -> RootStatus {
@@ -78,11 +88,10 @@ pub const fn next_status(current: RootStatus, transition: Transition) -> RootSta
 /// Both, not either: a bare with no trunk checkout is exactly the half-realized state
 /// reconcile exists to finish, and calling it ready would leave the share source —
 /// and every worktree link into it — dangling.
+#[inline]
 #[must_use]
 pub fn disk_status(home: &Path, slug: &str) -> DiskStatus {
-    if grove_ops::roots::bare_dir(home, slug).is_dir()
-        && grove_ops::roots::trunk_dir(home, slug).is_dir()
-    {
+    if bare_dir(home, slug).is_dir() && trunk_dir(home, slug).is_dir() {
         DiskStatus::Ready
     } else {
         DiskStatus::Missing
@@ -94,6 +103,7 @@ mod tests {
     use super::{DiskStatus, Transition, disk_status, next_status};
     use grove_api::status::RootStatus;
     use grove_ops::testfix;
+    use std::fs;
     use tempfile::TempDir;
 
     const ALL: [RootStatus; 6] = RootStatus::ALL;
@@ -248,7 +258,7 @@ mod tests {
         assert_eq!(disk_status(&home, testfix::SLUG), DiskStatus::Ready);
         assert_eq!(disk_status(&home, "o/never-declared"), DiskStatus::Missing);
 
-        std::fs::remove_dir_all(testfix::trunk_dir(&home, testfix::SLUG)).unwrap();
+        fs::remove_dir_all(testfix::trunk_dir(&home, testfix::SLUG)).unwrap();
         assert_eq!(
             disk_status(&home, testfix::SLUG),
             DiskStatus::Missing,

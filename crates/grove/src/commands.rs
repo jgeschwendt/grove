@@ -25,37 +25,70 @@
 //! reading the environment, so the gate is testable at *this* altitude — which is
 //! where the v1 review found the acceptance missing.
 
-use std::path::Path;
+use std::env;
+use std::fmt::Display;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use grove_api::routes::RootView;
+use grove_api::{DoctorData, RootStatus, RootStatusEntry};
+use grove_ops::doctor::{checks, run as run_doctor};
+use grove_ops::roots::{self, Removal};
+use grove_ops::{manifest, worktrees};
 
 use crate::api::{ApiClient, Reachability};
 use crate::{CliError, render};
 
+/// One checkout as a listing row reads it — the two sources' rows ([`grove_api`]'s
+/// `WorktreeView` and `grove_ops`' `WorktreeStatus`) narrowed to what a line says, so
+/// both arms render through the same code rather than through two `format!`s that
+/// drift apart.
+struct Checkout<'row> {
+    branch: &'row str,
+    declared: bool,
+    name: &'row str,
+    present: bool,
+}
+
+/// One entry of the workspace's `folders` array.
+struct Folder {
+    name: String,
+    path: String,
+}
+
 /// `grove clone add <url>` — declare the repo, then realize it only if no daemon is
 /// reachable.
 // ※ single-realizer
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove clone add` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn clone_add(home: &Path, api: &ApiClient, repo: &str) -> Result<(), CliError> {
-    let cwd = std::env::current_dir().map_err(io)?;
-    let url = &grove_ops::roots::clone_url(repo, &cwd);
-    let slug = grove_ops::roots::slug_from_url(url).map_err(io)?;
-    let manifest = grove_ops::roots::manifest_path(home);
+    let cwd = env::current_dir().map_err(io)?;
+    let url = &roots::clone_url(repo, &cwd);
+    let slug = roots::slug_from_url(url).map_err(io)?;
+    let manifest_file = roots::manifest_path(home);
 
     match api.reachable() {
         // Declare, then trigger the daemon to realize it now — a reliable nudge, not
         // a hope that its fs watcher notices the write (which races at startup).
         Reachability::Up => {
-            grove_ops::manifest::add_root(&manifest, &slug, url).map_err(io)?;
+            manifest::add_root(&manifest_file, &slug, url).map_err(io)?;
             api.reconcile()?;
             println!("declared {slug}; grove server is realizing it");
             Ok(())
         }
         Reachability::Busy => {
-            grove_ops::manifest::add_root(&manifest, &slug, url).map_err(io)?;
+            manifest::add_root(&manifest_file, &slug, url).map_err(io)?;
             println!("declared {slug}; grove server is busy and will realize it shortly");
             Ok(())
         }
         // Offline: declare and realize just this root — clone only the one new bare.
         Reachability::Offline => {
-            let applied = grove_ops::roots::add(home, &slug, url)?;
+            let applied = roots::add(home, &slug, url)?;
             render::applied(&applied)
         }
     }
@@ -69,6 +102,13 @@ pub fn clone_add(home: &Path, api: &ApiClient, repo: &str) -> Result<(), CliErro
 /// naming them. `grove tree remove` already refuses a single dirty checkout (git's own
 /// guard), and the command whose blast radius is N of them must not protect less.
 // ※ busy-refuses-destructive
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove clone remove` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn clone_remove(home: &Path, api: &ApiClient, slug: &str, force: bool) -> Result<(), CliError> {
     match api.reachable() {
         Reachability::Up => {
@@ -80,18 +120,15 @@ pub fn clone_remove(home: &Path, api: &ApiClient, slug: &str, force: bool) -> Re
             "grove server is busy; retry `grove clone remove` in a moment".into(),
         )),
         Reachability::Offline => {
-            grove_ops::roots::remove(home, slug, removal(force))?;
+            let removal = if force {
+                Removal::Forced
+            } else {
+                Removal::Guarded
+            };
+            roots::remove(home, slug, removal)?;
             println!("removed {slug}");
             Ok(())
         }
-    }
-}
-
-const fn removal(force: bool) -> grove_ops::roots::Removal {
-    if force {
-        grove_ops::roots::Removal::Forced
-    } else {
-        grove_ops::roots::Removal::Guarded
     }
 }
 
@@ -107,6 +144,13 @@ const fn removal(force: bool) -> grove_ops::roots::Removal {
 /// resolved here rather than left to `worktrees::create`, so all three arms declare
 /// the same base and the line printed names it. A root that isn't on disk yet
 /// resolves to nothing, and the base stays unset for the daemon to fill.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove tree add` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn tree_add(
     home: &Path,
     api: &ApiClient,
@@ -114,16 +158,14 @@ pub fn tree_add(
     branch: &str,
     base: Option<&str>,
 ) -> Result<(), CliError> {
-    let name = grove_ops::worktrees::name_for(branch);
-    let base = base.map(str::to_owned).or_else(|| {
-        grove_ops::roots::trunk(home, slug)
-            .ok()
-            .map(|trunk| trunk.branch)
-    });
+    let name = worktrees::name_for(branch);
+    let base = base
+        .map(str::to_owned)
+        .or_else(|| roots::trunk(home, slug).ok().map(|trunk| trunk.branch));
     let from = base
         .as_deref()
         .map_or_else(String::new, |base| format!(" based on {base}"));
-    let declare = || grove_ops::worktrees::declare(home, slug, &name, branch, base.as_deref());
+    let declare = || worktrees::declare(home, slug, &name, branch, base.as_deref());
 
     match api.reachable() {
         Reachability::Up => {
@@ -138,7 +180,7 @@ pub fn tree_add(
             );
         }
         Reachability::Offline => {
-            grove_ops::worktrees::create(home, slug, &name, branch, base.as_deref())?;
+            worktrees::create(home, slug, &name, branch, base.as_deref())?;
             println!("created worktree {name} ({branch}){from}");
         }
     }
@@ -147,6 +189,13 @@ pub fn tree_add(
 }
 
 /// `grove tree remove <slug> <name>` — the same gate as `clone remove`.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove tree remove` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn tree_remove(home: &Path, api: &ApiClient, slug: &str, name: &str) -> Result<(), CliError> {
     match api.reachable() {
         Reachability::Up => {
@@ -159,7 +208,7 @@ pub fn tree_remove(home: &Path, api: &ApiClient, slug: &str, name: &str) -> Resu
             "grove server is busy; retry `grove tree remove` in a moment".into(),
         )),
         Reachability::Offline => {
-            grove_ops::worktrees::remove(home, slug, name)?;
+            worktrees::remove(home, slug, name)?;
             println!("removed worktree {name}");
             note_stale_workspace(home);
             Ok(())
@@ -196,6 +245,13 @@ pub fn tree_remove(home: &Path, api: &ApiClient, slug: &str, name: &str) -> Resu
 /// warm pool live — under the trunk row. Off by default because it is grove's
 /// directory rather than the operator's: nothing is checked out there and nothing in
 /// it is edited, so it belongs to the reading where something has gone wrong.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove tree list` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn tree_list(home: &Path, api: &ApiClient, slug: &str, verbose: bool) -> Result<(), CliError> {
     for line in listing(home, api, slug, verbose)? {
         println!("{line}");
@@ -207,6 +263,13 @@ pub fn tree_list(home: &Path, api: &ApiClient, slug: &str, verbose: bool) -> Res
 /// is assertable: which rows an operator sees is the whole behaviour here, and a
 /// regression that silently renders the daemon's empty list is invisible to a test
 /// that only checks the call returned `Ok`.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`tree_list`'s one source of lines; the tests give it its second caller"
+    )
+)]
 fn listing(
     home: &Path,
     api: &ApiClient,
@@ -214,7 +277,28 @@ fn listing(
     verbose: bool,
 ) -> Result<Vec<String>, CliError> {
     let mut lines = Vec::new();
-    if let Some(root) = snapshot_row(api, slug) {
+    // this root's row from `GET /api/roots`, or none for every way that can fail to
+    // arrive; the probe stays in front of the snapshot for a budget reason: the snapshot
+    // budget is five times the probe's, so asking a stalled daemon directly would make
+    // the disk fallback wait out the longer of the two on exactly the daemon with nothing
+    // to add; busy and offline are both simply no row, nothing to refuse on a read; past
+    // the probe a transport failure is silent, but a daemon that answered and could not
+    // be understood says so on stderr: something else holding `GROVE_BIND`, or a version
+    // skew, is a real fault, and swallowing it would leave the operator wondering why the
+    // status header vanished
+    let row: Option<RootView> = if api.reachable() == Reachability::Up {
+        match api.snapshot() {
+            Ok(snapshot) => snapshot.roots.into_iter().find(|root| root.slug == slug),
+            Err(CliError::Daemon(_)) => None,
+            Err(error) => {
+                eprintln!("grove: {error}; listing {slug} from disk instead");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(root) = row {
         lines.push(format!(
             "root {}: {} — pool {}/{}",
             root.slug,
@@ -225,26 +309,29 @@ fn listing(
         // Under the header, before the checkouts: a degraded root's reason is the
         // whole reason to read this listing, and the daemon is the only place it
         // exists — nothing on disk records why a reconcile refused.
-        if let Some(error) = &root.error {
+        if let Some(error) = root.error.as_ref() {
             lines.push(format!("  {error}"));
         }
-        if root.status != grove_api::RootStatus::Unavailable {
+        if root.status != RootStatus::Unavailable {
             // The snapshot's own answer for which branch this root integrates on. A
             // daemon that predates `trunk_branch` sends nothing, and a row named
             // after an empty branch would say less than no row at all.
-            let name = grove_ops::worktrees::name_for(&root.trunk_branch);
+            let name = worktrees::name_for(&root.trunk_branch);
             lines.extend(checkouts(
                 (!name.is_empty()).then_some((name.as_str(), root.trunk_branch.as_str())),
                 // The daemon's answer, not a join of our own: it resolved this row's
                 // home, and a CLI pointed at a different `GROVE_HOME` would otherwise
                 // print a path the listing above does not describe.
                 verbose.then_some(root.root.as_str()),
-                root.worktrees.iter().map(|w| Checkout {
-                    name: &w.name,
-                    branch: &w.branch,
-                    present: w.present,
-                    declared: w.declared,
-                }),
+                root.worktrees
+                    .iter()
+                    .map(|worktree| Checkout {
+                        branch: &worktree.branch,
+                        declared: worktree.declared,
+                        name: &worktree.name,
+                        present: worktree.present,
+                    })
+                    .collect(),
             ));
             if root.worktrees.is_empty() {
                 lines.push(format!("no worktrees for {slug}"));
@@ -253,73 +340,36 @@ fn listing(
         }
     }
 
-    let worktrees = grove_ops::worktrees::list(home, slug)?;
+    let listed = worktrees::list(home, slug)?;
     // Gated on the bare being there, and best-effort past it: `git::default_branch`
     // answers `main` for a bare it cannot read — right for a fresh bare that has no
     // HEAD yet, but it would also invent a trunk row for a root with nothing on disk
     // at all.
-    let trunk = grove_ops::roots::bare_dir(home, slug)
+    let trunk = roots::bare_dir(home, slug)
         .is_dir()
-        .then(|| grove_ops::roots::trunk(home, slug).ok())
+        .then(|| roots::trunk(home, slug).ok())
         .flatten();
-    let root_dir = grove_ops::roots::root_dir(home, slug);
+    let root_dir = roots::root_dir(home, slug);
     let root_dir = root_dir.display().to_string();
     lines.extend(checkouts(
-        trunk.as_ref().map(|t| (t.name.as_str(), t.branch.as_str())),
+        trunk
+            .as_ref()
+            .map(|trunk| (trunk.name.as_str(), trunk.branch.as_str())),
         verbose.then_some(root_dir.as_str()),
-        worktrees.iter().map(|w| Checkout {
-            name: &w.name,
-            branch: &w.branch,
-            present: w.present,
-            declared: w.declared,
-        }),
+        listed
+            .iter()
+            .map(|worktree| Checkout {
+                branch: &worktree.branch,
+                declared: worktree.declared,
+                name: &worktree.name,
+                present: worktree.present,
+            })
+            .collect(),
     ));
-    if worktrees.is_empty() {
+    if listed.is_empty() {
         lines.push(format!("no worktrees for {slug}"));
     }
     Ok(lines)
-}
-
-/// This root's row from `GET /api/roots`, or `None` for every way that can fail to
-/// arrive.
-///
-/// The probe stays in front of the snapshot here for a budget reason rather than a
-/// realizer one: [`timeouts::SNAPSHOT`] is five times [`timeouts::PROBE`], so asking
-/// a stalled daemon directly would make the disk fallback wait out the longer of the
-/// two on exactly the daemon that has nothing to add. `Busy` and `Offline` are both
-/// simply "no row" — nothing to refuse, because this is a read.
-///
-/// Past the probe, everything is best-effort. A transport failure is silent — the
-/// disk read below is the whole answer. A daemon that *did* answer and could not be
-/// understood says so on stderr: that is a real fault (something else holding
-/// `GROVE_BIND`, or a version skew), and swallowing it entirely would leave the
-/// operator wondering why the status header vanished.
-///
-/// [`timeouts::PROBE`]: crate::timeouts::PROBE
-/// [`timeouts::SNAPSHOT`]: crate::timeouts::SNAPSHOT
-fn snapshot_row(api: &ApiClient, slug: &str) -> Option<grove_api::routes::RootView> {
-    if api.reachable() != Reachability::Up {
-        return None;
-    }
-    match api.snapshot() {
-        Ok(snapshot) => snapshot.roots.into_iter().find(|root| root.slug == slug),
-        Err(CliError::Daemon(_)) => None,
-        Err(e) => {
-            eprintln!("grove: {e}; listing {slug} from disk instead");
-            None
-        }
-    }
-}
-
-/// One checkout as a listing row reads it — the two sources' rows ([`grove_api`]'s
-/// `WorktreeView` and `grove_ops`' `WorktreeStatus`) narrowed to what a line says, so
-/// both arms render through the same code rather than through two `format!`s that
-/// drift apart.
-struct Checkout<'a> {
-    name: &'a str,
-    branch: &'a str,
-    present: bool,
-    declared: bool,
 }
 
 /// A root's checkouts as lines, the trunk first: the one an operator opens most, then
@@ -341,27 +391,29 @@ struct Checkout<'a> {
 /// the trunk wherever the trunk lands — first, or marked in place — because the two
 /// are the root's own pair and a line about the root sitting under someone's feature
 /// branch would read as that branch's.
-fn checkouts<'a>(
+fn checkouts(
     trunk: Option<(&str, &str)>,
     root: Option<&str>,
-    worktrees: impl Iterator<Item = Checkout<'a>>,
+    listed: Vec<Checkout<'_>>,
 ) -> Vec<String> {
     let mut at = None;
-    let mut rows: Vec<String> = worktrees
+    let mut rows: Vec<String> = listed
+        .into_iter()
         .enumerate()
-        .map(|(i, w)| {
-            let marker = if trunk.is_some_and(|(name, _)| name == w.name) {
-                at = Some(i);
+        .map(|(index, worktree)| {
+            let marker = if trunk.is_some_and(|(name, _)| name == worktree.name) {
+                at = Some(index);
                 " (trunk)"
             } else {
                 ""
             };
-            format!(
-                "{}  {}{}{marker}",
-                w.name,
-                w.branch,
-                note(w.present, w.declared)
-            )
+            // the drift a listing flags: in git but undeclared, or declared but unrealized
+            let drift = match (worktree.present, worktree.declared) {
+                (true, false) => " (undeclared)",
+                (false, true) => " (missing)",
+                _ => "",
+            };
+            format!("{}  {}{drift}{marker}", worktree.name, worktree.branch)
         })
         .collect();
     if let Some((name, branch)) = trunk.filter(|_| at.is_none()) {
@@ -372,18 +424,12 @@ fn checkouts<'a>(
         // No trunk row to hang it under — a root with nothing on disk yet — so it
         // leads instead of vanishing: `--verbose` was asked for, and the directory
         // that has not been created is exactly what is being looked for.
-        rows.insert(at.map_or(0, |at| at + 1), format!("  root {root}"));
+        rows.insert(
+            at.map_or(0, |index: usize| index.saturating_add(1)),
+            format!("  root {root}"),
+        );
     }
     rows
-}
-
-/// The drift a listing flags: in git but undeclared, or declared but unrealized.
-const fn note(present: bool, declared: bool) -> &'static str {
-    match (present, declared) {
-        (true, false) => " (undeclared)",
-        (false, true) => " (missing)",
-        _ => "",
-    }
 }
 
 /// `grove workspace [--out <path>]` — a VS Code `.code-workspace` over every checkout
@@ -398,23 +444,28 @@ const fn note(present: bool, declared: bool) -> &'static str {
 /// once it exists: an editor rewrites it when folders are dragged, and a grove that
 /// silently overwrote that would be a second writer in someone else's document.
 /// [`tree_add`] and [`tree_remove`] only say the file has gone stale.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove workspace` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn workspace(home: &Path, out: Option<&Path>) -> Result<(), CliError> {
     let path = out.map_or_else(|| workspace_path(home), Path::to_path_buf);
     let doc = serde_json::json!({
         "folders": folders(home)?
             .into_iter()
-            .map(|f| serde_json::json!({"name": f.name, "path": f.path}))
+            .map(|entry| serde_json::json!({"name": entry.name, "path": entry.path}))
             .collect::<Vec<_>>(),
     });
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent).map_err(io)?;
     }
     // Trailing newline: this is a text file an editor and a `git diff` both read.
-    std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&doc).map_err(io)? + "\n",
-    )
-    .map_err(io)?;
+    let mut text = serde_json::to_string_pretty(&doc).map_err(io)?;
+    text.push('\n');
+    fs::write(&path, text).map_err(io)?;
     println!("{}", path.display());
     Ok(())
 }
@@ -422,14 +473,8 @@ pub fn workspace(home: &Path, out: Option<&Path>) -> Result<(), CliError> {
 /// The workspace file `grove workspace` writes without `--out`, and the one whose
 /// presence makes [`tree_add`] and [`tree_remove`] say it went stale. Beside the
 /// manifest it is derived from, so the home carries its own editor view.
-fn workspace_path(home: &Path) -> std::path::PathBuf {
+fn workspace_path(home: &Path) -> PathBuf {
     home.join("grove.code-workspace")
-}
-
-/// One entry of the workspace's `folders` array.
-struct Folder {
-    name: String,
-    path: String,
 }
 
 /// Every checkout of every declared root, as folders — the manifest joined with the
@@ -444,16 +489,23 @@ struct Folder {
 /// Sorted by name, so the file is stable across runs: the folder order is what an
 /// editor draws the sidebar in, and a `HashMap`-shaped shuffle would be a diff every
 /// time.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`workspace`'s one source of folders; the tests give it its second caller"
+    )
+)]
 fn folders(home: &Path) -> Result<Vec<Folder>, CliError> {
     let mut folders = Vec::new();
-    for root in grove_ops::roots::list(home)? {
-        let code = grove_ops::roots::code_dir(home, &root.slug);
-        if let Ok(trunk) = grove_ops::roots::trunk(home, &root.slug)
+    for root in roots::list(home)? {
+        let code = roots::code_dir(home, &root.slug);
+        if let Ok(trunk) = roots::trunk(home, &root.slug)
             && trunk.dir.is_dir()
         {
             folders.push(folder(&root.slug, &trunk.branch, &trunk.dir));
         }
-        for worktree in grove_ops::worktrees::list(home, &root.slug)? {
+        for worktree in worktrees::list(home, &root.slug)? {
             if worktree.present {
                 folders.push(folder(
                     &root.slug,
@@ -463,7 +515,7 @@ fn folders(home: &Path) -> Result<Vec<Folder>, CliError> {
             }
         }
     }
-    folders.sort_by(|a, b| a.name.cmp(&b.name));
+    folders.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(folders)
 }
 
@@ -520,10 +572,17 @@ fn note_stale_workspace(home: &Path) {
 /// same state, since the `Up` arm cannot see the outcome at all.
 ///
 /// [`SyncReport`]: grove_ops::roots::SyncReport
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove sync` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn sync(home: &Path, api: &ApiClient, slug: &str) -> Result<(), CliError> {
     match api.reachable() {
         Reachability::Up => {
-            api.sync(slug)?;
+            api.sync(slug).map(drop)?;
             println!("sync accepted for {slug}; grove server is fetching it");
             Ok(())
         }
@@ -531,7 +590,7 @@ pub fn sync(home: &Path, api: &ApiClient, slug: &str) -> Result<(), CliError> {
             "grove server is busy; retry `grove sync` in a moment".into(),
         )),
         Reachability::Offline => {
-            let report = grove_ops::roots::sync(home, slug)?;
+            let report = roots::sync(home, slug)?;
             print!("{}", render::sync_report(slug, &report));
             Ok(())
         }
@@ -552,6 +611,10 @@ pub fn sync(home: &Path, api: &ApiClient, slug: &str) -> Result<(), CliError> {
 /// papered over: on a box with a daemon, the gated path to the same convergence is
 /// `grove clone add` / `POST /api/roots/reconcile`.
 // ※ apply-is-ungated
+#[expect(
+    clippy::single_call_fn,
+    reason = "the `grove apply` subcommand's entry"
+)]
 pub fn apply(home: &Path) -> Result<(), CliError> {
     let applied = grove_ops::apply(home)?;
     render::applied(&applied)
@@ -561,6 +624,13 @@ pub fn apply(home: &Path) -> Result<(), CliError> {
 ///
 /// `Busy` errors rather than declaring or realizing: doctor needs a *synchronous
 /// answer*, a busy daemon cannot give one, and converging in-process would race it.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the `grove doctor` subcommand's entry; the tests give it its second caller"
+    )
+)]
 pub fn doctor(
     home: &Path,
     api: &ApiClient,
@@ -576,12 +646,12 @@ pub fn doctor(
             ));
         }
         Reachability::Offline => {
-            let (report, pools) = grove_ops::doctor::run(home, slug, dry_run, fix)?;
-            grove_api::DoctorData {
+            let (report, pools) = run_doctor(home, slug, dry_run, fix)?;
+            DoctorData {
                 report,
                 pools,
                 statuses: offline_statuses(home, slug),
-                checks: grove_ops::doctor::checks(home, slug),
+                checks: checks(home, slug),
             }
         }
     };
@@ -596,20 +666,27 @@ pub fn doctor(
 /// A manifest that will not read yields no statuses rather than an error: doctor's own
 /// manifest check is what reports that, and blanking the whole report over it would
 /// hide every other finding.
-fn offline_statuses(home: &Path, slug: Option<&str>) -> Vec<grove_api::RootStatusEntry> {
-    grove_ops::roots::list(home)
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`doctor`'s one offline derivation; the tests give it its second caller"
+    )
+)]
+fn offline_statuses(home: &Path, slug: Option<&str>) -> Vec<RootStatusEntry> {
+    roots::list(home)
         .unwrap_or_default()
         .into_iter()
-        .filter(|root| slug.is_none_or(|s| s == root.slug))
+        .filter(|root| slug.is_none_or(|wanted| wanted == root.slug))
         .map(|root| {
-            let status = if grove_ops::roots::bare_dir(home, &root.slug).is_dir()
-                && grove_ops::roots::trunk_dir(home, &root.slug).is_dir()
+            let status = if roots::bare_dir(home, &root.slug).is_dir()
+                && roots::trunk_dir(home, &root.slug).is_dir()
             {
-                grove_api::RootStatus::Ready
+                RootStatus::Ready
             } else {
-                grove_api::RootStatus::Missing
+                RootStatus::Missing
             };
-            grove_api::RootStatusEntry {
+            RootStatusEntry {
                 slug: root.slug,
                 status,
                 // Nothing on disk records why a reconcile failed, and the two
@@ -623,21 +700,34 @@ fn offline_statuses(home: &Path, slug: Option<&str>) -> Vec<grove_api::RootStatu
 /// A manifest-layer failure. `grove-ops`' manifest and URL helpers are the two that
 /// still hand back an untyped `anyhow` error, so there is no category to map — the
 /// alternate spelling carries the whole context chain the way v1's `{e:#}` did.
-fn io(e: impl std::fmt::Display) -> CliError {
-    CliError::Api(format!("{e:#}"))
+fn io(error: impl Display) -> CliError {
+    CliError::Api(format!("{error:#}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_add, clone_remove, doctor, sync, tree_add, tree_list, tree_remove};
-    use crate::api::ApiClient;
-    use grove_ops::testfix;
-    use std::io::{Read, Write};
+    use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
+    use std::path::Path;
     use std::time::Duration;
+    use std::{fs, thread};
+
+    use grove_api::RootStatus;
+    use grove_ops::{manifest, roots, testfix, worktrees};
     use tempfile::TempDir;
 
+    use super::{
+        clone_add, clone_remove, doctor, listing, offline_statuses, sync, tree_add, tree_list,
+        tree_remove, workspace, workspace_path,
+    };
+    use crate::api::ApiClient;
+
     const SLUG: &str = "o/r";
+
+    /// The probe budget for stubs that must answer. Only a failing test ever spends
+    /// it, so it is sized for a loaded machine: at 2 s a parallel build starved a stub
+    /// past it, the probe read `Busy`, and the listing fell back to disk.
+    const BUDGET: Duration = Duration::from_secs(30);
 
     /// A daemon that takes the connection and never responds — the `Busy` shape. The
     /// listener never accepts: the kernel's backlog completes the handshake, and the
@@ -654,11 +744,6 @@ mod tests {
         ApiClient::at(envelope_server(r#"{"ok":true,"data":{}}"#), BUDGET)
     }
 
-    /// The probe budget for stubs that must answer. Only a failing test ever spends
-    /// it, so it is sized for a loaded machine: at 2 s a parallel build starved a stub
-    /// past it, the probe read `Busy`, and the listing fell back to disk.
-    const BUDGET: Duration = Duration::from_secs(30);
-
     fn envelope_server(body: &'static str) -> SocketAddr {
         status_server("200 OK", body)
     }
@@ -668,19 +753,21 @@ mod tests {
     fn status_server(status: &'static str, body: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let _ = s.read(&mut [0u8; 4096]);
-                let _ = s.write_all(
-                    format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\n\r\n{body}",
-                        body.len()
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                drop(stream.read(&mut [0u8; 4096]));
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
                     )
-                    .as_bytes(),
-                );
+                    .unwrap_or_default();
             }
-        });
+        }));
         addr
     }
 
@@ -693,8 +780,8 @@ mod tests {
         ApiClient::at(addr, Duration::from_millis(200))
     }
 
-    fn manifest_of(home: &std::path::Path) -> String {
-        std::fs::read_to_string(grove_ops::roots::manifest_path(home)).unwrap()
+    fn manifest_of(home: &Path) -> String {
+        fs::read_to_string(roots::manifest_path(home)).unwrap()
     }
 
     // ─── the declare-only arm (carried law 2) ────────────────────────────────
@@ -721,8 +808,8 @@ mod tests {
     #[test]
     fn tree_add_busy_declares_only_never_creates_in_process() {
         let home = TempDir::new().unwrap();
-        grove_ops::manifest::add_root(
-            &grove_ops::roots::manifest_path(home.path()),
+        manifest::add_root(
+            &roots::manifest_path(home.path()),
             SLUG,
             "https://github.com/o/r.git",
         )
@@ -757,7 +844,7 @@ mod tests {
         clone_add(&home, &offline(), src.to_str().unwrap()).unwrap();
 
         assert!(
-            grove_ops::roots::bare_dir(&home, "o/r").is_dir(),
+            roots::bare_dir(&home, "o/r").is_dir(),
             "offline dispatch clones the declared root in-process"
         );
     }
@@ -793,7 +880,7 @@ mod tests {
 
         assert_eq!(err.exit_code(), 4, "Busy refuses with Daemon");
         assert!(
-            grove_ops::roots::bare_dir(&home, "o/r").is_dir(),
+            roots::bare_dir(&home, "o/r").is_dir(),
             "a busy server must not delete on-disk state (would race the realizer)"
         );
         assert!(
@@ -808,13 +895,10 @@ mod tests {
     fn clone_remove_offline_removes_in_process() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
-        std::fs::write(testfix::trunk_dir(&home, SLUG).join("README.md"), "edited").unwrap();
+        fs::write(testfix::trunk_dir(&home, SLUG).join("README.md"), "edited").unwrap();
 
-        clone_remove(&home, &offline(), SLUG, false).unwrap_err();
-        assert!(
-            grove_ops::roots::bare_dir(&home, SLUG).is_dir(),
-            "guarded refuses"
-        );
+        drop(clone_remove(&home, &offline(), SLUG, false).unwrap_err());
+        assert!(roots::bare_dir(&home, SLUG).is_dir(), "guarded refuses");
 
         clone_remove(&home, &offline(), SLUG, true).unwrap();
 
@@ -833,7 +917,7 @@ mod tests {
         clone_remove(&home, &up(), SLUG, false).unwrap();
 
         assert!(
-            grove_ops::roots::bare_dir(&home, "o/r").is_dir(),
+            roots::bare_dir(&home, "o/r").is_dir(),
             "Up delegates to the server; the CLI must not delete in-process"
         );
         assert!(
@@ -864,8 +948,11 @@ mod tests {
         tree_remove(&home, &offline(), SLUG, "feat").unwrap();
 
         assert!(!home.join("code/o/r/feat").exists(), "offline removes it");
-        let worktrees = grove_ops::worktrees::list(&home, SLUG).unwrap();
-        assert!(!worktrees.iter().any(|w| w.name == "feat"), "undeclared");
+        let listed = worktrees::list(&home, SLUG).unwrap();
+        assert!(
+            !listed.iter().any(|worktree| worktree.name == "feat"),
+            "undeclared"
+        );
     }
 
     #[test]
@@ -902,20 +989,20 @@ mod tests {
 
         doctor(&home, &offline(), Some(SLUG), true, false).unwrap();
 
-        let statuses = super::offline_statuses(&home, Some(SLUG));
+        let statuses = offline_statuses(&home, Some(SLUG));
         assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].status, grove_api::RootStatus::Ready);
+        assert_eq!(statuses[0].status, RootStatus::Ready);
 
         // A declared root with nothing on disk is `missing`, the only other verdict
         // a filesystem can support.
-        grove_ops::manifest::add_root(
-            &grove_ops::roots::manifest_path(&home),
+        manifest::add_root(
+            &roots::manifest_path(&home),
             "o/absent",
             "https://example.invalid/o/absent.git",
         )
         .unwrap();
-        let statuses = super::offline_statuses(&home, Some("o/absent"));
-        assert_eq!(statuses[0].status, grove_api::RootStatus::Missing);
+        let absent = offline_statuses(&home, Some("o/absent"));
+        assert_eq!(absent[0].status, RootStatus::Missing);
     }
 
     // ─── sync ────────────────────────────────────────────────────────────────
@@ -925,7 +1012,7 @@ mod tests {
     /// own scratch, so committing into it touches nothing outside this test.
     fn commit_ahead(tmp: &TempDir, file: &str) {
         let src = tmp.path().join("src");
-        std::fs::write(src.join(file), "ahead").unwrap();
+        fs::write(src.join(file), "ahead").unwrap();
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
         testfix::git(&src, &[&id[..], &["add", "."]].concat());
         testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
@@ -940,7 +1027,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
         commit_ahead(&tmp, "AHEAD.md");
-        let trunk = grove_ops::roots::trunk_dir(&home, SLUG);
+        let trunk = roots::trunk_dir(&home, SLUG);
         assert!(!trunk.join("AHEAD.md").exists(), "behind to begin with");
 
         sync(&home, &offline(), SLUG).unwrap();
@@ -965,9 +1052,7 @@ mod tests {
 
         assert_eq!(err.exit_code(), 4, "Busy refuses with Daemon");
         assert!(
-            !grove_ops::roots::trunk_dir(&home, SLUG)
-                .join("AHEAD.md")
-                .exists(),
+            !roots::trunk_dir(&home, SLUG).join("AHEAD.md").exists(),
             "a busy server must not be raced into the same root's git"
         );
     }
@@ -987,9 +1072,7 @@ mod tests {
         sync(&home, &api, SLUG).unwrap();
 
         assert!(
-            !grove_ops::roots::trunk_dir(&home, SLUG)
-                .join("AHEAD.md")
-                .exists(),
+            !roots::trunk_dir(&home, SLUG).join("AHEAD.md").exists(),
             "Up delegates; the server's engine owns the fetch"
         );
     }
@@ -1045,7 +1128,7 @@ mod tests {
 
         // The home is empty — a local read would error `not declared`, so reaching
         // these lines at all proves the snapshot arm ran.
-        let lines = super::listing(tmp.path(), &api, SLUG, false).unwrap();
+        let lines = listing(tmp.path(), &api, SLUG, false).unwrap();
         assert_eq!(lines[0], "root o/r: cloning — pool 0/2");
         assert_eq!(lines[1], "release-2  release/2 (trunk)", "{lines:?}");
         assert_eq!(lines[2], "feat  feature/x (missing)", "{lines:?}");
@@ -1065,7 +1148,7 @@ mod tests {
         let api = ApiClient::at(envelope_server(body), BUDGET);
         let tmp = TempDir::new().unwrap();
 
-        let lines = super::listing(tmp.path(), &api, SLUG, false).unwrap();
+        let lines = listing(tmp.path(), &api, SLUG, false).unwrap();
 
         assert_eq!(lines[0], "root o/r: degraded — pool 0/0", "{lines:?}");
         assert!(lines[1].contains("grove doctor --fix"), "{lines:?}");
@@ -1081,7 +1164,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root_and_worktree(&tmp);
 
-        let lines = super::listing(&home, &offline(), SLUG, false).unwrap();
+        let lines = listing(&home, &offline(), SLUG, false).unwrap();
 
         assert_eq!(lines[0], "main  main (trunk)", "{lines:?}");
         assert!(lines[1].starts_with("feat  feature/x"), "{lines:?}");
@@ -1095,7 +1178,7 @@ mod tests {
     fn a_root_with_no_bare_on_disk_gets_no_trunk_row() {
         let tmp = TempDir::new().unwrap();
 
-        let lines = super::listing(tmp.path(), &offline(), SLUG, false).unwrap();
+        let lines = listing(tmp.path(), &offline(), SLUG, false).unwrap();
 
         assert_eq!(lines, vec![format!("no worktrees for {SLUG}")], "{lines:?}");
     }
@@ -1114,11 +1197,11 @@ mod tests {
         let api = ApiClient::at(envelope_server(body), BUDGET);
         let tmp = TempDir::new().unwrap();
 
-        let lines = super::listing(tmp.path(), &api, SLUG, false).unwrap();
+        let lines = listing(tmp.path(), &api, SLUG, false).unwrap();
 
         assert_eq!(lines[1], "main  main (trunk)", "{lines:?}");
         assert_eq!(
-            lines.iter().filter(|l| l.contains("(trunk)")).count(),
+            lines.iter().filter(|line| line.contains("(trunk)")).count(),
             1,
             "{lines:?}"
         );
@@ -1136,9 +1219,9 @@ mod tests {
         tree_list(&home, &offline(), SLUG, false).unwrap();
 
         for api in [offline(), busy()] {
-            let lines = super::listing(&home, &api, SLUG, false).unwrap();
+            let lines = listing(&home, &api, SLUG, false).unwrap();
             assert!(
-                lines.iter().any(|l| l.starts_with("feat ")),
+                lines.iter().any(|line| line.starts_with("feat ")),
                 "the on-disk worktree is the answer: {lines:?}"
             );
         }
@@ -1160,18 +1243,18 @@ mod tests {
             "root":"/h/roots/o/r","trunk":"/h/code/o/r/main","worktrees":[]}],"logs":[]}}"#;
         let api = ApiClient::at(envelope_server(body), BUDGET);
 
-        let lines = super::listing(&home, &api, SLUG, false).unwrap();
+        let lines = listing(&home, &api, SLUG, false).unwrap();
 
         assert_eq!(
             lines[0], "root o/r: unavailable — pool 0/0",
             "the header still carries what the probe was added for"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("feat ")),
+            lines.iter().any(|line| line.starts_with("feat ")),
             "the worktree on disk must still be listed: {lines:?}"
         );
         assert!(
-            !lines.iter().any(|l| l.contains("no worktrees")),
+            !lines.iter().any(|line| line.contains("no worktrees")),
             "an unavailable row is no answer, never an empty one: {lines:?}"
         );
     }
@@ -1198,9 +1281,9 @@ mod tests {
         );
 
         for api in [stranger, draining] {
-            let lines = super::listing(&home, &api, SLUG, false).unwrap();
+            let lines = listing(&home, &api, SLUG, false).unwrap();
             assert!(
-                lines.iter().any(|l| l.starts_with("feat ")),
+                lines.iter().any(|line| line.starts_with("feat ")),
                 "a read answers from the disk rather than failing: {lines:?}"
             );
         }
@@ -1208,9 +1291,9 @@ mod tests {
 
     #[test]
     fn a_branch_folds_to_a_sibling_directory_name() {
-        assert_eq!(grove_ops::worktrees::name_for("feature/x"), "feature-x");
-        assert_eq!(grove_ops::worktrees::name_for("a/b/c"), "a-b-c");
-        assert_eq!(grove_ops::worktrees::name_for("main"), "main");
+        assert_eq!(worktrees::name_for("feature/x"), "feature-x");
+        assert_eq!(worktrees::name_for("a/b/c"), "a-b-c");
+        assert_eq!(worktrees::name_for("main"), "main");
     }
 
     /// The root's own directory is a `--verbose` line and nothing else: the default
@@ -1221,10 +1304,10 @@ mod tests {
         let home = testfix::home_with_root_and_worktree(&tmp);
         let root = testfix::root_dir(&home, SLUG).display().to_string();
 
-        let quiet = super::listing(&home, &offline(), SLUG, false).unwrap();
-        assert!(!quiet.iter().any(|l| l.contains(&root)), "{quiet:?}");
+        let quiet = listing(&home, &offline(), SLUG, false).unwrap();
+        assert!(!quiet.iter().any(|line| line.contains(&root)), "{quiet:?}");
 
-        let loud = super::listing(&home, &offline(), SLUG, true).unwrap();
+        let loud = listing(&home, &offline(), SLUG, true).unwrap();
         assert!(loud[0].ends_with("(trunk)"), "{loud:?}");
         assert_eq!(loud[1], format!("  root {root}"), "{loud:?}");
     }
@@ -1242,7 +1325,7 @@ mod tests {
         let api = ApiClient::at(envelope_server(body), BUDGET);
         let tmp = TempDir::new().unwrap();
 
-        let lines = super::listing(tmp.path(), &api, SLUG, true).unwrap();
+        let lines = listing(tmp.path(), &api, SLUG, true).unwrap();
 
         assert_eq!(lines[1], "main  main (trunk)", "{lines:?}");
         assert_eq!(lines[2], "  root /h/roots/o/r", "{lines:?}");
@@ -1250,35 +1333,31 @@ mod tests {
 
     // ─── workspace ───────────────────────────────────────────────────────────
 
-    /// A second declared root over the same fixture source, so the workspace spans
-    /// more than one repo — which is the whole reason the folder name carries a slug.
-    fn second_root(tmp: &TempDir, home: &std::path::Path, slug: &str) {
-        let src = tmp.path().join("src");
-        grove_ops::roots::add(home, slug, src.to_str().unwrap()).unwrap();
-    }
-
     /// Every checkout of every declared root, once, named `<slug> · <branch>` and
     /// pointed at by absolute path — the file an editor opens.
     #[test]
     fn workspace_writes_a_folder_per_checkout_across_roots() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root_and_worktree(&tmp);
-        second_root(&tmp, &home, "o2/r2");
+        // A second declared root over the same fixture source, so the workspace spans
+        // more than one repo — which is the whole reason the folder name carries a slug.
+        let src = tmp.path().join("src");
+        drop(roots::add(&home, "o2/r2", src.to_str().unwrap()).unwrap());
         let out = tmp.path().join("nested/w.code-workspace");
 
-        super::workspace(&home, Some(&out)).unwrap();
+        workspace(&home, Some(&out)).unwrap();
 
         let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-        let folders = doc["folders"].as_array().unwrap();
+            serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+        let entries = doc["folders"].as_array().unwrap();
         let code = testfix::code_dir(&home, SLUG);
         let code2 = testfix::code_dir(&home, "o2/r2");
         assert_eq!(
-            folders
+            entries
                 .iter()
-                .map(|f| (
-                    f["name"].as_str().unwrap(),
-                    std::path::Path::new(f["path"].as_str().unwrap())
+                .map(|entry| (
+                    entry["name"].as_str().unwrap(),
+                    Path::new(entry["path"].as_str().unwrap())
                 ))
                 .collect::<Vec<_>>(),
             vec![
@@ -1298,14 +1377,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
 
-        super::workspace(&home, None).unwrap();
+        workspace(&home, None).unwrap();
 
-        assert!(super::workspace_path(&home).exists());
-        assert_eq!(
-            home.join("grove.code-workspace"),
-            super::workspace_path(&home)
-        );
-        let err = super::workspace(&home, Some(std::path::Path::new(""))).unwrap_err();
+        assert!(workspace_path(&home).exists());
+        assert_eq!(home.join("grove.code-workspace"), workspace_path(&home));
+        let err = workspace(&home, Some(Path::new(""))).unwrap_err();
         assert_eq!(err.exit_code(), 1, "{err}");
     }
 
@@ -1316,8 +1392,8 @@ mod tests {
     fn workspace_lists_only_what_is_on_disk() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
-        grove_ops::manifest::add_worktree(
-            &grove_ops::roots::manifest_path(&home),
+        manifest::add_worktree(
+            &roots::manifest_path(&home),
             SLUG,
             "ghost",
             "ghost/x",
@@ -1328,7 +1404,7 @@ mod tests {
         let names: Vec<String> = super::folders(&home)
             .unwrap()
             .into_iter()
-            .map(|f| f.name)
+            .map(|entry| entry.name)
             .collect();
 
         assert_eq!(names, vec!["o/r · main".to_owned()], "{names:?}");

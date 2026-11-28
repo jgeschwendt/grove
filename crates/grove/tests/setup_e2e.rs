@@ -11,48 +11,16 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-/// Writes `text` to `path`, executable, its parents made.
-fn put(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-    fs::write(path, text).expect("write");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
-}
+use crate::common::grove_bin;
 
 /// `curl` as hotswap and the smoke call it: the releases/latest redirect lands on
 /// v2026.10.1, every other call only logs — a packslip bootstrap fetches nothing.
 const CURL: &str = "#!/bin/sh\necho \"curl $*\" >> \"$HOME/log\"\ncase \"$*\" in *releases/latest) printf https://github.com/jgeschwendt/grove/releases/tag/v2026.10.1 ;; esac";
 
-/// `bin args…` under the scratch home `h`: exit code, then stdout, stderr and the stubs'
-/// log, which it clears.
-fn launch(bin: &Path, h: &str, bind: &str, args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(bin)
-        .args(args)
-        // not env_clear: llvm-cov's profile path must reach the binary
-        .env_remove("GROVE_HOME")
-        .env_remove("MISE_DATA_DIR")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("XPC_SERVICE_NAME")
-        .env("GROVE_BIND", bind)
-        .env("HOME", h)
-        // the scratch HOME stands in for the account's, so hotswap loads the upgrade agent
-        .env("HOTSWAP_TEST_HOME", h)
-        .env("PATH", format!("{h}/stub:/usr/bin:/bin"))
-        .output()
-        .expect("grove");
-    let log = fs::read_to_string(format!("{h}/log")).unwrap_or_default();
-    drop(fs::remove_file(format!("{h}/log")));
-    let text = format!(
-        "{}{}{log}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.code(), text)
-}
-
 /// A loopback address nothing listens on.
 fn closed() -> String {
     let bind = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
+        .and_then(|listener| listener.local_addr())
         .expect("port");
     bind.to_string()
 }
@@ -63,10 +31,44 @@ fn gui() -> String {
     format!("gui/{}", String::from_utf8_lossy(&uid).trim())
 }
 
+/// `bin args…` under the scratch home `home`: exit code, then stdout, stderr and the
+/// stubs' log, which it clears.
+fn launch(bin: &Path, home: &str, bind: &str, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(bin)
+        .args(args)
+        // not env_clear: llvm-cov's profile path must reach the binary
+        .env_remove("GROVE_HOME")
+        .env_remove("MISE_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XPC_SERVICE_NAME")
+        .env("GROVE_BIND", bind)
+        .env("HOME", home)
+        // the scratch HOME stands in for the account's, so hotswap loads the upgrade agent
+        .env("HOTSWAP_TEST_HOME", home)
+        .env("PATH", format!("{home}/stub:/usr/bin:/bin"))
+        .output()
+        .expect("grove");
+    let log = fs::read_to_string(format!("{home}/log")).unwrap_or_default();
+    drop(fs::remove_file(format!("{home}/log")));
+    let text = format!(
+        "{}{}{log}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+/// Writes `text` to `path`, executable, its parents made.
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    fs::write(path, text).expect("write");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
 #[test]
 fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = tmp.path().display().to_string();
+    let home = tmp.path().display().to_string();
     let at = |rel: &str| tmp.path().join(rel);
     let put = |rel: &str, text: &str| put(&at(rel), text);
     let gone = |rel: &str| drop(fs::remove_file(at(rel)));
@@ -81,14 +83,14 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     put("stub/curl", CURL);
     put("disabled", "");
     let bind = closed();
-    let grove = Path::new(env!("CARGO_BIN_EXE_grove"));
+    let grove = grove_bin();
     let run = |args: &[&str], code: i32| {
-        let (got, text) = launch(grove, &h, &bind, args);
+        let (got, text) = launch(grove, &home, &bind, args);
         assert_eq!(got, Some(code), "{args:?}: {text}");
         text
     };
     let gui = gui();
-    let agents = format!("{h}/Library/LaunchAgents");
+    let agents = format!("{home}/Library/LaunchAgents");
     let [server, upgrade] = ["dev.gigantic.grove", "dev.gigantic.grove.upgrade"];
     let boot = |label: &str| format!("bootstrap {gui} {agents}/{label}.plist\n");
     // hotswap's ensure tends the upgrade agent: an unloaded one it loads, a loaded one whose
@@ -99,7 +101,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     );
     let kept = format!("print-disabled {gui}\nprint {gui}/{upgrade}\n");
     let linked = format!(
-        "linked {h}/.local/bin/grove → {}\n",
+        "linked {home}/.local/bin/grove → {}\n",
         fs::canonicalize(grove).expect("binary").display()
     );
 
@@ -124,7 +126,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     assert_eq!(
         run(&["setup"], 0),
         format!(
-            "{linked}{h}/.local/share/grove/current is no longer read: grove runs from hotswap's layout; remove {h}/.local/share/grove when ready\nloaded {server}\n{tended}print {gui}/{server}\n{}",
+            "{linked}{home}/.local/share/grove/current is no longer read: grove runs from hotswap's layout; remove {home}/.local/share/grove when ready\nloaded {server}\n{tended}print {gui}/{server}\n{}",
             boot(server)
         )
     );
@@ -142,9 +144,9 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     let agent = fs::read_to_string(&plists[0]).expect("plist");
     // no mise shims dir, so none on the server's PATH
     assert!(
-        agent.contains(&format!("<string>{h}/.local/bin/grove</string>"))
+        agent.contains(&format!("<string>{home}/.local/bin/grove</string>"))
             && agent.contains(&format!(
-                "<key>PATH</key><string>{h}/.local/bin:/usr/local/bin:/usr/bin:/bin</string>"
+                "<key>PATH</key><string>{home}/.local/bin:/usr/local/bin:/usr/bin:/bin</string>"
             ))
             && !agent.contains("mise"),
         "{agent}"
@@ -230,7 +232,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     assert_eq!(
         run(&["setup", "--remove"], 0),
         format!(
-            "booted out {server}\nremoved {}\nremoved {h}/.local/bin/grove\n{kept}bootout {gui}/{server}\nprint {gui}/{server}\nprint {gui}/{server}\n",
+            "booted out {server}\nremoved {}\nremoved {home}/.local/bin/grove\n{kept}bootout {gui}/{server}\nprint {gui}/{server}\nprint {gui}/{server}\n",
             plists[0]
         )
     );
@@ -251,7 +253,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
 #[test]
 fn setup_through_mise_moves_the_host_into_the_layout() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = tmp.path().display().to_string();
+    let home = tmp.path().display().to_string();
     let real = fs::canonicalize(tmp.path()).expect("canonical");
     let at = |rel: &str| tmp.path().join(rel);
     let [server, upgrade] = ["dev.gigantic.grove", "dev.gigantic.grove.upgrade"];
@@ -270,11 +272,9 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     let installs = at(".local/share/mise/installs/packslip-jgeschwendt-grove");
     put(&installs.join("2026.10.0/grove"), "#!/bin/sh\n");
     fs::create_dir_all(installs.join("2026.10.1")).expect("installs");
-    fs::copy(
-        env!("CARGO_BIN_EXE_grove"),
-        installs.join("2026.10.1/grove"),
-    )
-    .expect("copy");
+    fs::copy(grove_bin(), installs.join("2026.10.1/grove"))
+        .map(drop)
+        .expect("copy");
     symlink("./2026.10.1", installs.join("latest")).expect("alias");
     let shim = at(".local/share/mise/shims/grove");
     let exec = format!(
@@ -285,11 +285,11 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     fs::create_dir_all(at(".local/bin")).expect("bin");
     symlink(&shim, at(".local/bin/grove")).expect("link");
     let mise_tree = || {
-        let mut v = (fs::read_dir(&installs).expect("installs").flatten())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+        let mut names = (fs::read_dir(&installs).expect("installs").flatten())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        v.sort();
-        v
+        names.sort();
+        names
     };
     let before = mise_tree();
     for label in [server, upgrade] {
@@ -305,13 +305,13 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
 
     let bind = closed();
     let gui = gui();
-    let (code, moved) = launch(&shim, &h, &bind, &["setup"]);
+    let (code, moved) = launch(&shim, &home, &bind, &["setup"]);
     let layout = at(".local/share/hotswap/grove");
     assert_eq!(code, Some(0), "{moved}");
     assert_eq!(
         moved,
         format!(
-            "linked {h}/.local/bin/grove → {}/.local/share/hotswap/grove/2026.10.1/grove\nreloaded {server}\nprint-disabled {gui}\nprint {gui}/{upgrade}\nprint {gui}/{server}\nbootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {}\n",
+            "linked {home}/.local/bin/grove → {}/.local/share/hotswap/grove/2026.10.1/grove\nreloaded {server}\nprint-disabled {gui}\nprint {gui}/{upgrade}\nprint {gui}/{server}\nbootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {}\n",
             real.display(),
             plist(server).display()
         )
@@ -345,7 +345,7 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     // the end state: both versions in the layout, the running one current; the link through
     // `current`; both agents on the link, loaded, no shim or mise in either plist
     let mut versions = (fs::read_dir(&layout).expect("layout").flatten())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     versions.sort();
     assert_eq!(versions, ["2026.10.0", "2026.10.1", "current"]);
@@ -355,7 +355,7 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     );
     assert_eq!(
         fs::read(layout.join("2026.10.1/grove")).expect("moved"),
-        fs::read(env!("CARGO_BIN_EXE_grove")).expect("binary")
+        fs::read(grove_bin()).expect("binary")
     );
     assert_eq!(
         fs::read_link(at(".local/bin/grove")).expect("link"),
@@ -363,9 +363,9 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     );
     // both run the link; the server's PATH keeps mise's shims dir, which exists here, after
     // `~/.local/bin`, for what git runs; the upgrade agent's names no mise
-    let link = format!("<string>{h}/.local/bin/grove</string>");
+    let link = format!("<string>{home}/.local/bin/grove</string>");
     let path = format!(
-        "<key>PATH</key><string>{h}/.local/bin:{h}/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin</string>"
+        "<key>PATH</key><string>{home}/.local/bin:{home}/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin</string>"
     );
     for label in [server, upgrade] {
         let text = fs::read_to_string(plist(label)).expect("plist");
@@ -387,8 +387,8 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     // reloads; 2026.10.0, mise's copy of a release before this crate, stays as the rollback
     // target, so mise's copy is still needed and the `mise unuse` hint waits for the swap that
     // prunes it
-    let (code, tick) = launch(&at(".local/bin/grove"), &h, &bind, &["upgrade"]);
-    assert_eq!(code, Some(0), "{tick}");
+    let (tick_code, tick) = launch(&at(".local/bin/grove"), &home, &bind, &["upgrade"]);
+    assert_eq!(tick_code, Some(0), "{tick}");
     assert!(
         tick.starts_with("grove 2026.10.1: up to date\n")
             && !tick.contains(&format!("bootout {gui}/{upgrade}"))
@@ -404,7 +404,7 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
 #[test]
 fn upgrade_reloads_a_server_under_a_managed_launch_constraint() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = tmp.path().display().to_string();
+    let home = tmp.path().display().to_string();
     let server = "dev.gigantic.grove";
     // the server's `print` names its plist and the constraint; a bootout makes the next
     // `print` fail once, as a job leaving launchd does
@@ -415,20 +415,20 @@ fn upgrade_reloads_a_server_under_a_managed_launch_constraint() {
         ),
     );
     put(&tmp.path().join("stub/curl"), CURL);
-    let grove = Path::new(env!("CARGO_BIN_EXE_grove"));
+    let grove = grove_bin();
     let layout = tmp.path().join(".local/share/hotswap/grove");
     fs::create_dir_all(layout.join("2026.10.1")).expect("layout");
     symlink(grove, layout.join("2026.10.1/grove")).expect("version");
     symlink("2026.10.1", layout.join("current")).expect("current");
     let bind = closed();
     // setup writes the plists, so the swap's own setup step leaves the server alone
-    assert_eq!(launch(grove, &h, &bind, &["setup"]).0, Some(0));
-    let (code, swapped) = launch(grove, &h, &bind, &["upgrade"]);
+    assert_eq!(launch(grove, &home, &bind, &["setup"]).0, Some(0));
+    let (code, swapped) = launch(grove, &home, &bind, &["upgrade"]);
     let (gui, label) = (gui(), format!("{server}.plist"));
     assert_eq!(code, Some(0), "{swapped}");
     assert!(
         swapped.contains(&format!(
-            "bootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {h}/Library/LaunchAgents/{label}\n"
+            "bootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {home}/Library/LaunchAgents/{label}\n"
         )) && !swapped.contains("kickstart"),
         "{swapped}"
     );
@@ -440,7 +440,7 @@ fn upgrade_reloads_a_server_under_a_managed_launch_constraint() {
 #[test]
 fn reboot_reloads_a_server_under_a_managed_launch_constraint() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = tmp.path().display().to_string();
+    let home = tmp.path().display().to_string();
     let server = "dev.gigantic.grove";
     // `print` of the server names its plist, the constraint and the home it serves; a bootout
     // makes the next `print` fail once, as a job leaving launchd does; `fail` fails bootstrap
@@ -451,29 +451,29 @@ fn reboot_reloads_a_server_under_a_managed_launch_constraint() {
         ),
     );
     put(&tmp.path().join("stub/curl"), CURL);
-    let grove = Path::new(env!("CARGO_BIN_EXE_grove"));
+    let grove = grove_bin();
     let layout = tmp.path().join(".local/share/hotswap/grove");
     fs::create_dir_all(layout.join("2026.10.1")).expect("layout");
     symlink(grove, layout.join("2026.10.1/grove")).expect("version");
     symlink("2026.10.1", layout.join("current")).expect("current");
     let bind = closed();
-    assert_eq!(launch(grove, &h, &bind, &["setup"]).0, Some(0));
+    assert_eq!(launch(grove, &home, &bind, &["setup"]).0, Some(0));
     let (gui, label) = (gui(), format!("{server}.plist"));
-    let (code, said) = launch(grove, &h, &bind, &["reboot"]);
+    let (code, said) = launch(grove, &home, &bind, &["reboot"]);
     assert_eq!(code, Some(0), "{said}");
     assert!(
         said.contains(&format!(
-            "bootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {h}/Library/LaunchAgents/{label}\n"
+            "bootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {home}/Library/LaunchAgents/{label}\n"
         )) && !said.contains("kickstart"),
         "{said}"
     );
     put(&tmp.path().join("fail"), "");
-    let (code, said) = launch(grove, &h, &bind, &["reboot"]);
-    assert_eq!(code, Some(4), "{said}");
+    let (failed_code, failed) = launch(grove, &home, &bind, &["reboot"]);
+    assert_eq!(failed_code, Some(4), "{failed}");
     assert!(
-        said.contains(&format!(
-            "grove: kick {gui}/{server} failed: hotswap: {gui}/{server} not reloaded from {h}/Library/LaunchAgents/{label} after 5 tries"
-        )) && said.contains("`grove setup` loads it again"),
-        "{said}"
+        failed.contains(&format!(
+            "grove: kick {gui}/{server} failed: hotswap: {gui}/{server} not reloaded from {home}/Library/LaunchAgents/{label} after 5 tries"
+        )) && failed.contains("`grove setup` loads it again"),
+        "{failed}"
     );
 }

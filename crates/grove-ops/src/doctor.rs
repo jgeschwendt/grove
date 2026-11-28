@@ -30,19 +30,202 @@
 //! root is on the current layout, and the finding again, with the reason, when the
 //! migration refused or failed.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{self, Half};
 use crate::{Result, env, git, manifest, pool, roots, worktrees};
 
+/// The install/workspace split's migration (`docs/index.html` §Decisions).
+///
+/// Doctor is report-only, so this string *is* the fix: an operator reads it and runs
+/// it. `grove doctor` closes that block and is deliberately absent here — it is the
+/// verification, and it is what printed this line.
+const INSTALL_MIGRATION: &str =
+    "grove setup && rm -rf ~/.grove/{versions,current,previous,channel,update.lock}";
+
+/// One plumbing finding — or one passing check, which is a finding too: an operator
+/// reading a report needs to know a check *ran*.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct Check {
+    /// What was inspected.
+    pub check: CheckKind,
+    /// How the check came out.
+    pub status: CheckStatus,
+    /// The root the check is about; absent only for the whole-file manifest check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// The worktree name, share path, or other item inside the root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Prose for a human: the validator's message, the branch actually checked out,
+    /// the path that is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Check {
+    #[must_use]
+    fn detailed(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Whether this row is something an operator has to act on. The CLI's *renderer*
+    /// reads it — a passing kind collapses to one summary line, a finding prints in
+    /// full — and `checks` itself never branches on it.
+    ///
+    /// Deliberately **not** wired to the exit code: the checks are report-only (see
+    /// the module doc), and most findings here are ordinary transient drift the
+    /// reconciler already owns, so exiting non-zero on them would make `grove doctor`
+    /// useless as a gate. The verdict stays on the share report, exactly as v1's.
+    #[inline]
+    #[must_use]
+    pub const fn is_finding(&self) -> bool {
+        !matches!(self.status, CheckStatus::Ok)
+    }
+
+    #[must_use]
+    fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    const fn new(check: CheckKind, status: CheckStatus) -> Self {
+        Self {
+            check,
+            detail: None,
+            name: None,
+            slug: None,
+            status,
+        }
+    }
+
+    fn of(check: CheckKind, status: CheckStatus, slug: &str) -> Self {
+        Self {
+            slug: Some(slug.to_owned()),
+            ..Self::new(check, status)
+        }
+    }
+}
+
+/// What was inspected. The wire spellings are contract (`check_kind` in
+/// `contracts/wire-vocab.json`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every kind, so a new one must break their build"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// The bare clone, under the root's own directory.
+    Bare,
+    /// Declared ⋈ actual: a worktree git knows about that the manifest does not.
+    Drift,
+    /// The install tree — `versions/`, `current` and their siblings — is not sitting
+    /// under the workspace root, where it used to live before the two were split.
+    InstallUnderHome,
+    /// A retired layout: grove's own directories still inside the code dir — a bare at
+    /// `.git` or `.bare`, a trunk checkout at `.trunk`, a warm pool at `.pool`.
+    /// Report-only like every kind here, but the one whose finding names a remedy grove
+    /// itself performs — `grove doctor --fix` migrates the root in place, and this row
+    /// reads `ok` once it has.
+    LegacyLayout,
+    /// `manifest.toml` parses, and every declaration in it passes the validators.
+    Manifest,
+    /// A code dir holding checkouts with no root directory behind it. Whole-home, like
+    /// the manifest and install rows: the slugs it names are the ones no declaration
+    /// and no discovery pass will ever reach.
+    OrphanCode,
+    /// The root's pass as a whole. Only ever a finding: a root whose lane would not
+    /// answer inside doctor's per-root budget contributes one of these instead of the
+    /// rows below, so a wedged root is named rather than silently absent from a
+    /// whole-home report. A root that answers never emits it.
+    Root,
+    /// The trunk checkout — the branch this root integrates on, and the source every
+    /// share links to.
+    Trunk,
+    /// A declared worktree: realized in git, and on the branch it declares.
+    Worktree,
+}
+
+impl CheckKind {
+    /// Every kind, in the order `contracts/wire-vocab.json` pins.
+    pub const ALL: [Self; 9] = [
+        Self::Manifest,
+        Self::InstallUnderHome,
+        Self::LegacyLayout,
+        Self::OrphanCode,
+        Self::Root,
+        Self::Bare,
+        Self::Trunk,
+        Self::Worktree,
+        Self::Drift,
+    ];
+}
+
+/// How a check came out.
+///
+/// Coarser than a message and finer than a boolean: a UI groups on this, and the
+/// distinction that matters to an operator is *why* something is not `ok` — a
+/// declaration that can never realize (`invalid`) is a different job from a checkout
+/// that drifted onto another branch (`mismatch`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every status, so a new one must break their build"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    /// The declaration itself is rejected by the validators, so it can never realize.
+    Invalid,
+    /// Present, but not what was declared — a worktree on another branch, or
+    /// detached.
+    Mismatch,
+    /// Declared, and not on disk / not in git.
+    Missing,
+    /// The check ran and passed.
+    Ok,
+    /// The check could not run — git would not answer, or the root exceeded its
+    /// budget.
+    Unavailable,
+    /// On disk and undeclared. Additive reconcile adopts these; until it does, they
+    /// are drift worth seeing.
+    Undeclared,
+}
+
+impl CheckStatus {
+    /// Every status, in the order `contracts/wire-vocab.json` pins.
+    pub const ALL: [Self; 6] = [
+        Self::Ok,
+        Self::Missing,
+        Self::Mismatch,
+        Self::Invalid,
+        Self::Undeclared,
+        Self::Unavailable,
+    ];
+}
+
 /// Doctor's share/pool half, shared verbatim by the daemon's `POST /api/doctor` route
-/// and the offline CLI (`grove doctor`): diagnose only (`dry_run`) or materialize the
-/// worktree shares (Safe, or Force under `fix`), then read pool levels alongside —
-/// doctor is the operator's window on an under-filled pool. Returns the
-/// `(report, pools)` pair; per-root engine `statuses` are the caller's to add (the
-/// daemon adds its engines'; the offline CLI derives its own from disk).
+/// and the offline CLI (`grove doctor`).
+///
+/// Diagnose only (`dry_run`) or materialize the worktree shares (Safe, or Force under
+/// `fix`), then read pool levels alongside — doctor is the operator's window on an
+/// under-filled pool. Returns the `(report, pools)` pair; per-root engine `statuses`
+/// are the caller's to add (the daemon adds its engines'; the offline CLI derives its
+/// own from disk).
+#[inline]
 pub fn run(
     home: &Path,
     slug: Option<&str>,
@@ -52,7 +235,7 @@ pub fn run(
     // A slug is operator input: everything below builds paths from it and renames
     // under them, so it must name a declared root before any of that runs.
     if let Some(slug) = slug {
-        roots::declared(home, slug)?;
+        drop(roots::declared(home, slug)?);
     }
     // Before the share pass, and only under `--fix`: a legacy root's trunk moves out
     // from under the links, so the pass that writes them has to run after the move.
@@ -80,23 +263,23 @@ pub fn run(
 /// failing verdict already lives — an error there is what makes `grove doctor --fix`
 /// exit non-zero. A root that was never legacy, or that migrated cleanly, contributes
 /// nothing; the [`CheckKind::LegacyLayout`] row is where the operator reads that.
+#[expect(
+    clippy::single_call_fn,
+    reason = "lazy step: only `--fix` runs it, so it stays a function"
+)]
 fn migrate_legacy(home: &Path, slug: Option<&str>) -> Vec<env::ShareOutcome> {
-    let slugs = match slug {
-        Some(slug) => vec![slug.to_owned()],
-        None => roots::list(home)
-            .map(|roots| roots.into_iter().map(|root| root.slug).collect())
-            .unwrap_or_default(),
-    };
-    slugs
+    scoped(home, slug)
         .into_iter()
-        .filter_map(|slug| {
-            migrate_root(home, &slug).err().map(|e| env::ShareOutcome {
-                slug,
-                worktree: None,
-                path: String::new(),
-                status: env::ShareStatus::Error,
-                reason: Some(format!("legacy layout: {e:#}")),
-            })
+        .filter_map(|target| {
+            migrate_root(home, &target)
+                .err()
+                .map(|err| env::ShareOutcome {
+                    slug: target,
+                    worktree: None,
+                    path: String::new(),
+                    status: env::ShareStatus::Error,
+                    reason: Some(format!("legacy layout: {err:#}")),
+                })
         })
         .collect()
 }
@@ -127,9 +310,11 @@ fn migrate_legacy(home: &Path, slug: Option<&str>) -> Vec<env::ShareOutcome> {
 /// 6. the trunk is read as a git checkout. Nothing above proves the result works, and
 ///    a migration that reported success over a tree git can no longer open would be
 ///    worse than one that never ran.
+#[expect(
+    clippy::single_call_fn,
+    reason = "callback of the per-root `filter_map` in `migrate_legacy`"
+)]
 fn migrate_root(home: &Path, slug: &str) -> anyhow::Result<()> {
-    use anyhow::{Context as _, bail};
-
     let Some(found) = layout::legacy(home, slug) else {
         return Ok(());
     };
@@ -145,8 +330,8 @@ fn migrate_root(home: &Path, slug: &str) -> anyhow::Result<()> {
         // may not exist yet — a rename into a missing parent is an ENOENT the operator
         // would read as a missing bare.
         let root = roots::root_dir(home, slug);
-        std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-        std::fs::rename(&from, &bare)
+        fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        fs::rename(&from, &bare)
             .with_context(|| format!("rename {} -> {}", from.display(), bare.display()))?;
         git::worktree_repair(&bare, &[])?;
     }
@@ -172,7 +357,7 @@ fn migrate_root(home: &Path, slug: &str) -> anyhow::Result<()> {
                 legacy_trunk.display()
             );
         }
-        std::fs::rename(&legacy_trunk, &want.dir).with_context(|| {
+        fs::rename(&legacy_trunk, &want.dir).with_context(|| {
             format!(
                 "rename {} -> {}",
                 legacy_trunk.display(),
@@ -183,14 +368,16 @@ fn migrate_root(home: &Path, slug: &str) -> anyhow::Result<()> {
     }
 
     git::set_head(&bare, &want.branch)?;
-    env::materialize(home, Some(slug), env::Fix::Safe)
-        .with_context(|| format!("materialize the shares of {slug}"))?;
-    git::status(&want.dir).with_context(|| {
+    drop(
+        env::materialize(home, Some(slug), env::Fix::Safe)
+            .with_context(|| format!("materialize the shares of {slug}"))?,
+    );
+    drop(git::status(&want.dir).with_context(|| {
         format!(
             "{} does not read as a git checkout after the migration",
             want.dir.display()
         )
-    })?;
+    })?);
     Ok(())
 }
 
@@ -201,14 +388,16 @@ fn migrate_root(home: &Path, slug: &str) -> anyhow::Result<()> {
 /// emptied directory is then removed — `remove_dir`, not `remove_dir_all`: anything an
 /// operator left in there is theirs, and a pool that would not empty is reported by the
 /// next pass rather than deleted by this one.
+#[expect(
+    clippy::single_call_fn,
+    reason = "lazy step: only a root with a v2 pool runs it"
+)]
 fn migrate_pool(home: &Path, slug: &str, from: &Path, bare: &Path) -> anyhow::Result<()> {
-    use anyhow::{Context as _, bail};
-
     let to = pool::pool_dir(home, slug);
-    std::fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
+    fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
 
     let mut moved = Vec::new();
-    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
         let entry = entry.with_context(|| format!("read {}", from.display()))?;
         let dest = to.join(entry.file_name());
         if dest.exists() {
@@ -219,7 +408,7 @@ fn migrate_pool(home: &Path, slug: &str, from: &Path, bare: &Path) -> anyhow::Re
                 dest.display()
             );
         }
-        std::fs::rename(entry.path(), &dest)
+        fs::rename(entry.path(), &dest)
             .with_context(|| format!("rename {} -> {}", entry.path().display(), dest.display()))?;
         if dest.is_dir() {
             moved.push(dest);
@@ -228,7 +417,7 @@ fn migrate_pool(home: &Path, slug: &str, from: &Path, bare: &Path) -> anyhow::Re
 
     let moved: Vec<&Path> = moved.iter().map(PathBuf::as_path).collect();
     git::worktree_repair(bare, &moved)?;
-    std::fs::remove_dir(from).with_context(|| format!("remove {}", from.display()))?;
+    fs::remove_dir(from).with_context(|| format!("remove {}", from.display()))?;
     Ok(())
 }
 
@@ -236,7 +425,7 @@ fn migrate_pool(home: &Path, slug: &str, from: &Path, bare: &Path) -> anyhow::Re
 /// address, which is what a migration that died between the rename and everything after
 /// it leaves. Only one of them holds the operator's history and grove cannot tell which.
 ///
-/// One spelling for both readers — [`legacy_check`] reports it, [`migrate_root`] stops
+/// One spelling for both readers — [`root_checks`] reports it, [`migrate_root`] stops
 /// on it — because a report that disagreed with the refusal would send an operator
 /// looking for a problem that is not there, or leave them without the one that is.
 fn half_moved(home: &Path, slug: &str) -> Option<String> {
@@ -259,157 +448,6 @@ fn half_moved(home: &Path, slug: &str) -> Option<String> {
         })
 }
 
-/// One plumbing finding — or one passing check, which is a finding too: an operator
-/// reading a report needs to know a check *ran*.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Check {
-    pub check: CheckKind,
-    pub status: CheckStatus,
-    /// The root the check is about; absent only for the whole-file manifest check.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slug: Option<String>,
-    /// The worktree name, share path, or other item inside the root.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Prose for a human: the validator's message, the branch actually checked out,
-    /// the path that is missing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl Check {
-    /// Whether this row is something an operator has to act on. The CLI's *renderer*
-    /// reads it — a passing kind collapses to one summary line, a finding prints in
-    /// full — and `checks` itself never branches on it.
-    ///
-    /// Deliberately **not** wired to the exit code: the checks are report-only (see
-    /// the module doc), and most findings here are ordinary transient drift the
-    /// reconciler already owns, so exiting non-zero on them would make `grove doctor`
-    /// useless as a gate. The verdict stays on the share report, exactly as v1's.
-    #[must_use]
-    pub const fn is_finding(&self) -> bool {
-        !matches!(self.status, CheckStatus::Ok)
-    }
-
-    fn new(check: CheckKind, status: CheckStatus) -> Self {
-        Self {
-            check,
-            status,
-            slug: None,
-            name: None,
-            detail: None,
-        }
-    }
-
-    fn of(check: CheckKind, status: CheckStatus, slug: &str) -> Self {
-        Self {
-            slug: Some(slug.to_owned()),
-            ..Self::new(check, status)
-        }
-    }
-
-    #[must_use]
-    fn named(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    #[must_use]
-    fn detailed(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
-        self
-    }
-}
-
-/// What was inspected. The wire spellings are contract (`check_kind` in
-/// `contracts/wire-vocab.json`).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckKind {
-    /// `manifest.toml` parses, and every declaration in it passes the validators.
-    Manifest,
-    /// The install tree — `versions/`, `current` and their siblings — is not sitting
-    /// under the workspace root, where it used to live before the two were split.
-    InstallUnderHome,
-    /// A retired layout: grove's own directories still inside the code dir — a bare at
-    /// `.git` or `.bare`, a trunk checkout at `.trunk`, a warm pool at `.pool`.
-    /// Report-only like every kind here, but the one whose finding names a remedy grove
-    /// itself performs — `grove doctor --fix` migrates the root in place, and this row
-    /// reads `ok` once it has.
-    LegacyLayout,
-    /// A code dir holding checkouts with no root directory behind it. Whole-home, like
-    /// the manifest and install rows: the slugs it names are the ones no declaration
-    /// and no discovery pass will ever reach.
-    OrphanCode,
-    /// The root's pass as a whole. Only ever a finding: a root whose lane would not
-    /// answer inside doctor's per-root budget contributes one of these instead of the
-    /// rows below, so a wedged root is named rather than silently absent from a
-    /// whole-home report. A root that answers never emits it.
-    Root,
-    /// The bare clone, under the root's own directory.
-    Bare,
-    /// The trunk checkout — the branch this root integrates on, and the source every
-    /// share links to.
-    Trunk,
-    /// A declared worktree: realized in git, and on the branch it declares.
-    Worktree,
-    /// Declared ⋈ actual: a worktree git knows about that the manifest does not.
-    Drift,
-}
-
-impl CheckKind {
-    /// Every kind, in declaration order — what `contracts/wire-vocab.json` pins.
-    pub const ALL: [Self; 9] = [
-        Self::Manifest,
-        Self::InstallUnderHome,
-        Self::LegacyLayout,
-        Self::OrphanCode,
-        Self::Root,
-        Self::Bare,
-        Self::Trunk,
-        Self::Worktree,
-        Self::Drift,
-    ];
-}
-
-/// How a check came out.
-///
-/// Coarser than a message and finer than a boolean: a UI groups on this, and the
-/// distinction that matters to an operator is *why* something is not `ok` — a
-/// declaration that can never realize (`invalid`) is a different job from a checkout
-/// that drifted onto another branch (`mismatch`).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckStatus {
-    /// The check ran and passed.
-    Ok,
-    /// Declared, and not on disk / not in git.
-    Missing,
-    /// Present, but not what was declared — a worktree on another branch, or
-    /// detached.
-    Mismatch,
-    /// The declaration itself is rejected by the validators, so it can never realize.
-    Invalid,
-    /// On disk and undeclared. Additive reconcile adopts these; until it does, they
-    /// are drift worth seeing.
-    Undeclared,
-    /// The check could not run — git would not answer, or the root exceeded its
-    /// budget.
-    Unavailable,
-}
-
-impl CheckStatus {
-    /// Every status, in declaration order — what `contracts/wire-vocab.json` pins.
-    pub const ALL: [Self; 6] = [
-        Self::Ok,
-        Self::Missing,
-        Self::Mismatch,
-        Self::Invalid,
-        Self::Undeclared,
-        Self::Unavailable,
-    ];
-}
-
 /// The whole-home plumbing pass: the manifest, install and orphan-code checks plus
 /// every declared root's.
 ///
@@ -417,6 +455,7 @@ impl CheckStatus {
 /// own lane, under a budget (carried law 6: every per-root git reader is serialized
 /// against that root's writers, doctor included). This is the offline composition,
 /// for a CLI with no daemon to ask.
+#[inline]
 #[must_use]
 pub fn checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
     let mut out = manifest_checks(home);
@@ -425,25 +464,25 @@ pub fn checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
     // their way past the one finding that explains a lost checkout.
     out.extend(install_checks(home));
     out.extend(orphan_code_checks(home, slug));
-    let slugs = match slug {
-        Some(slug) => vec![slug.to_owned()],
-        None => roots::list(home)
-            .map(|roots| roots.into_iter().map(|root| root.slug).collect())
-            .unwrap_or_default(),
-    };
-    for slug in slugs {
-        out.extend(root_checks(home, &slug));
-    }
+    out.extend(
+        scoped(home, slug)
+            .iter()
+            .flat_map(|target| root_checks(home, target)),
+    );
     out
 }
 
-/// The install/workspace split's migration (`docs/index.html` §Decisions).
-///
-/// Doctor is report-only, so this string *is* the fix: an operator reads it and runs
-/// it. `grove doctor` closes that block and is deliberately absent here — it is the
-/// verification, and it is what printed this line.
-const INSTALL_MIGRATION: &str =
-    "grove setup && rm -rf ~/.grove/{versions,current,previous,channel,update.lock}";
+/// The slugs in scope: the one named, else every declared root.
+fn scoped(home: &Path, slug: Option<&str>) -> Vec<String> {
+    slug.map_or_else(
+        || {
+            roots::list(home)
+                .map(|declared| declared.into_iter().map(|root| root.slug).collect())
+                .unwrap_or_default()
+        },
+        |only| vec![only.to_owned()],
+    )
+}
 
 /// Is the install still living under the workspace root?
 ///
@@ -461,6 +500,7 @@ const INSTALL_MIGRATION: &str =
 /// `mismatch` and not `undeclared`: the home is present and is not the shape the
 /// layout declares. `undeclared` promises the reader that "additive reconcile adopts
 /// these", which reconcile will never do for an install tree.
+#[inline]
 #[must_use]
 pub fn install_checks(home: &Path) -> Vec<Check> {
     let stale: Vec<&str> = ["current", "versions"]
@@ -483,13 +523,14 @@ pub fn install_checks(home: &Path) -> Vec<Check> {
 /// not, and a single `invalid` row naming the parse error when the file itself will
 /// not read. Never per-root — the manifest is one file, and a caller scoping doctor to
 /// one slug still wants to know the file it read is sound.
+#[inline]
 #[must_use]
 pub fn manifest_checks(home: &Path) -> Vec<Check> {
     let path = roots::manifest_path(home);
     match manifest::audit(&path) {
-        Err(e) => vec![
+        Err(err) => vec![
             Check::new(CheckKind::Manifest, CheckStatus::Invalid)
-                .detailed(format!("{} does not parse: {e:#}", path.display())),
+                .detailed(format!("{} does not parse: {err:#}", path.display())),
         ],
         Ok(invalid) if invalid.is_empty() => vec![Check::new(CheckKind::Manifest, CheckStatus::Ok)],
         Ok(invalid) => invalid
@@ -512,12 +553,39 @@ pub fn manifest_checks(home: &Path) -> Vec<Check> {
 /// **Runs git**, so the daemon calls it on the root's lane. Infallible by
 /// construction — a read that fails is itself a finding (`unavailable`), never an
 /// error that blanks the rest of the report.
+///
+/// The layout row comes first, because it explains the two rows below it: a root still
+/// on a retired layout has no bare where this layout keeps one and no branch-named
+/// trunk, so both would otherwise read as `missing` with nothing saying why. It is
+/// one row per root, `ok` when the root is current — `--fix` rewrites directory names
+/// under an operator, and a report silent about a root about to be rewritten would
+/// withhold what they most need before running it. Report-only like every check here:
+/// the migration runs in [`run`], so the row read after a `--fix` is this check
+/// re-run against the result.
+#[inline]
 #[must_use]
 pub fn root_checks(home: &Path, slug: &str) -> Vec<Check> {
-    // First, because it explains the two rows below it: a root still on the legacy
-    // layout has no bare where this layout keeps one and no branch-named trunk, so
-    // both would otherwise read as `missing` with nothing saying why.
-    let mut out = vec![legacy_check(home, slug)];
+    let legacy = {
+        let finding = |detail: String| {
+            Check::of(CheckKind::LegacyLayout, CheckStatus::Mismatch, slug).detailed(detail)
+        };
+        half_moved(home, slug).map_or_else(
+            || {
+                layout::legacy(home, slug).map_or_else(
+                    || Check::of(CheckKind::LegacyLayout, CheckStatus::Ok, slug),
+                    |found| {
+                        finding(format!(
+                            "{found} under {} — a retired layout; `grove doctor --fix` migrates this \
+                             root in place",
+                            roots::code_dir(home, slug).display()
+                        ))
+                    },
+                )
+            },
+            &finding,
+        )
+    };
+    let mut out = vec![legacy];
 
     let bare = roots::bare_dir(home, slug);
     let has_bare = bare.is_dir();
@@ -532,40 +600,13 @@ pub fn root_checks(home: &Path, slug: &str) -> Vec<Check> {
     }
 
     match worktrees::list(home, slug) {
-        Err(e) => out.push(
+        Err(err) => out.push(
             Check::of(CheckKind::Worktree, CheckStatus::Unavailable, slug)
-                .detailed(format!("could not list worktrees: {e}")),
+                .detailed(format!("could not list worktrees: {err}")),
         ),
         Ok(trees) => out.extend(trees.into_iter().map(|wt| worktree_check(slug, &wt))),
     }
     out
-}
-
-/// Is this root still on a retired layout, and which generation(s) of one?
-///
-/// One row per root, `ok` when it is not: `--fix` rewrites directory names under an
-/// operator, and a report that said nothing about a root about to be rewritten would
-/// be withholding the one thing they most need before running it.
-///
-/// Report-only, like every check here. The migration itself runs in [`run`], so the
-/// row an operator reads after a `--fix` is this check re-run against the result:
-/// `ok` when the root came out on the current layout, and the finding again — with
-/// the reason, in the share report's error row — when it did not.
-fn legacy_check(home: &Path, slug: &str) -> Check {
-    let finding = |detail: String| {
-        Check::of(CheckKind::LegacyLayout, CheckStatus::Mismatch, slug).detailed(detail)
-    };
-    if let Some(why) = half_moved(home, slug) {
-        return finding(why);
-    }
-    match layout::legacy(home, slug) {
-        None => Check::of(CheckKind::LegacyLayout, CheckStatus::Ok, slug),
-        Some(found) => finding(format!(
-            "{found} under {} — a retired layout; `grove doctor --fix` migrates this \
-             root in place",
-            roots::code_dir(home, slug).display()
-        )),
-    }
 }
 
 /// Code with no root behind it: a code dir holding checkouts while `roots/<slug>` — the
@@ -579,11 +620,35 @@ fn legacy_check(home: &Path, slug: &str) -> Check {
 ///
 /// `mismatch`, not `undeclared`: `undeclared` promises the reader that additive
 /// reconcile adopts these, and it never will.
+#[inline]
 #[must_use]
 pub fn orphan_code_checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
-    let mut orphans: Vec<String> = orphan_code(home)
+    // every slug whose code dir holds something and whose root directory is absent:
+    // `code/` walked at the same depth and by the same rules as `roots::adopt` walks
+    // `roots/` — two levels, dotted directories skipped, non-UTF-8 names passed over
+    // (they can never form a slug, so nothing could be declared for them anyway)
+    let mut orphans: Vec<String> = fs::read_dir(home.join("code"))
         .into_iter()
-        .filter(|found| slug.is_none_or(|slug| slug == found))
+        .flatten()
+        .flatten()
+        .filter_map(|org| utf8_dir(&org).map(|org_name| (org_name, org)))
+        .flat_map(|(org_name, org)| {
+            fs::read_dir(org.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(move |repo| {
+                    let candidate = format!("{org_name}/{}", utf8_dir(&repo)?);
+                    // `foreign_entries`, so "holds something" means exactly what the
+                    // realizer's occupancy refusal means by it — a lone `.DS_Store` is
+                    // not a checkout, and a code dir holding only that is not code with
+                    // no root behind it
+                    (!roots::root_dir(home, &candidate).is_dir()
+                        && !roots::foreign_entries(&repo.path()).is_empty())
+                    .then_some(candidate)
+                })
+        })
+        .filter(|found| slug.is_none_or(|only| only == found))
         .collect();
     orphans.sort();
     if orphans.is_empty() {
@@ -591,57 +656,23 @@ pub fn orphan_code_checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
     }
     orphans
         .into_iter()
-        .map(|slug| {
+        .map(|orphan| {
             let detail = format!(
                 "{} holds checkouts and {} does not exist; declare the root, or move the \
                  directory aside",
-                roots::code_dir(home, &slug).display(),
-                roots::root_dir(home, &slug).display()
+                roots::code_dir(home, &orphan).display(),
+                roots::root_dir(home, &orphan).display()
             );
-            Check::of(CheckKind::OrphanCode, CheckStatus::Mismatch, &slug).detailed(detail)
+            Check::of(CheckKind::OrphanCode, CheckStatus::Mismatch, &orphan).detailed(detail)
         })
         .collect()
 }
 
-/// Every slug whose code dir holds something and whose root directory is absent.
-///
-/// Walks `code/` at the same depth and by the same rules as [`roots::adopt`] walks
-/// `roots/`: two levels, dotted directories skipped, non-UTF-8 names passed over (they
-/// can never form a slug, so nothing could be declared for them anyway).
-fn orphan_code(home: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(orgs) = std::fs::read_dir(home.join("code")) else {
-        return out;
-    };
-    for org in orgs.flatten() {
-        let Some(org_name) = utf8_dir(&org) else {
-            continue;
-        };
-        let repos = std::fs::read_dir(org.path()).into_iter().flatten();
-        for repo in repos.flatten() {
-            let Some(repo_name) = utf8_dir(&repo) else {
-                continue;
-            };
-            let slug = format!("{org_name}/{repo_name}");
-            // `foreign_entries`, so "holds something" means exactly what the realizer's
-            // occupancy refusal means by it — a lone `.DS_Store` is not a checkout, and
-            // a code dir holding only that is not code with no root behind it.
-            if roots::root_dir(home, &slug).is_dir()
-                || roots::foreign_entries(&repo.path()).is_empty()
-            {
-                continue;
-            }
-            out.push(slug);
-        }
-    }
-    out
-}
-
 /// A directory entry's name when it is an undotted, UTF-8 directory — the shape a slug
 /// segment can be made of.
-fn utf8_dir(entry: &std::fs::DirEntry) -> Option<String> {
+fn utf8_dir(entry: &fs::DirEntry) -> Option<String> {
     let name = entry.file_name().to_str()?.to_owned();
-    (!name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_dir())).then_some(name)
+    (!name.starts_with('.') && entry.file_type().is_ok_and(|kind| kind.is_dir())).then_some(name)
 }
 
 /// The bare/trunk presence rows, which differ only in which path they name.
@@ -655,6 +686,10 @@ fn presence(kind: CheckKind, slug: &str, present: bool, path: &Path) -> Check {
 }
 
 /// One worktree row: declared-and-realized-on-its-branch, or the way it differs.
+#[expect(
+    clippy::single_call_fn,
+    reason = "callback of the per-worktree `map` in `root_checks`"
+)]
 fn worktree_check(slug: &str, wt: &worktrees::WorktreeStatus) -> Check {
     let check = |status| Check::of(CheckKind::Worktree, status, slug).named(&wt.name);
     if !wt.declared {
@@ -694,10 +729,10 @@ mod tests {
         CheckKind, CheckStatus, checks, install_checks, manifest_checks, orphan_code_checks,
         root_checks, run,
     };
-    use crate::layout::Half;
+    use crate::layout::{self, Half};
     use crate::{git, manifest, pool, roots, testfix};
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
@@ -705,17 +740,16 @@ mod tests {
     /// fixture pins.
     #[test]
     fn the_check_vocabularies_serialize_as_declared() {
-        let s = |v: &dyn Fn() -> serde_json::Value| v();
         assert_eq!(
-            s(&|| serde_json::to_value(CheckKind::Manifest).unwrap()),
+            serde_json::to_value(CheckKind::Manifest).unwrap(),
             "manifest"
         );
         assert_eq!(
-            s(&|| serde_json::to_value(CheckStatus::Undeclared).unwrap()),
+            serde_json::to_value(CheckStatus::Undeclared).unwrap(),
             "undeclared"
         );
         assert_eq!(
-            s(&|| serde_json::to_value(CheckKind::OrphanCode).unwrap()),
+            serde_json::to_value(CheckKind::OrphanCode).unwrap(),
             "orphan_code"
         );
         assert_eq!(CheckKind::ALL.len(), 9);
@@ -739,8 +773,8 @@ mod tests {
     fn an_unrealizable_declaration_is_reported_rather_than_skipped() {
         let tmp = TempDir::new().unwrap();
         let manifest = roots::manifest_path(tmp.path());
-        std::fs::create_dir_all(tmp.path()).unwrap();
-        std::fs::write(
+        fs::create_dir_all(tmp.path()).unwrap();
+        fs::write(
             &manifest,
             r#"
 [roots."../escape"]
@@ -766,10 +800,10 @@ symlink = ["../../etc/passwd"]
         let out = manifest_checks(tmp.path());
         let findings: Vec<(&str, Option<&str>)> = out
             .iter()
-            .map(|c| (c.slug.as_deref().unwrap_or(""), c.name.as_deref()))
+            .map(|row| (row.slug.as_deref().unwrap_or(""), row.name.as_deref()))
             .collect();
 
-        assert!(out.iter().all(|c| c.status == CheckStatus::Invalid));
+        assert!(out.iter().all(|row| row.status == CheckStatus::Invalid));
         assert!(
             findings.contains(&("../escape", None)),
             "the traversal key is named as written, never as a path: {findings:?}"
@@ -796,7 +830,7 @@ symlink = ["../../etc/passwd"]
     #[test]
     fn a_nested_slug_pair_is_named_once() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(
+        fs::write(
             roots::manifest_path(tmp.path()),
             "[roots.\"o/r\"]\nurl = \"/u\"\n[roots.\"o/r/bare\"]\nurl = \"/u\"\n\
              [roots.\"o/rr\"]\nurl = \"/u\"\n",
@@ -814,7 +848,7 @@ symlink = ["../../etc/passwd"]
     #[test]
     fn an_unparseable_manifest_is_a_finding() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(roots::manifest_path(tmp.path()), "this is not = = toml").unwrap();
+        fs::write(roots::manifest_path(tmp.path()), "this is not = = toml").unwrap();
         let out = manifest_checks(tmp.path());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].check, CheckKind::Manifest);
@@ -829,13 +863,13 @@ symlink = ["../../etc/passwd"]
     fn a_dangling_current_symlink_is_still_an_install_under_the_home() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
-        std::os::unix::fs::symlink(home.join("versions/0.0.0"), home.join("current")).unwrap();
+        symlink(home.join("versions/0.0.0"), home.join("current")).unwrap();
         assert!(!home.join("current").exists(), "the link dangles");
 
         let out = checks(&home, None);
         let found: Vec<&super::Check> = out
             .iter()
-            .filter(|c| c.check == CheckKind::InstallUnderHome)
+            .filter(|row| row.check == CheckKind::InstallUnderHome)
             .collect();
         assert_eq!(found.len(), 1, "one row about the home, not one per root");
         assert_eq!(found[0].status, CheckStatus::Mismatch);
@@ -851,7 +885,7 @@ symlink = ["../../etc/passwd"]
         assert_eq!(
             checks(&home, Some(testfix::SLUG))
                 .iter()
-                .filter(|c| c.check == CheckKind::InstallUnderHome)
+                .filter(|row| row.check == CheckKind::InstallUnderHome)
                 .count(),
             1,
             "the layout is one fact about the home — scoping to a root cannot hide it"
@@ -864,7 +898,7 @@ symlink = ["../../etc/passwd"]
     #[test]
     fn a_workspace_only_home_passes_the_install_check() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(roots::manifest_path(tmp.path()), "").unwrap();
+        fs::write(roots::manifest_path(tmp.path()), "").unwrap();
 
         let out = install_checks(tmp.path());
         assert_eq!(out.len(), 1);
@@ -883,17 +917,20 @@ symlink = ["../../etc/passwd"]
         assert!(
             root_checks(&home, testfix::SLUG)
                 .iter()
-                .all(|c| c.status == CheckStatus::Ok),
+                .all(|row| row.status == CheckStatus::Ok),
             "a realized root passes every plumbing check"
         );
 
-        std::fs::remove_dir_all(roots::trunk_dir(&home, testfix::SLUG)).unwrap();
+        fs::remove_dir_all(roots::trunk_dir(&home, testfix::SLUG)).unwrap();
         let out = root_checks(&home, testfix::SLUG);
-        let trunk = out.iter().find(|c| c.check == CheckKind::Trunk).unwrap();
+        let trunk = out
+            .iter()
+            .find(|row| row.check == CheckKind::Trunk)
+            .unwrap();
         assert_eq!(trunk.status, CheckStatus::Missing);
         assert_eq!(
             out.iter()
-                .find(|c| c.check == CheckKind::Bare)
+                .find(|row| row.check == CheckKind::Bare)
                 .unwrap()
                 .status,
             CheckStatus::Ok,
@@ -921,15 +958,15 @@ symlink = ["../../etc/passwd"]
         let out = checks(&home, None);
         assert_eq!(
             out.iter()
-                .filter(|c| c.status == CheckStatus::Missing)
+                .filter(|row| row.status == CheckStatus::Missing)
                 .count(),
             2,
             "exactly the bare and the trunk: {out:?}"
         );
-        assert!(out.iter().all(|c| c.check != CheckKind::Worktree));
+        assert!(out.iter().all(|row| row.check != CheckKind::Worktree));
         assert!(
             out.iter()
-                .any(|c| c.check == CheckKind::Manifest && c.status == CheckStatus::Ok),
+                .any(|row| row.check == CheckKind::Manifest && row.status == CheckStatus::Ok),
             "the declaration itself is sound; it is merely unrealized"
         );
     }
@@ -955,7 +992,7 @@ symlink = ["../../etc/passwd"]
             let home = testfix::home_with_root_and_worktree(&tmp);
             let worktree = testfix::code_dir(&home, testfix::SLUG).join("feat");
             if args.is_empty() {
-                std::fs::write(worktree.join(".git"), "gitdir: /nowhere\n").unwrap();
+                fs::write(worktree.join(".git"), "gitdir: /nowhere\n").unwrap();
             } else {
                 testfix::git(&worktree, args);
             }
@@ -963,7 +1000,7 @@ symlink = ["../../etc/passwd"]
             let out = root_checks(&home, testfix::SLUG);
             let wt = out
                 .iter()
-                .find(|c| c.check == CheckKind::Worktree && c.name.as_deref() == Some("feat"))
+                .find(|row| row.check == CheckKind::Worktree && row.name.as_deref() == Some("feat"))
                 .unwrap();
             assert_eq!(wt.status, status);
             let detail = wt.detail.as_ref().unwrap();
@@ -982,7 +1019,10 @@ symlink = ["../../etc/passwd"]
         );
 
         let out = root_checks(&home, testfix::SLUG);
-        let drift = out.iter().find(|c| c.check == CheckKind::Drift).unwrap();
+        let drift = out
+            .iter()
+            .find(|row| row.check == CheckKind::Drift)
+            .unwrap();
         assert_eq!(drift.status, CheckStatus::Undeclared);
         assert_eq!(drift.name.as_deref(), Some("stray"));
     }
@@ -1004,7 +1044,7 @@ symlink = ["../../etc/passwd"]
         let out = root_checks(&home, testfix::SLUG);
         let wt = out
             .iter()
-            .find(|c| c.check == CheckKind::Worktree)
+            .find(|row| row.check == CheckKind::Worktree)
             .expect("the declared worktree is checked");
         assert_eq!(wt.status, CheckStatus::Missing);
         assert_eq!(wt.name.as_deref(), Some("feat"));
@@ -1031,8 +1071,8 @@ symlink = ["../../etc/passwd"]
 
         let home = tmp.path().join("home");
         let code = roots::code_dir(&home, testfix::SLUG);
-        std::fs::create_dir_all(&code).unwrap();
-        std::fs::write(
+        fs::create_dir_all(&code).unwrap();
+        fs::write(
             roots::manifest_path(&home),
             format!(
                 "[roots.\"o/r\"]\nurl = \"{}\"\n\n\
@@ -1069,14 +1109,14 @@ symlink = ["../../etc/passwd"]
             );
         }
 
-        std::fs::write(trunk.join(".env"), "K=v\n").unwrap();
+        fs::write(trunk.join(".env"), "K=v\n").unwrap();
         let through = if v1 { "../.trunk/.env" } else { "../main/.env" };
-        std::os::unix::fs::symlink(through, feat.join(".env")).unwrap();
+        symlink(through, feat.join(".env")).unwrap();
         home
     }
 
-    fn path(p: &Path) -> &str {
-        p.to_str().expect("fixture paths are utf-8")
+    fn path(target: &Path) -> &str {
+        target.to_str().expect("fixture paths are utf-8")
     }
 
     /// What a migrated root must look like whichever generation it came from: grove's
@@ -1096,10 +1136,10 @@ symlink = ["../../etc/passwd"]
         let trunk = roots::trunk(home, testfix::SLUG).unwrap();
         assert_eq!(trunk.name, "main", "the fixture integrates on `main`");
         assert!(trunk.dir.join("README.md").is_file());
-        git::status(&trunk.dir).expect("the trunk reads as a checkout");
-        git::status(&code.join("feat")).expect("the worktree reads as a checkout");
+        drop(git::status(&trunk.dir).expect("the trunk reads as a checkout"));
+        drop(git::status(&code.join("feat")).expect("the worktree reads as a checkout"));
         assert_eq!(
-            std::fs::read_link(code.join("feat").join(".env")).unwrap(),
+            fs::read_link(code.join("feat").join(".env")).unwrap(),
             Path::new("../main/.env"),
             "the share follows the trunk to its name"
         );
@@ -1107,14 +1147,14 @@ symlink = ["../../etc/passwd"]
         let slots = pool::slots(home, testfix::SLUG).unwrap();
         if pooled {
             assert_eq!(slots.len(), 1, "the slot moved with the pool: {slots:?}");
-            git::status(&slots[0]).expect("the slot reads as a checkout");
+            drop(git::status(&slots[0]).expect("the slot reads as a checkout"));
         } else {
             assert!(slots.is_empty(), "{slots:?}");
         }
 
         let out = root_checks(home, testfix::SLUG);
         assert!(
-            out.iter().all(|c| c.status == CheckStatus::Ok),
+            out.iter().all(|row| row.status == CheckStatus::Ok),
             "a migrated root passes every plumbing check: {out:?}"
         );
     }
@@ -1135,7 +1175,7 @@ symlink = ["../../etc/passwd"]
             let out = root_checks(&home, testfix::SLUG);
             let legacy = out
                 .iter()
-                .find(|c| c.check == CheckKind::LegacyLayout)
+                .find(|row| row.check == CheckKind::LegacyLayout)
                 .expect("the layout is checked");
             assert_eq!(legacy.status, CheckStatus::Mismatch);
             let detail = legacy.detail.as_deref().unwrap();
@@ -1187,7 +1227,7 @@ symlink = ["../../etc/passwd"]
         let home = testfix::home_with_root_and_worktree(&tmp);
         let shares = roots::manifest_path(&home);
         manifest::add_share(&shares, testfix::SLUG, "symlink", &[".env"]).unwrap();
-        run(&home, Some(testfix::SLUG), false, false).unwrap();
+        drop(run(&home, Some(testfix::SLUG), false, false).unwrap());
         let foreign = tmp.path().join("src");
         for slug in [foreign.to_str().unwrap(), "o/r/", "o//r", "o/x"] {
             assert!(run(&home, Some(slug), false, true).is_err(), "{slug}");
@@ -1211,45 +1251,44 @@ symlink = ["../../etc/passwd"]
         type Case = (&'static str, &'static str, fn(&Path));
         let bare_beside: fn(&Path) = |home| {
             let bare = roots::bare_dir(home, testfix::SLUG);
-            std::fs::create_dir_all(&bare).unwrap();
-            std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::create_dir_all(&bare).unwrap();
+            fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         };
         let cases: [Case; 6] = [
             ("v1", "real bare", bare_beside),
             ("v2", "real bare", bare_beside),
             ("v2", "real slot", |home| {
-                std::fs::create_dir_all(pool::pool_dir(home, testfix::SLUG).join("slot-0"))
-                    .unwrap();
+                fs::create_dir_all(pool::pool_dir(home, testfix::SLUG).join("slot-0")).unwrap();
             }),
             ("v1", "nowhere to move", |home| {
-                std::fs::create_dir(roots::code_dir(home, testfix::SLUG).join("main")).unwrap();
+                fs::create_dir_all(roots::code_dir(home, testfix::SLUG).join("main")).unwrap();
             }),
             ("v1", "nothing to migrate", |home| {
-                std::fs::remove_dir_all(roots::code_dir(home, testfix::SLUG).join(".git")).unwrap();
+                fs::remove_dir_all(roots::code_dir(home, testfix::SLUG).join(".git")).unwrap();
             }),
             ("v2", "does not read as a git checkout", |home| {
                 let index = ".bare/worktrees/main/index";
-                std::fs::write(roots::code_dir(home, testfix::SLUG).join(index), "junk").unwrap();
+                fs::write(roots::code_dir(home, testfix::SLUG).join(index), "junk").unwrap();
             }),
         ];
         for (generation, why, break_it) in cases {
             let tmp = TempDir::new().unwrap();
             let home = legacy_home(&tmp, generation);
-            let before = crate::layout::legacy(&home, testfix::SLUG);
+            let before = layout::legacy(&home, testfix::SLUG);
             break_it(&home);
 
             let (report, _) = run(&home, Some(testfix::SLUG), false, true).unwrap();
             assert!(
                 report.iter().any(|row| row.status.is_error()
-                    && row.reason.as_deref().is_some_and(|r| r.contains(why))),
+                    && row.reason.as_deref().is_some_and(|text| text.contains(why))),
                 "{generation} {why}: {report:?}"
             );
             if why == "real bare" {
-                assert_eq!(crate::layout::legacy(&home, testfix::SLUG), before);
+                assert_eq!(layout::legacy(&home, testfix::SLUG), before);
                 let out = root_checks(&home, testfix::SLUG);
                 let legacy = out
                     .iter()
-                    .find(|c| c.check == CheckKind::LegacyLayout)
+                    .find(|row| row.check == CheckKind::LegacyLayout)
                     .unwrap();
                 assert_eq!(legacy.status, CheckStatus::Mismatch);
                 assert!(
@@ -1270,46 +1309,46 @@ symlink = ["../../etc/passwd"]
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
 
-        let out = orphan_code_checks(&home, None);
+        let sound = orphan_code_checks(&home, None);
         assert_eq!(
-            out.len(),
+            sound.len(),
             1,
-            "a realized root has a root directory: {out:?}"
+            "a realized root has a root directory: {sound:?}"
         );
-        assert_eq!(out[0].status, CheckStatus::Ok);
-        assert!(out[0].slug.is_none(), "one row about the home");
+        assert_eq!(sound[0].status, CheckStatus::Ok);
+        assert!(sound[0].slug.is_none(), "one row about the home");
 
         // A Finder artefact is not a checkout, and a directory holding only one is not
         // code with no root behind it.
         let orphan = home.join("code/x/y");
-        std::fs::create_dir_all(&orphan).unwrap();
-        std::fs::write(orphan.join(".DS_Store"), "").unwrap();
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join(".DS_Store"), "").unwrap();
         // Nor is anything a slug segment cannot be made of — a dotted org or repo — or
         // an org grove cannot read.
         for skipped in ["code/.cache/y/main", "code/x/.y/main", "code/z/y/main"] {
-            std::fs::create_dir_all(home.join(skipped)).unwrap();
+            fs::create_dir_all(home.join(skipped)).unwrap();
         }
-        let z = |m| std::fs::set_permissions(home.join("code/z"), Permissions::from_mode(m));
-        z(0).unwrap();
-        let out = orphan_code_checks(&home, None);
-        z(0o755).unwrap();
-        std::fs::remove_dir_all(home.join("code/z")).unwrap();
-        assert_eq!(out[0].status, CheckStatus::Ok, "{out:?}");
+        let chmod = |mode| fs::set_permissions(home.join("code/z"), Permissions::from_mode(mode));
+        chmod(0).unwrap();
+        let hidden = orphan_code_checks(&home, None);
+        chmod(0o755).unwrap();
+        fs::remove_dir_all(home.join("code/z")).unwrap();
+        assert_eq!(hidden[0].status, CheckStatus::Ok, "{hidden:?}");
 
-        std::fs::create_dir_all(orphan.join("main")).unwrap();
-        let out = orphan_code_checks(&home, None);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].check, CheckKind::OrphanCode);
-        assert_eq!(out[0].status, CheckStatus::Mismatch);
-        assert_eq!(out[0].slug.as_deref(), Some("x/y"));
-        let detail = out[0].detail.as_deref().unwrap();
+        fs::create_dir_all(orphan.join("main")).unwrap();
+        let found = orphan_code_checks(&home, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].check, CheckKind::OrphanCode);
+        assert_eq!(found[0].status, CheckStatus::Mismatch);
+        assert_eq!(found[0].slug.as_deref(), Some("x/y"));
+        let detail = found[0].detail.as_deref().unwrap();
         assert!(detail.contains("holds checkouts"), "{detail}");
         assert!(detail.contains("roots/x/y"), "{detail}");
 
         assert!(
             checks(&home, None)
                 .iter()
-                .any(|c| c.check == CheckKind::OrphanCode && c.is_finding()),
+                .any(|row| row.check == CheckKind::OrphanCode && row.is_finding()),
             "the whole-home pass carries it"
         );
         assert_eq!(
@@ -1331,7 +1370,7 @@ symlink = ["../../etc/passwd"]
         assert_eq!(out[0].status, CheckStatus::Mismatch, "{out:?}");
         assert_eq!(out[0].slug.as_deref(), Some(testfix::SLUG));
 
-        run(&home, Some(testfix::SLUG), false, true).unwrap();
+        drop(run(&home, Some(testfix::SLUG), false, true).unwrap());
         assert_eq!(orphan_code_checks(&home, None)[0].status, CheckStatus::Ok);
     }
 }

@@ -13,6 +13,11 @@
 //!    policy curations are enums, snapshotted into `contracts/wire-vocab.json` by
 //!    `tests/wire_vocab.rs`, so a rename breaks a build or a test rather than a badge.
 
+#![expect(
+    clippy::pub_use,
+    reason = "the crate root is the flat namespace grove and grove-daemon import from"
+)]
+
 pub mod codes;
 pub mod envelope;
 pub mod events;

@@ -1,5 +1,6 @@
 [package]
 name = "grove-api"
+autotests = false
 categories.workspace = true
 description = "grove's HTTP contract: the request, response and event types the daemon serves and the CLI speaks"
 edition.workspace = true
@@ -19,3 +20,7 @@ workspace = true
 grove-ops = { path = "../grove-ops" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

@@ -10,6 +10,9 @@
 //! `TempDir` home: nothing here shares a port or a home with anything, so the suite
 //! is safe under nextest's per-test processes and safe beside a live grove.
 
+#![cfg(test)]
+
+use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,73 +27,32 @@ use grove_daemon::lane::{FOREGROUND_DEPTH, Priority};
 use grove_daemon::{AppState, Config, Daemon};
 use grove_ops::clock::SystemClock;
 use grove_ops::doctor::{CheckKind, CheckStatus};
-use grove_ops::testfix;
+use grove_ops::{manifest, roots, testfix, worktrees};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::{net, time};
+
+use crate::common::commit_ahead;
 
 /// A daemon serving on an ephemeral loopback port, plus the handles a test needs to
 /// drive it: its shared state (to mark degraded/stopping) and the reconcile mailbox
 /// (to prove the nudge route reaches the phase-4 seam).
 struct Harness {
     addr: SocketAddr,
-    state: AppState,
     client: reqwest::Client,
-    /// `None` for an [`engined`](Harness::engined) daemon: leaving the mailbox
+    /// `None` for a daemon with its engine room running: leaving the mailbox
     /// unclaimed is exactly what tells `serve` to start the watcher and the engines,
     /// so a test cannot have both the raw seam and a running engine room.
     nudges: Option<mpsc::Receiver<()>>,
+    state: AppState,
 }
 
 impl Harness {
-    /// A **ready** daemon over `home`, with the shutdown route disarmed so a test
-    /// that exercises other routes cannot lose its server.
-    ///
-    /// Claims the reconcile mailbox, so it runs **no engine room** — the routes are
-    /// exercised against a daemon with no moving parts behind them.
-    async fn ready(home: &Path) -> Self {
-        let harness = Self::start(config(home).with_shutdown_enabled(false)).await;
-        harness.state.boot.mark_ready();
-        harness
-    }
-
-    /// A ready daemon over `home` **with its engine room running** — the reconcile
-    /// mailbox is left unclaimed, which is what starts the watcher and the engines.
-    ///
-    /// Only the routes that reach an engine need this. `POST /api/roots/sync` is the
-    /// one whose success arm is unreachable without one, by design: with no engine
-    /// driving the root there is nothing to record the request, and the route says so
-    /// rather than acknowledging into the void.
-    async fn engined(home: &Path) -> Self {
-        let harness = Self::spawn(config(home).with_shutdown_enabled(false), false).await;
-        harness.state.boot.mark_ready();
-        harness
-    }
-
-    /// A daemon left in whatever state the caller puts it in — used for the boot
-    /// states the readiness gate exists for.
-    async fn start(config: Config) -> Self {
-        Self::spawn(config, true).await
-    }
-
-    async fn spawn(config: Config, claim_nudges: bool) -> Self {
-        let mut daemon = Daemon::bind(config, Arc::new(SystemClock))
-            .await
-            .expect("the daemon binds an ephemeral loopback port");
-        let addr = daemon.local_addr().unwrap();
-        let state = daemon.state().clone();
-        let nudges = claim_nudges.then(|| daemon.take_nudges().expect("the mailbox is unclaimed"));
-        tokio::spawn(async move { daemon.serve().await });
-        Self {
-            addr,
-            state,
-            // No proxy: a `HTTP_PROXY` in the environment must not sit between a
-            // test and its own loopback server.
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            nudges,
-        }
+    async fn get(&self, path: &str) -> reqwest::Response {
+        self.client.get(self.url(path)).send().await.unwrap()
     }
 
     /// Whether a reconcile nudge reached the seam. Only meaningful on a harness that
@@ -101,14 +63,6 @@ impl Harness {
             .expect("this harness claimed the reconcile mailbox")
             .try_recv()
             .is_ok()
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
-    }
-
-    async fn get(&self, path: &str) -> reqwest::Response {
-        self.client.get(self.url(path)).send().await.unwrap()
     }
 
     async fn post(&self, path: &str, body: &Value) -> reqwest::Response {
@@ -144,6 +98,45 @@ impl Harness {
             .await
             .unwrap()
     }
+
+    /// A **ready** daemon over `home`, with the shutdown route disarmed so a test
+    /// that exercises other routes cannot lose its server.
+    ///
+    /// Claims the reconcile mailbox, so it runs **no engine room** — the routes are
+    /// exercised against a daemon with no moving parts behind them.
+    async fn ready(home: &Path) -> Self {
+        let harness = Self::start(config(home).with_shutdown_enabled(false)).await;
+        harness.state.boot.mark_ready();
+        harness
+    }
+
+    async fn spawn(config: Config, claim_nudges: bool) -> Self {
+        let mut daemon = Daemon::bind(config, Arc::new(SystemClock))
+            .await
+            .expect("the daemon binds an ephemeral loopback port");
+        let addr = daemon.local_addr().unwrap();
+        let state = daemon.state().clone();
+        let nudges = claim_nudges.then(|| daemon.take_nudges().expect("the mailbox is unclaimed"));
+        drop(tokio::spawn(async move { daemon.serve().await }));
+        Self {
+            addr,
+            // No proxy: a `HTTP_PROXY` in the environment must not sit between a
+            // test and its own loopback server.
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            nudges,
+            state,
+        }
+    }
+
+    /// A daemon left in whatever state the caller puts it in — used for the boot
+    /// states the readiness gate exists for.
+    async fn start(config: Config) -> Self {
+        Self::spawn(config, true).await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
 }
 
 fn config(home: &Path) -> Config {
@@ -153,16 +146,16 @@ fn config(home: &Path) -> Config {
 
 /// Decode a response's body as a success envelope, asserting its status on the way.
 async fn ok_body<T: DeserializeOwned>(response: reqwest::Response, status: StatusCode) -> T {
-    assert_eq!(response.status(), status);
+    assert_eq!(response.status(), status, "the response status");
     match response.json::<Envelope<T>>().await.expect("an envelope") {
         Envelope::Ok(data) => data,
-        Envelope::Err(e) => panic!("expected a success envelope, got {e}"),
+        Envelope::Err(error) => panic!("expected a success envelope, got {error}"),
     }
 }
 
 /// Decode a response's body as an error envelope, asserting its status.
 async fn err_body(response: reqwest::Response, status: StatusCode) -> ApiError {
-    assert_eq!(response.status(), status);
+    assert_eq!(response.status(), status, "the response status");
     match response
         .json::<Envelope<Value>>()
         .await
@@ -295,9 +288,9 @@ async fn shutdown_drains_the_server_after_answering() {
     .await;
     assert!(data.stopping);
 
-    let closed = tokio::time::timeout(Duration::from_secs(10), async {
-        while tokio::net::TcpStream::connect(daemon.addr).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let closed = time::timeout(Duration::from_secs(10), async {
+        while net::TcpStream::connect(daemon.addr).await.is_ok() {
+            time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -481,7 +474,7 @@ async fn roots_remove_deletes_a_declared_root_from_disk() {
         "the fixture checkouts are on disk to begin with"
     );
     assert!(root.is_dir(), "and so is what grove owns for the root");
-    std::fs::write(
+    fs::write(
         testfix::trunk_dir(&home, testfix::SLUG).join("README.md"),
         "edit",
     )
@@ -513,7 +506,7 @@ async fn roots_remove_deletes_a_declared_root_from_disk() {
     assert_eq!(data.removed, testfix::SLUG);
     assert!(!code.exists(), "delete-on-disk before undeclare");
     assert!(!root.exists(), "both trees, not just the checkouts");
-    assert!(grove_ops::roots::list(&home).unwrap().is_empty());
+    assert!(roots::list(&home).unwrap().is_empty());
     assert!(
         daemon.nudged(),
         "a removed root's teardown is driven by the reconcile nudge"
@@ -553,8 +546,11 @@ async fn slow_roots_sync_accepts_and_the_engine_fast_forwards_the_trunk() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root(&tmp);
     commit_ahead(&tmp);
-    let daemon = Harness::engined(&home).await;
-    let trunk = grove_ops::roots::trunk_dir(&home, testfix::SLUG);
+    // an engine room running: the mailbox stays unclaimed, and this is the one route
+    // whose success arm is unreachable without an engine to record the request
+    let daemon = Harness::spawn(config(&home).with_shutdown_enabled(false), false).await;
+    daemon.state.boot.mark_ready();
+    let trunk = roots::trunk_dir(&home, testfix::SLUG);
     assert!(!trunk.join("AHEAD.md").exists(), "behind to begin with");
 
     let data: SyncData = ok_body(
@@ -566,9 +562,9 @@ async fn slow_roots_sync_accepts_and_the_engine_fast_forwards_the_trunk() {
     .await;
     assert_eq!(data, SyncData::ACCEPTED);
 
-    let synced = tokio::time::timeout(Duration::from_secs(30), async {
+    let synced = time::timeout(Duration::from_secs(30), async {
         while !trunk.join("AHEAD.md").exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -583,9 +579,9 @@ async fn slow_roots_sync_accepts_and_the_engine_fast_forwards_the_trunk() {
 async fn an_unreadable_manifest_is_a_422_never_a_404() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root(&tmp);
-    let manifest = grove_ops::roots::manifest_path(&home);
-    std::fs::remove_file(&manifest).unwrap();
-    std::fs::create_dir_all(&manifest).unwrap();
+    let manifest_file = roots::manifest_path(&home);
+    fs::remove_file(&manifest_file).unwrap();
+    fs::create_dir_all(&manifest_file).unwrap();
     let daemon = Harness::ready(&home).await;
 
     for (path, code) in [
@@ -710,17 +706,6 @@ async fn roots_sync_403s_a_foreign_origin() {
     assert_eq!(error.code, ErrorCode::Forbidden);
 }
 
-/// Move the fixture's source repo one commit ahead of the clone taken from it, so a
-/// sync has something to fast-forward onto. The source lives in the caller's own
-/// scratch, so this touches nothing outside the test.
-fn commit_ahead(tmp: &TempDir) {
-    let src = tmp.path().join("src");
-    std::fs::write(src.join("AHEAD.md"), "ahead").unwrap();
-    let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-    testfix::git(&src, &[&id[..], &["add", "."]].concat());
-    testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
-}
-
 // ─── worktrees ──────────────────────────────────────────────────────────────────
 
 /// v1 `worktrees_controller_test.exs:35`.
@@ -772,10 +757,10 @@ async fn worktrees_remove_removes_a_declared_worktree() {
     assert_eq!(data.removed, "feat");
     assert!(!worktree.exists());
     assert!(
-        !grove_ops::worktrees::list(&home, testfix::SLUG)
+        !worktrees::list(&home, testfix::SLUG)
             .unwrap()
             .iter()
-            .any(|w| w.name == "feat" && w.declared)
+            .any(|tree| tree.name == "feat" && tree.declared)
     );
 }
 
@@ -791,28 +776,28 @@ async fn a_saturated_root_lane_503s_a_remove_and_fails_a_scoped_doctor() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root(&tmp);
     let daemon = Harness::ready(&home).await;
-    let lanes = std::sync::Arc::clone(&daemon.state.lanes);
+    let lanes = Arc::clone(&daemon.state.lanes);
 
-    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (release, held) = oneshot::channel::<()>();
     let holder = {
-        let lanes = std::sync::Arc::clone(&lanes);
+        let lanes = Arc::clone(&lanes);
         tokio::spawn(async move {
             lanes
                 .run(testfix::SLUG, Priority::Foreground, move || {
-                    let _ = held.blocking_recv();
+                    held.blocking_recv().unwrap();
                 })
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    time::sleep(Duration::from_millis(20)).await;
     let mut queued = Vec::new();
     for _ in 0..FOREGROUND_DEPTH {
-        let lanes = std::sync::Arc::clone(&lanes);
+        let lanes = Arc::clone(&lanes);
         queued.push(tokio::spawn(async move {
             lanes.run(testfix::SLUG, Priority::Foreground, || ()).await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
 
     let error = err_body(
         daemon
@@ -831,15 +816,15 @@ async fn a_saturated_root_lane_503s_a_remove_and_fails_a_scoped_doctor() {
 
     // A doctor that named the root is answered strictly: the root's pass could not
     // run, and an empty report would read as "nothing wrong".
-    let error = err_body(
+    let scoped = err_body(
         daemon
             .post("/api/doctor", &json!({"slug": testfix::SLUG}))
             .await,
         StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(error.code, ErrorCode::DoctorFailed);
-    let reason = error.data.unwrap()["reason"].to_string();
+    assert_eq!(scoped.code, ErrorCode::DoctorFailed);
+    let reason = scoped.data.unwrap()["reason"].to_string();
     assert!(reason.contains("busy"), "{reason}");
 
     release.send(()).unwrap();
@@ -876,9 +861,9 @@ async fn worktrees_remove_422s_an_incomplete_body() {
 async fn doctor_returns_the_report_pools_and_statuses() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root_and_worktree(&tmp);
-    let manifest = home.join("manifest.toml");
-    grove_ops::manifest::add_share(&manifest, testfix::SLUG, "symlink", &[".env"]).unwrap();
-    grove_ops::manifest::set_pool_size(&manifest, testfix::SLUG, 1).unwrap();
+    let manifest_file = home.join("manifest.toml");
+    manifest::add_share(&manifest_file, testfix::SLUG, "symlink", &[".env"]).unwrap();
+    manifest::set_pool_size(&manifest_file, testfix::SLUG, 1).unwrap();
     let daemon = Harness::ready(&home).await;
 
     let data: DoctorData = ok_body(
@@ -888,7 +873,7 @@ async fn doctor_returns_the_report_pools_and_statuses() {
     .await;
 
     assert!(
-        data.report.iter().any(|o| o.path == ".env"),
+        data.report.iter().any(|share| share.path == ".env"),
         "the declared share is reported"
     );
     assert_eq!(data.pools.len(), 1);
@@ -903,17 +888,21 @@ async fn doctor_returns_the_report_pools_and_statuses() {
     assert!(
         data.checks
             .iter()
-            .any(|c| c.check == CheckKind::Manifest && c.status == CheckStatus::Ok),
+            .any(|check| check.check == CheckKind::Manifest && check.status == CheckStatus::Ok),
         "{:?}",
         data.checks
     );
     for kind in [CheckKind::Bare, CheckKind::Trunk] {
-        let check = data.checks.iter().find(|c| c.check == kind).unwrap();
+        let check = data
+            .checks
+            .iter()
+            .find(|check| check.check == kind)
+            .unwrap();
         assert_eq!(check.status, CheckStatus::Ok, "{kind:?}");
         assert_eq!(check.slug.as_deref(), Some(testfix::SLUG));
     }
     assert!(
-        data.checks.iter().all(|c| !c.is_finding()),
+        data.checks.iter().all(|check| !check.is_finding()),
         "a healthy home reports no findings: {:?}",
         data.checks
     );

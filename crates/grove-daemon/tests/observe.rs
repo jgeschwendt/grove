@@ -9,31 +9,65 @@
 //!
 //! Each test binds `127.0.0.1:0` and takes its own `TempDir` home.
 
+#![cfg(test)]
+
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use grove_api::routes::{DoctorData, Snapshot};
-use grove_api::{Envelope, RootStatus};
-use grove_daemon::{AppState, Config, Daemon};
+use grove_api::routes::{DoctorData, RootView, Snapshot};
+use grove_api::{Envelope, LogLevel, LogLine, RootStatus};
+use grove_daemon::{AppState, Config, Daemon, Priority, stream};
 use grove_ops::clock::{Clock, SystemClock, TestClock};
 use grove_ops::doctor::{CheckKind, CheckStatus};
-use grove_ops::testfix;
+use grove_ops::{layout, manifest, roots, testfix};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::{net, time};
+
+use crate::common::commit_ahead;
 
 const BUDGET: Duration = Duration::from_secs(30);
 
 struct Harness {
     addr: SocketAddr,
-    state: AppState,
     client: reqwest::Client,
     home: PathBuf,
+    state: AppState,
 }
 
 impl Harness {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> T {
+        let response = self.client.get(self.url(path)).send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{path}: {}",
+            response.status()
+        );
+        match response.json::<Envelope<T>>().await.unwrap() {
+            Envelope::Ok(data) => data,
+            Envelope::Err(error) => panic!("{path} answered an error envelope: {error}"),
+        }
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Value {
+        let response = self
+            .client
+            .post(self.url(path))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{path} answered {status}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
     /// A ready daemon over `home` **with its engine room running** — the reconcile
     /// mailbox is left unclaimed, which is what tells `serve` to start the watcher and
     /// the engines. The shutdown route is disarmed unless a test asks for it.
@@ -50,12 +84,12 @@ impl Harness {
             .with_shutdown_enabled(shutdown);
         let mut daemon = Daemon::bind(config, clock).await.unwrap();
         if !room {
-            daemon.take_nudges();
+            drop(daemon.take_nudges());
         }
         let addr = daemon.local_addr().unwrap();
         let state = daemon.state().clone();
         state.boot.mark_ready();
-        tokio::spawn(async move { daemon.serve().await });
+        drop(tokio::spawn(async move { daemon.serve().await }));
         Self {
             addr,
             state,
@@ -66,37 +100,6 @@ impl Harness {
         }
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
-    }
-
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> T {
-        let response = self.client.get(self.url(path)).send().await.unwrap();
-        assert!(
-            response.status().is_success(),
-            "{path}: {}",
-            response.status()
-        );
-        match response.json::<Envelope<T>>().await.unwrap() {
-            Envelope::Ok(data) => data,
-            Envelope::Err(e) => panic!("{path} answered an error envelope: {e}"),
-        }
-    }
-
-    async fn post(&self, path: &str, body: &Value) -> Value {
-        let response = self
-            .client
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = response.text().await.unwrap();
-        assert!(status.is_success(), "{path} answered {status}: {body}");
-        serde_json::from_str(&body).unwrap()
-    }
-
     /// Open `GET /api/events` and read it as SSE.
     async fn stream(&self) -> Frames {
         let response = self
@@ -105,16 +108,24 @@ impl Harness {
             .send()
             .await
             .unwrap();
-        assert!(response.status().is_success());
+        assert!(
+            response.status().is_success(),
+            "the event stream opens: {}",
+            response.status()
+        );
         assert_eq!(
             response.headers().get("content-type").unwrap(),
             "text/event-stream",
             "the route must announce itself as a stream or no browser will read it"
         );
         Frames {
-            response,
             buffer: String::new(),
+            response,
         }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
     }
 }
 
@@ -125,23 +136,39 @@ impl Harness {
 /// so `bytes()` would wait forever, and `chunk()` needs no extra machinery to say
 /// "whatever has arrived so far".
 struct Frames {
-    response: reqwest::Response,
     buffer: String,
+    response: reqwest::Response,
 }
 
 #[derive(Debug)]
 struct Frame {
-    event: String,
     data: Value,
+    event: String,
 }
 
 impl Frames {
+    /// The same, keeping everything read along the way — for an assertion about a
+    /// *sequence* of frames rather than a single one, where the frames in between are
+    /// the thing under test and [`until`](Self::until) would discard them.
+    async fn collect_until(&mut self, what: &str, accept: impl Fn(&Frame) -> bool) -> Vec<Frame> {
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            let frame = self.next().await;
+            let done = accept(&frame);
+            seen.push(frame);
+            if done {
+                return seen;
+            }
+        }
+        panic!("never saw {what}");
+    }
+
     /// The next frame. A comment reads back whole as its `event`, with no data.
     async fn next(&mut self) -> Frame {
         loop {
-            if let Some(split) = self.buffer.find("\n\n") {
-                let raw = self.buffer[..split].to_owned();
-                self.buffer.drain(..split + 2);
+            if let Some((head, rest)) = self.buffer.split_once("\n\n") {
+                let raw = head.to_owned();
+                self.buffer = rest.to_owned();
                 let mut event = None;
                 let mut data = String::new();
                 for line in raw.lines() {
@@ -151,19 +178,19 @@ impl Frames {
                         data.push_str(payload.trim());
                     }
                 }
-                return match event {
-                    Some(event) => Frame {
-                        event,
-                        data: serde_json::from_str(&data)
-                            .unwrap_or_else(|e| panic!("frame data is JSON: {e}: {data}")),
-                    },
-                    None => Frame {
-                        event: raw,
+                return event.map_or_else(
+                    || Frame {
                         data: Value::Null,
+                        event: raw,
                     },
-                };
+                    |event| Frame {
+                        data: serde_json::from_str(&data)
+                            .unwrap_or_else(|error| panic!("frame data is JSON: {error}: {data}")),
+                        event,
+                    },
+                );
             }
-            let chunk = tokio::time::timeout(BUDGET, self.response.chunk())
+            let chunk = time::timeout(BUDGET, self.response.chunk())
                 .await
                 .expect("a frame arrives inside the budget")
                 .expect("the body reads")
@@ -178,22 +205,6 @@ impl Frames {
             let frame = self.next().await;
             if accept(&frame) {
                 return frame;
-            }
-        }
-        panic!("never saw {what}");
-    }
-
-    /// The same, keeping everything read along the way — for an assertion about a
-    /// *sequence* of frames rather than a single one, where the frames in between are
-    /// the thing under test and [`until`](Self::until) would discard them.
-    async fn collect_until(&mut self, what: &str, accept: impl Fn(&Frame) -> bool) -> Vec<Frame> {
-        let mut seen = Vec::new();
-        for _ in 0..200 {
-            let frame = self.next().await;
-            let done = accept(&frame);
-            seen.push(frame);
-            if done {
-                return seen;
             }
         }
         panic!("never saw {what}");
@@ -223,18 +234,16 @@ async fn slow_the_stream_opens_with_a_snapshot_and_follows_the_mutations() {
     let root = snapshot
         .roots
         .iter()
-        .find(|r| r.slug == testfix::SLUG)
+        .find(|row| row.slug == testfix::SLUG)
         .expect("the declared root is in the snapshot");
     assert_eq!(
         root.url,
-        grove_ops::roots::list(&home).unwrap()[0].url,
+        roots::list(&home).unwrap()[0].url,
         "the declared url travels, so a UI can name the remote"
     );
     assert_eq!(
         root.trunk,
-        grove_ops::roots::trunk_dir(&home, testfix::SLUG)
-            .display()
-            .to_string()
+        roots::trunk_dir(&home, testfix::SLUG).display().to_string()
     );
     assert_eq!(
         root.trunk_branch, "main",
@@ -243,7 +252,7 @@ async fn slow_the_stream_opens_with_a_snapshot_and_follows_the_mutations() {
     let worktree = root
         .worktrees
         .iter()
-        .find(|w| w.name == "feat")
+        .find(|tree| tree.name == "feat")
         .expect("the declared worktree travels with its root");
     assert!(worktree.declared && worktree.present);
     assert_eq!(worktree.branch, "feature/x");
@@ -262,35 +271,49 @@ async fn slow_the_stream_opens_with_a_snapshot_and_follows_the_mutations() {
     );
 
     // ── a nudge, and the convergence it announces ───────────────────────────────
-    daemon.post("/api/roots/reconcile", &json!({})).await;
-    frames
-        .until("the declared set announced", |f| {
-            f.event == "roots_changed" && f.data["roots"] == json!([testfix::SLUG])
+    assert_eq!(
+        daemon.post("/api/roots/reconcile", &json!({})).await["ok"],
+        true,
+        "the nudge is accepted"
+    );
+    let announced = frames
+        .until("the declared set announced", |frame| {
+            frame.event == "roots_changed" && frame.data["roots"] == json!([testfix::SLUG])
         })
         .await;
+    assert_eq!(announced.event, "roots_changed");
     let started = frames
-        .until("a reconcile to start", |f| f.event == "task_started")
+        .until("a reconcile to start", |frame| {
+            frame.event == "task_started"
+        })
         .await;
     assert_eq!(started.data["kind"], "reconcile");
     assert_eq!(started.data["slug"], testfix::SLUG);
     let finished = frames
-        .until("that reconcile to finish", |f| f.event == "task_finished")
+        .until("that reconcile to finish", |frame| {
+            frame.event == "task_finished"
+        })
         .await;
     assert_eq!(finished.data["outcome"], "ok");
 
     // ── a remove, through the ordinary route, seen on the stream ────────────────
     // The route nudges the watcher after itself, so an attached UI learns the root
     // is gone without polling — the evented interplay, end to end.
-    daemon
-        .post("/api/roots/remove", &json!({"slug": testfix::SLUG}))
-        .await;
-    frames
-        .until("the empty set announced", |f| {
-            f.event == "roots_changed" && f.data["roots"] == json!([])
+    assert_eq!(
+        daemon
+            .post("/api/roots/remove", &json!({"slug": testfix::SLUG}))
+            .await["ok"],
+        true,
+        "the remove is accepted"
+    );
+    let emptied = frames
+        .until("the empty set announced", |frame| {
+            frame.event == "roots_changed" && frame.data["roots"] == json!([])
         })
         .await;
-    assert!(!grove_ops::roots::root_dir(&daemon.home, testfix::SLUG).exists());
-    assert!(!grove_ops::roots::code_dir(&daemon.home, testfix::SLUG).exists());
+    assert_eq!(emptied.event, "roots_changed");
+    assert!(!roots::root_dir(&daemon.home, testfix::SLUG).exists());
+    assert!(!roots::code_dir(&daemon.home, testfix::SLUG).exists());
 
     daemon.state.shutdown.fire();
 }
@@ -325,13 +348,13 @@ async fn slow_a_sync_is_accepted_and_announced_on_the_stream() {
     );
 
     let seen = frames
-        .collect_until("the sync to finish", |f| {
-            f.event == "task_finished" && f.data["kind"] == "sync"
+        .collect_until("the sync to finish", |frame| {
+            frame.event == "task_finished" && frame.data["kind"] == "sync"
         })
         .await;
     let named = |event: &str| -> Vec<&Frame> {
         seen.iter()
-            .filter(|f| f.event == event && f.data["slug"] == testfix::SLUG)
+            .filter(|frame| frame.event == event && frame.data["slug"] == testfix::SLUG)
             .collect()
     };
 
@@ -342,7 +365,7 @@ async fn slow_a_sync_is_accepted_and_announced_on_the_stream() {
     assert!(
         named("task_started")
             .iter()
-            .any(|f| f.data["kind"] == "sync"),
+            .any(|frame| frame.data["kind"] == "sync"),
         "the sync takes the root's background slot: {seen:?}"
     );
     assert_eq!(
@@ -357,7 +380,7 @@ async fn slow_a_sync_is_accepted_and_announced_on_the_stream() {
     let root = snapshot
         .roots
         .iter()
-        .find(|r| r.slug == testfix::SLUG)
+        .find(|row| row.slug == testfix::SLUG)
         .expect("the synced root is in the snapshot");
     assert!(!root.syncing, "the sync has settled");
     assert!(
@@ -366,23 +389,13 @@ async fn slow_a_sync_is_accepted_and_announced_on_the_stream() {
         root.sync_note
     );
     assert!(
-        grove_ops::roots::trunk_dir(&home, testfix::SLUG)
+        roots::trunk_dir(&home, testfix::SLUG)
             .join("AHEAD.md")
             .exists(),
         "the trunk moved onto the fetched commit"
     );
 
     daemon.state.shutdown.fire();
-}
-
-/// Move the fixture's source repo one commit ahead of the clone taken from it, so a
-/// sync has something to fast-forward onto.
-fn commit_ahead(tmp: &TempDir) {
-    let src = tmp.path().join("src");
-    std::fs::write(src.join("AHEAD.md"), "ahead").unwrap();
-    let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-    testfix::git(&src, &[&id[..], &["add", "."]].concat());
-    testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
 }
 
 /// `GET /api/roots` answers the same shape the stream opens with — one decoder for a
@@ -425,13 +438,8 @@ async fn slow_the_roots_route_answers_the_snapshot_shape() {
 async fn the_stream_carries_the_log_ring_and_the_lines_after_it() {
     let tmp = TempDir::new().unwrap();
     let clock = Arc::new(TestClock::new());
-    let daemon = Harness::start_with(
-        tmp.path(),
-        false,
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        false,
-    )
-    .await;
+    let driven: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+    let daemon = Harness::start_with(tmp.path(), false, driven, false).await;
     daemon.state.logs.record(line("before the connection"));
 
     let mut frames = daemon.stream().await;
@@ -441,15 +449,17 @@ async fn the_stream_carries_the_log_ring_and_the_lines_after_it() {
         snapshot
             .logs
             .iter()
-            .any(|l| l.message == "before the connection"),
+            .any(|entry| entry.message == "before the connection"),
         "the ring is queryable through the snapshot"
     );
 
-    clock.advance(grove_daemon::stream::HEARTBEAT);
+    clock.advance(stream::HEARTBEAT);
     assert_eq!(frames.next().await.event, ": beat");
 
     daemon.state.logs.record(line("after the connection"));
-    let frame = frames.until("the new line", |f| f.event == "log").await;
+    let frame = frames
+        .until("the new line", |frame| frame.event == "log")
+        .await;
     assert_eq!(frame.data["message"], "after the connection");
     assert_eq!(frame.data["level"], "info");
 
@@ -465,11 +475,15 @@ async fn an_open_stream_does_not_hold_the_drain_open() {
     let mut frames = daemon.stream().await;
     assert_eq!(frames.next().await.event, "snapshot");
 
-    daemon.post("/api/daemon/shutdown", &json!({})).await;
+    assert_eq!(
+        daemon.post("/api/daemon/shutdown", &json!({})).await["ok"],
+        true,
+        "the shutdown request is accepted"
+    );
 
-    let closed = tokio::time::timeout(BUDGET, async {
-        while tokio::net::TcpStream::connect(daemon.addr).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let closed = time::timeout(BUDGET, async {
+        while net::TcpStream::connect(daemon.addr).await.is_ok() {
+            time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -483,7 +497,7 @@ async fn slow_doctor_reports_the_plumbing_checks_beside_the_share_report() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root_and_worktree(&tmp);
     // The exact invisibility v1 shipped with: the bare stands, the checkout is gone.
-    std::fs::remove_dir_all(grove_ops::roots::trunk_dir(&home, testfix::SLUG)).unwrap();
+    fs::remove_dir_all(roots::trunk_dir(&home, testfix::SLUG)).unwrap();
     let daemon = Harness::start(&home, false).await;
 
     let data: DoctorData = serde_json::from_value(
@@ -494,7 +508,7 @@ async fn slow_doctor_reports_the_plumbing_checks_beside_the_share_report() {
     let find = |kind: CheckKind| {
         data.checks
             .iter()
-            .find(|c| c.check == kind)
+            .find(|check| check.check == kind)
             .unwrap_or_else(|| panic!("no {kind:?} check in {:?}", data.checks))
     };
     assert_eq!(find(CheckKind::Manifest).status, CheckStatus::Ok);
@@ -506,7 +520,9 @@ async fn slow_doctor_reports_the_plumbing_checks_beside_the_share_report() {
         "every per-root finding names its root"
     );
     assert!(
-        data.checks.iter().all(|c| c.check != CheckKind::Root),
+        data.checks
+            .iter()
+            .all(|check| check.check != CheckKind::Root),
         "a root that answered contributes no `root` row: {:?}",
         data.checks
     );
@@ -527,7 +543,31 @@ async fn slow_doctor_reports_the_plumbing_checks_beside_the_share_report() {
 #[tokio::test]
 async fn slow_doctor_fix_migrates_a_legacy_root_and_leaves_it_ready() {
     let tmp = TempDir::new().unwrap();
-    let home = legacy_home(&tmp);
+    // a home declaring `o/r` over the layout grove laid down before the trunk was named
+    // by its branch (the bare at `.git`, the trunk checkout at `.trunk`), built by hand
+    // because a fixture produced by grove's own writers cannot regress with them
+    let home = {
+        let src = tmp.path().join("src");
+        testfix::fixture_repo(&src);
+
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        manifest::add_root(
+            &roots::manifest_path(&home),
+            testfix::SLUG,
+            src.to_str().unwrap(),
+        )
+        .unwrap();
+
+        let code = roots::code_dir(&home, testfix::SLUG);
+        fs::create_dir_all(&code).unwrap();
+        let bare = code.join(layout::LEGACY_BARE);
+        let trunk = code.join(layout::LEGACY_TRUNK);
+        let text = |path: &Path| path.to_str().expect("fixture paths are utf-8").to_owned();
+        testfix::git(&home, &["clone", "-q", "--bare", &text(&src), &text(&bare)]);
+        testfix::git(&bare, &["worktree", "add", "-q", &text(&trunk), "main"]);
+        home
+    };
     let daemon = Harness::start(&home, false).await;
 
     let degraded = until(&daemon, "the legacy root to be refused", |root| {
@@ -538,21 +578,21 @@ async fn slow_doctor_fix_migrates_a_legacy_root_and_leaves_it_ready() {
     assert!(error.contains("legacy layout"), "{error}");
     assert!(error.contains("grove doctor --fix"), "{error}");
 
-    daemon
-        .post("/api/doctor", &json!({"slug": testfix::SLUG, "fix": true}))
-        .await;
+    assert_eq!(
+        daemon
+            .post("/api/doctor", &json!({"slug": testfix::SLUG, "fix": true}))
+            .await["ok"],
+        true,
+        "the fix is accepted"
+    );
 
     let ready = until(&daemon, "the migrated root to re-derive", |root| {
         (root.status == RootStatus::Ready).then(|| root.error.clone())
     })
     .await;
     assert_eq!(ready, None, "a ready root carries no failure text");
-    assert!(grove_ops::roots::bare_dir(&home, testfix::SLUG).is_dir());
-    assert!(
-        grove_ops::roots::code_dir(&home, testfix::SLUG)
-            .join("main")
-            .is_dir()
-    );
+    assert!(roots::bare_dir(&home, testfix::SLUG).is_dir());
+    assert!(roots::code_dir(&home, testfix::SLUG).join("main").is_dir());
 }
 
 /// A clone URL can carry a token, and the snapshot is read by whatever reaches the
@@ -562,8 +602,7 @@ async fn a_rows_url_and_error_carry_no_userinfo() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let url = "https://alice:t0ken@127.0.0.1:1/o/r.git";
-    grove_ops::manifest::add_root(&grove_ops::roots::manifest_path(&home), testfix::SLUG, url)
-        .unwrap();
+    manifest::add_root(&roots::manifest_path(&home), testfix::SLUG, url).unwrap();
     let daemon = Harness::start(&home, false).await;
 
     let row = until(&daemon, "the unreachable root to degrade", |root| {
@@ -576,60 +615,30 @@ async fn a_rows_url_and_error_carry_no_userinfo() {
     assert!(!error.contains("t0ken"), "{error}");
 }
 
-/// A home declaring `o/r` over the layout grove laid down before the trunk was named
-/// by its branch: inside the code dir, the bare at `.git` and the trunk checkout at
-/// `.trunk`.
-///
-/// Built by hand rather than through `testfix`, whose fixtures build the layout that
-/// exists *now* — one produced by grove's own writers would be a fixture that cannot
-/// regress with them.
-fn legacy_home(tmp: &TempDir) -> PathBuf {
-    let src = tmp.path().join("src");
-    testfix::fixture_repo(&src);
-
-    let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    grove_ops::manifest::add_root(
-        &grove_ops::roots::manifest_path(&home),
-        testfix::SLUG,
-        src.to_str().unwrap(),
-    )
-    .unwrap();
-
-    let code = grove_ops::roots::code_dir(&home, testfix::SLUG);
-    std::fs::create_dir_all(&code).unwrap();
-    let bare = code.join(grove_ops::layout::LEGACY_BARE);
-    let trunk = code.join(grove_ops::layout::LEGACY_TRUNK);
-    let path = |p: &Path| p.to_str().expect("fixture paths are utf-8").to_owned();
-    testfix::git(&home, &["clone", "-q", "--bare", &path(&src), &path(&bare)]);
-    testfix::git(&bare, &["worktree", "add", "-q", &path(&trunk), "main"]);
-    home
-}
-
 /// Poll `GET /api/roots` for `o/r` until `probe` accepts its row, or fail the test.
 ///
 /// A poll over the snapshot rather than a wait on the stream, for the reason the
 /// engine suite polls: what is asserted here is a *settled* row, and waiting on the
 /// event that happens to carry it would couple the assertion to an event order
 /// neither the refusal nor the migration promises.
-async fn until<T>(
-    daemon: &Harness,
-    what: &str,
-    probe: impl Fn(&grove_api::routes::RootView) -> Option<T>,
-) -> T {
+#[expect(
+    clippy::future_not_send,
+    reason = "awaited inline on the test's own task, never spawned; Harness is not Sync"
+)]
+async fn until<T>(daemon: &Harness, what: &str, probe: impl Fn(&RootView) -> Option<T>) -> T {
     // One budget around the whole loop rather than a count of turns: a snapshot is a
     // full round trip, so a fixed number of them is a deadline nobody can read off
     // the page — and on the failing path, the only one that ever spends it, that is
     // what turns a regression into a several-minute test.
-    tokio::time::timeout(BUDGET, async {
+    time::timeout(BUDGET, async {
         loop {
             let snapshot: Snapshot = daemon.get("/api/roots").await;
-            if let Some(row) = snapshot.roots.iter().find(|r| r.slug == testfix::SLUG)
+            if let Some(row) = snapshot.roots.iter().find(|row| row.slug == testfix::SLUG)
                 && let Some(value) = probe(row)
             {
                 return value;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -648,34 +657,30 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root(&tmp);
     let clock = Arc::new(TestClock::new());
-    let daemon =
-        Harness::start_with(&home, false, Arc::clone(&clock) as Arc<dyn Clock>, true).await;
+    let driven: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+    let daemon = Harness::start_with(&home, false, driven, true).await;
 
     // The engine has to exist before the wedge, or the root would have no status to
     // report and the assertion below would pass for the wrong reason.
     for _ in 0..500 {
         match daemon.state.engines.get() {
             Some(engines) if !engines.slugs().await.is_empty() => break,
-            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            _ => time::sleep(Duration::from_millis(10)).await,
         }
     }
 
     // Hold the root's lane with a job that never returns. Foreground, like doctor's
     // own — a queue in front of it is what a genuinely wedged root looks like.
     let lanes = Arc::clone(&daemon.state.lanes);
-    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (release, held) = oneshot::channel::<()>();
     let holder = tokio::spawn(async move {
         lanes
-            .run(
-                testfix::SLUG,
-                grove_daemon::Priority::Foreground,
-                move || {
-                    let _ = held.blocking_recv();
-                },
-            )
+            .run(testfix::SLUG, Priority::Foreground, move || {
+                held.blocking_recv().unwrap();
+            })
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
 
     let doctor = tokio::spawn({
         let client = daemon.client.clone();
@@ -692,7 +697,7 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
                 .unwrap()
         }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     clock.advance(Duration::from_secs(31));
 
     let body: Value = serde_json::from_str(&doctor.await.unwrap()).unwrap();
@@ -705,7 +710,7 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
     let wedged = data
         .checks
         .iter()
-        .find(|c| c.check == CheckKind::Root)
+        .find(|check| check.check == CheckKind::Root)
         .unwrap_or_else(|| panic!("the wedged root is named: {:?}", data.checks));
     assert_eq!(wedged.status, CheckStatus::Unavailable);
     assert_eq!(wedged.slug.as_deref(), Some(testfix::SLUG));
@@ -717,11 +722,13 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
     assert!(
         data.checks
             .iter()
-            .any(|c| c.check == CheckKind::Manifest && c.status == CheckStatus::Ok),
+            .any(|check| check.check == CheckKind::Manifest && check.status == CheckStatus::Ok),
         "the manifest check answers off any lane, so a wedged root cannot hide it"
     );
     assert!(
-        data.statuses.iter().any(|s| s.slug == testfix::SLUG),
+        data.statuses
+            .iter()
+            .any(|status| status.slug == testfix::SLUG),
         "v1 semantics: the skipped root's engine status still travels"
     );
     assert!(
@@ -734,10 +741,10 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
     daemon.state.shutdown.fire();
 }
 
-fn line(message: &str) -> grove_api::LogLine {
-    grove_api::LogLine {
+fn line(message: &str) -> LogLine {
+    LogLine {
         at_ms: 1_577_836_800_000,
-        level: grove_api::LogLevel::Info,
+        level: LogLevel::Info,
         target: "grove_daemon::tests".into(),
         message: message.to_owned(),
         fields: Vec::new(),

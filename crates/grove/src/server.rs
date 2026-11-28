@@ -12,10 +12,12 @@
 //! the server [`Interface`]), so tests construct the struct with fakes — no env
 //! reads, no globals, parallel-safe.
 
+use std::env;
+use std::fmt;
 use std::fs;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 
 use crate::api::ApiClient;
 use crate::error::CliError;
+use crate::setup::{SERVER, bootout, gui};
 // Custody's budgets live with every other budget the CLI spends — see
 // [`crate::timeouts`] for why they are one module rather than literals at the sites
 // that spend them.
@@ -47,7 +50,7 @@ enum Interface {
     Http,
     #[cfg_attr(
         not(test),
-        allow(
+        expect(
             dead_code,
             reason = "constructed only in tests; production always speaks Http"
         )
@@ -60,11 +63,11 @@ enum Interface {
 /// daemon still running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PidState {
-    /// No such process (`ESRCH`) — the pid file is stale.
-    Dead,
     /// Alive and ours to inspect; carries its start-time identity token (`None`
     /// when the platform probe is unavailable — then only liveness is known).
     Alive(Option<u64>),
+    /// No such process (`ESRCH`) — the pid file is stale.
+    Dead,
     /// Alive but owned by another user (`EPERM`): running, not inspectable. The
     /// pid file must NOT be cleared — a live process still holds the port.
     Foreign,
@@ -78,90 +81,202 @@ type PidProbe = fn(Pid) -> PidState;
 
 /// Controls the local grove daemon: start, stop, restart.
 pub struct ServerControl {
-    home: PathBuf,
-    bind: SocketAddr,
-    server_program: fn() -> PathBuf,
-    server_args: Vec<String>,
-    interface: Interface,
-    ready_timeout: Duration,
-    stop_grace: Duration,
-    kill_timeout: Duration,
-    pid_probe: PidProbe,
-    clock: Arc<dyn Clock>,
     /// The server agent's launchd target (`gui/<uid>/dev.gigantic.grove`); `None` in
     /// tests, so none can reach the operator's own agent.
     agent: Option<String>,
+    bind: SocketAddr,
+    clock: Arc<dyn Clock>,
+    home: PathBuf,
+    interface: Interface,
+    kill_timeout: Duration,
+    pid_probe: PidProbe,
+    ready_timeout: Duration,
+    server_args: Vec<String>,
+    server_program: fn() -> PathBuf,
+    stop_grace: Duration,
+}
+
+impl fmt::Debug for ServerControl {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerControl")
+            .field("agent", &self.agent)
+            .field("bind", &self.bind)
+            .field("home", &self.home)
+            .field("interface", &self.interface)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ServerControl {
+    /// An `ApiClient` bound to this server's address with the probe budget — the
+    /// one place the readiness/identity HTTP policy (timeout, proxy) is set.
+    fn api_client(&self) -> ApiClient {
+        ApiClient::at(self.bind, PROBE_TIMEOUT).for_home(&self.home)
+    }
+
+    /// Block until `pid` is gone or `timeout` elapses. Returns `true` if it exited.
+    fn await_exit(&self, pid: Pid, timeout: Duration) -> bool {
+        self.poll_until(timeout, || self.has_exited(pid))
+    }
+
+    /// Block until the bind port stops accepting connections or `timeout` elapses.
+    /// Returns `true` once the port is closed (the pid-less drain finished).
+    fn await_port_closed(&self, timeout: Duration) -> bool {
+        self.poll_until(timeout, || !self.port_open())
+    }
+
+    /// Poll until *our* child reports ready, or the timeout elapses. Readiness
+    /// means the spawned `child` is still alive AND health answers 2xx: a child
+    /// that dies on spawn (e.g. `EADDRINUSE` because another server already holds
+    /// the bind) must not read as success off that other server's 200. The child
+    /// is checked first each round so a foreign 200 can't win a race against the
+    /// death we're about to observe.
+    // ※ cli-health-poll
+    fn await_ready(&self, child: Pid) -> Result<(), CliError> {
+        let deadline = self.clock.deadline(self.ready_timeout);
+        loop {
+            if self.has_exited(child) {
+                fs::remove_file(self.pid_path()).unwrap_or_default();
+                return Err(CliError::Daemon(format!(
+                    "grove server process exited immediately; check logs at {} \
+                     (another process may already be bound at {})",
+                    self.log_path().display(),
+                    self.bind
+                )));
+            }
+            if self.is_ready() {
+                return Ok(());
+            }
+            if deadline.expired(&*self.clock) {
+                return Err(CliError::Daemon(format!(
+                    "server did not become ready at {} within {:?}; check logs at {}",
+                    self.bind,
+                    self.ready_timeout,
+                    self.log_path().display()
+                )));
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Re-verify identity, then signal `pid` and wait up to `timeout` for it to
+    /// exit. Returns whether the daemon is gone. A pid that was recycled inside
+    /// the grace window (Alive under a start time that no longer matches the one
+    /// we recorded) is NOT ours — report it gone WITHOUT signalling the stranger.
+    fn escalate(
+        &self,
+        pid: Pid,
+        recorded_start: Option<u64>,
+        sig: Signal,
+        timeout: Duration,
+    ) -> bool {
+        if self.pid_recycled(pid, recorded_start) {
+            return true; // our server already exited; an unrelated process holds the pid
+        }
+        signal::kill(pid, sig).unwrap_or_default();
+        self.await_exit(pid, timeout)
+    }
+
     /// Resolve from the environment: `GROVE_HOME` (→ `~/.grove`) and `GROVE_BIND`
     /// (→ `127.0.0.1:7777`). An unparseable `GROVE_BIND` is a loud error, never a
     /// silent default — otherwise `on`/`off` would target one address while the API
     /// client talks to another.
+    #[inline]
     pub fn from_env() -> Result<Self, CliError> {
         let home = grove_ops::home();
-        let bind = resolve_bind(std::env::var("GROVE_BIND").ok())?;
+        let bind = resolve_bind(env::var("GROVE_BIND").ok())?;
         Ok(Self {
-            home,
+            agent: Some(format!("{}/{}", gui(), SERVER)),
             bind,
-            server_program: || std::env::current_exe().unwrap_or_default(),
-            server_args: vec!["serve".to_string()],
+            clock: Arc::new(SystemClock),
+            home,
             interface: Interface::Http,
-            ready_timeout: READY_TIMEOUT,
-            stop_grace: STOP_GRACE,
             kill_timeout: KILL_TIMEOUT,
             pid_probe: probe_pid,
-            clock: Arc::new(SystemClock),
-            agent: Some(format!("{}/{}", crate::setup::gui(), crate::setup::SERVER)),
+            ready_timeout: READY_TIMEOUT,
+            server_args: vec!["serve".to_owned()],
+            server_program: || env::current_exe().unwrap_or_default(),
+            stop_grace: STOP_GRACE,
         })
     }
 
-    /// Start the daemon. Errors with [`CliError::Conflict`] if already running.
-    pub fn on(&self) -> Result<(), CliError> {
-        fs::create_dir_all(&self.home)
-            .map_err(|e| CliError::Daemon(format!("create {}: {e}", self.home.display())))?;
+    /// Whether `pid` is gone. Reaps first: a fake child under the test process
+    /// becomes a zombie on kill and would otherwise answer `kill(0)` alive
+    /// forever; `waitpid(WNOHANG)` reaps it and reports exit. Production's daemon
+    /// is reparented to init (`waitpid` → `ECHILD`), so we fall back to the pid
+    /// probe there.
+    fn has_exited(&self, pid: Pid) -> bool {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => false,
+            Ok(_) => true, // exited/signaled — reaped, gone
+            Err(_) => matches!((self.pid_probe)(pid), PidState::Dead),
+        }
+    }
 
-        // Resolve the launcher before locking, so a missing binary errors cheaply.
-        let cmd = self.server_command()?;
+    /// Whether the listener on the bind port is a grove server: `/api/health`
+    /// answers the grove envelope (a JSON object carrying `ok`) at ANY status —
+    /// a draining server 503s but still speaks it. Gates the pid-less drain so
+    /// `off` never POSTs a shutdown at, or waits on, an unrelated service that
+    /// happens to hold the bind. `Tcp` (tests) has no body to inspect, so it
+    /// conservatively reads as grove.
+    fn identifies_as_grove(&self) -> bool {
+        if self.interface != Interface::Http {
+            return true;
+        }
+        self.api_client().speaks_grove()
+    }
 
-        // Serialize the liveness-check → spawn → pid-write under an exclusive
-        // lock, so two concurrent `grove on` can't both start a daemon. Released
-        // before the readiness wait (a second `on` then sees the live pid).
-        let child = {
-            let _lock = self.lock_start()?;
-            if let Some(pid) = self.running_pid() {
-                return Err(CliError::Conflict(format!(
-                    "server already running (pid {pid}) at {}",
-                    self.url()
-                )));
-            }
-            // No pid file, but the bind is already held (a supervisor-managed
-            // grove, or another service): a spawn is doomed to EADDRINUSE — and
-            // worse, the squatter's 200 could answer OUR readiness poll during
-            // the child's boot window. Refuse up front instead. Http-only: under
-            // the `Tcp` test seam the pre-bound listener IS the fake readiness.
-            if self.interface == Interface::Http && self.port_open() {
-                return Err(CliError::Conflict(format!(
-                    "something is already listening at {} (no pid file — a \
-                     supervisor-managed grove server or another service); \
-                     refusing to start a second server",
-                    self.url()
-                )));
-            }
-            match self.launch(cmd) {
-                Ok(child) => child,
-                Err(e) => {
-                    let _ = fs::remove_file(self.pid_path());
-                    return Err(e);
-                }
-            }
+    /// One readiness probe. `Http` means a real grove daemon — `GET /api/health`
+    /// must return 2xx (the boot state is `ready`), so we never report ready on a
+    /// merely-open socket. `Tcp` (tests) just checks the port accepts a connection.
+    fn is_ready(&self) -> bool {
+        match self.interface {
+            Interface::Http => self.api_client().health_ok(),
+            Interface::Tcp => TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok(),
+        }
+    }
+
+    /// Launch the detached child and record its real pid. Returns the child pid so
+    /// [`on`](Self::on) can gate readiness on our own child staying alive. The caller
+    /// holds the start lock and clears the pid file on error. No stdio: the daemon
+    /// writes its own log.
+    fn launch(&self, mut cmd: Command) -> Result<Pid, CliError> {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0) // detach from the CLI's process group
+            .spawn()
+            .map_err(|error| CliError::Daemon(format!("spawn server: {error}")))?;
+
+        // Record pid + start-time identity so a later recycled pid reads as stale.
+        // `<pid>\nv2:<start>\n`; a bare `<pid>` (no probe) stays liveness-only.
+        // The `v2:` prefix versions the token DERIVATION: a reader that finds a
+        // token in another format (a pre-v2 file, or a future v3) must treat the
+        // identity as unverifiable — liveness-only — never as stale, or a
+        // derivation change would delete a live server's pid file at upgrade.
+        let pid = Pid::from_raw(child.id().cast_signed());
+        let contents = match (self.pid_probe)(pid) {
+            PidState::Alive(Some(start)) => format!("{}\nv2:{start}\n", child.id()),
+            PidState::Alive(None) | PidState::Dead | PidState::Foreign => child.id().to_string(),
         };
+        fs::write(self.pid_path(), contents)
+            .map_err(|error| CliError::Daemon(format!("write pid: {error}")))?;
+        Ok(pid)
+    }
 
-        // A readiness timeout leaves the (running) child + pid in place so the
-        // operator can inspect logs / `grove off` it.
-        self.await_ready(child)?;
-        println!("grove server listening at {}", self.url());
-        Ok(())
+    /// The server agent's target when launchd has it loaded for THIS home: the CLI may
+    /// be pointed at another `GROVE_HOME` than the agent serves, and must not stop it.
+    fn launchd(&self) -> Option<&str> {
+        let target = self.agent.as_deref()?;
+        let out = Command::new("launchctl")
+            .args(["print", target])
+            .output()
+            .ok()?;
+        let home = format!("GROVE_HOME => {}\n", self.home.display());
+        (out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&home))
+            .then_some(target)
     }
 
     /// Acquire an exclusive advisory lock for the start critical section. Held
@@ -181,49 +296,28 @@ impl ServerControl {
             OFlags::CLOEXEC | OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
         )
-        .map_err(|e| CliError::Daemon(format!("open start lock: {e}")))?;
+        .map_err(|error| CliError::Daemon(format!("open start lock: {error}")))?;
         flock(&lock, FlockOperation::LockExclusive)
-            .map_err(|e| CliError::Daemon(format!("acquire start lock: {e}")))?;
+            .map_err(|error| CliError::Daemon(format!("acquire start lock: {error}")))?;
         Ok(lock)
     }
 
-    /// Launch the detached child and record its real pid. Returns the child pid so
-    /// [`on`](Self::on) can gate readiness on our own child staying alive. The caller
-    /// holds the start lock and clears the pid file on error. No stdio: the daemon
-    /// writes its own log.
-    fn launch(&self, mut cmd: Command) -> Result<Pid, CliError> {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0); // detach from the CLI's process group
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| CliError::Daemon(format!("spawn server: {e}")))?;
-
-        // Record pid + start-time identity so a later recycled pid reads as stale.
-        // `<pid>\nv2:<start>\n`; a bare `<pid>` (no probe) stays liveness-only.
-        // The `v2:` prefix versions the token DERIVATION: a reader that finds a
-        // token in another format (a pre-v2 file, or a future v3) must treat the
-        // identity as unverifiable — liveness-only — never as stale, or a
-        // derivation change would delete a live server's pid file at upgrade.
-        let pid = Pid::from_raw(child.id().cast_signed());
-        let contents = match (self.pid_probe)(pid) {
-            PidState::Alive(Some(start)) => format!("{}\nv2:{start}\n", child.id()),
-            _ => child.id().to_string(),
-        };
-        fs::write(self.pid_path(), contents)
-            .map_err(|e| CliError::Daemon(format!("write pid: {e}")))?;
-        Ok(pid)
+    fn log_path(&self) -> PathBuf {
+        self.home.join("serve.log")
     }
 
     /// Stop the daemon. First ask it to drain and stop itself over the API; if it
     /// hasn't exited within the grace period, escalate to SIGTERM, then SIGKILL.
     /// A daemon with no pid file — one managed by an external supervisor (served
     /// mode) — is drained over the API instead (see [`off_pidless`](Self::off_pidless)).
+    #[inline]
     pub fn off(&self) -> Result<(), CliError> {
         if let Some(target) = self.launchd() {
-            launchctl(crate::setup::bootout(target), "bootout", target)?;
+            if !bootout(target) {
+                return Err(CliError::Daemon(format!(
+                    "launchctl bootout {target} failed"
+                )));
+            }
             println!("grove server stopped (booted out {target}; `grove setup` loads it again)");
             return Ok(());
         }
@@ -258,7 +352,7 @@ impl ServerControl {
             )));
         }
 
-        let _ = fs::remove_file(self.pid_path());
+        fs::remove_file(self.pid_path()).unwrap_or_default();
         if drained {
             println!("grove server stopped");
         } else {
@@ -287,7 +381,9 @@ impl ServerControl {
             );
             return Ok(());
         }
-        if self.request_shutdown() && self.await_port_closed(self.stop_grace + self.kill_timeout) {
+        if self.request_shutdown()
+            && self.await_port_closed(self.stop_grace.saturating_add(self.kill_timeout))
+        {
             println!("grove server stopped");
             return Ok(());
         }
@@ -299,35 +395,58 @@ impl ServerControl {
         )))
     }
 
-    /// Whether the listener on the bind port is a grove server: `/api/health`
-    /// answers the grove envelope (a JSON object carrying `ok`) at ANY status —
-    /// a draining server 503s but still speaks it. Gates the pid-less drain so
-    /// `off` never POSTs a shutdown at, or waits on, an unrelated service that
-    /// happens to hold the bind. `Tcp` (tests) has no body to inspect, so it
-    /// conservatively reads as grove.
-    fn identifies_as_grove(&self) -> bool {
-        if self.interface != Interface::Http {
-            return true;
-        }
-        self.api_client().speaks_grove()
+    /// Start the daemon. Errors with [`CliError::Conflict`] if already running.
+    #[inline]
+    pub fn on(&self) -> Result<(), CliError> {
+        fs::create_dir_all(&self.home).map_err(|error| {
+            CliError::Daemon(format!("create {}: {error}", self.home.display()))
+        })?;
+
+        // Resolve the launcher before locking, so a missing binary errors cheaply.
+        let cmd = self.server_command()?;
+
+        // Serialize the liveness-check → spawn → pid-write under an exclusive
+        // lock, so two concurrent `grove on` can't both start a daemon. Released
+        // before the readiness wait (a second `on` then sees the live pid).
+        let child = {
+            let _lock = self.lock_start()?;
+            if let Some(pid) = self.running_pid() {
+                return Err(CliError::Conflict(format!(
+                    "server already running (pid {pid}) at {}",
+                    self.url()
+                )));
+            }
+            // No pid file, but the bind is already held (a supervisor-managed
+            // grove, or another service): a spawn is doomed to EADDRINUSE — and
+            // worse, the squatter's 200 could answer OUR readiness poll during
+            // the child's boot window. Refuse up front instead. Http-only: under
+            // the `Tcp` test seam the pre-bound listener IS the fake readiness.
+            if self.interface == Interface::Http && self.port_open() {
+                return Err(CliError::Conflict(format!(
+                    "something is already listening at {} (no pid file — a \
+                     supervisor-managed grove server or another service); \
+                     refusing to start a second server",
+                    self.url()
+                )));
+            }
+            match self.launch(cmd) {
+                Ok(child) => child,
+                Err(error) => {
+                    fs::remove_file(self.pid_path()).unwrap_or_default();
+                    return Err(error);
+                }
+            }
+        };
+
+        // A readiness timeout leaves the (running) child + pid in place so the
+        // operator can inspect logs / `grove off` it.
+        self.await_ready(child)?;
+        println!("grove server listening at {}", self.url());
+        Ok(())
     }
 
-    /// Re-verify identity, then signal `pid` and wait up to `timeout` for it to
-    /// exit. Returns whether the daemon is gone. A pid that was recycled inside
-    /// the grace window (Alive under a start time that no longer matches the one
-    /// we recorded) is NOT ours — report it gone WITHOUT signalling the stranger.
-    fn escalate(
-        &self,
-        pid: Pid,
-        recorded_start: Option<u64>,
-        sig: Signal,
-        timeout: Duration,
-    ) -> bool {
-        if self.pid_recycled(pid, recorded_start) {
-            return true; // our server already exited; an unrelated process holds the pid
-        }
-        let _ = signal::kill(pid, sig);
-        self.await_exit(pid, timeout)
+    fn pid_path(&self) -> PathBuf {
+        self.home.join("grove.pid")
     }
 
     /// Whether the recorded server pid is no longer ours: gone (`Dead`), or Alive
@@ -337,213 +456,15 @@ impl ServerControl {
     fn pid_recycled(&self, pid: Pid, recorded_start: Option<u64>) -> bool {
         match (self.pid_probe)(pid) {
             PidState::Dead => {
-                let _ = fs::remove_file(self.pid_path());
+                fs::remove_file(self.pid_path()).unwrap_or_default();
                 true
             }
             PidState::Alive(Some(cur)) if recorded_start.is_some_and(|rec| rec != cur) => {
-                let _ = fs::remove_file(self.pid_path());
+                fs::remove_file(self.pid_path()).unwrap_or_default();
                 true
             }
             PidState::Alive(_) | PidState::Foreign => false,
         }
-    }
-
-    /// Whether the bind port currently accepts a TCP connection — a pid-less
-    /// liveness probe (is a server there at all?) and the drain-complete signal
-    /// (has it stopped accepting?).
-    fn port_open(&self) -> bool {
-        TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok()
-    }
-
-    /// Block until the bind port stops accepting connections or `timeout` elapses.
-    /// Returns `true` once the port is closed (the pid-less drain finished).
-    fn await_port_closed(&self, timeout: Duration) -> bool {
-        self.poll_until(timeout, || !self.port_open())
-    }
-
-    /// Ask the daemon to drain and stop itself. Returns `true` only when the
-    /// shutdown request was accepted (so the caller can wait for a clean exit);
-    /// `Tcp` interface (tests) and any transport error fall straight through to
-    /// signalling.
-    fn request_shutdown(&self) -> bool {
-        self.interface == Interface::Http && self.api_client().request_shutdown()
-    }
-
-    /// Restart the daemon: stop (awaiting full exit) then start — or, for the server
-    /// agent, hotswap's kick (one `kickstart -k`, or a reload from its plist under a managed
-    /// launch constraint, which a kickstart after a binary change trips), whose SIGTERM
-    /// drains before launchd starts it again.
-    pub fn reboot(&self) -> Result<(), CliError> {
-        if let Some(target) = self.launchd() {
-            let out = Command::new("sh")
-                .args([
-                    "-c",
-                    hotswap::KICK,
-                    crate::setup::SERVER,
-                    &crate::setup::gui(),
-                ])
-                .output()
-                .map_err(|e| CliError::Daemon(format!("kick {target}: {e}")))?;
-            if !out.status.success() {
-                // a failed reload leaves the agent booted out: say why, and how to load it
-                let said = String::from_utf8_lossy(&out.stdout);
-                return Err(CliError::Daemon(format!(
-                    "kick {target} failed: {}; `grove setup` loads it again",
-                    said.trim()
-                )));
-            }
-            println!("grove server restarting under launchd ({target})");
-            return Ok(());
-        }
-        self.off()?;
-        self.on()
-    }
-
-    /// The server agent's target when launchd has it loaded for THIS home: the CLI may
-    /// be pointed at another `GROVE_HOME` than the agent serves, and must not stop it.
-    fn launchd(&self) -> Option<&str> {
-        let target = self.agent.as_deref()?;
-        let out = Command::new("launchctl")
-            .args(["print", target])
-            .output()
-            .ok()?;
-        let home = format!("GROVE_HOME => {}\n", self.home.display());
-        (out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&home))
-            .then_some(target)
-    }
-
-    /// The live server PID, if the PID file names a running process *with the
-    /// recorded identity*. Clears the file when the pid is gone (`ESRCH`) or has
-    /// been recycled (start-time mismatch); a live-but-foreign pid (`EPERM`) is
-    /// reported running and its file preserved.
-    #[must_use]
-    pub fn running_pid(&self) -> Option<Pid> {
-        self.running_server().map(|(pid, _)| pid)
-    }
-
-    /// Resolve the running server as `(pid, recorded_start)` — the pid plus its
-    /// recorded `v2:` start-time identity token (`None` for a legacy/absent/foreign
-    /// token). Same staleness handling as [`running_pid`](Self::running_pid); `off`
-    /// carries the recorded start so each escalation signal can re-verify identity.
-    fn running_server(&self) -> Option<(Pid, Option<u64>)> {
-        let raw = fs::read_to_string(self.pid_path()).ok()?;
-        let mut lines = raw.lines();
-        let pid = Pid::from_raw(lines.next()?.trim().parse::<i32>().ok()?);
-        // Only a `v2:` token participates in the identity comparison. Any other
-        // shape (absent, pre-v2 legacy, future format) leaves `recorded_start`
-        // None ⇒ liveness-only below — a live process is never read as stale
-        // because the token DERIVATION changed underneath it.
-        let recorded_start = lines
-            .next()
-            .and_then(|l| l.trim().strip_prefix("v2:"))
-            .and_then(|t| t.parse::<u64>().ok());
-
-        match (self.pid_probe)(pid) {
-            PidState::Dead => {
-                let _ = fs::remove_file(self.pid_path());
-                None
-            }
-            // Alive but not ours to inspect — never clear a file a live process holds.
-            PidState::Foreign => Some((pid, recorded_start)),
-            PidState::Alive(current_start) => {
-                // A recorded identity that no longer matches ⇒ the pid was recycled.
-                match (recorded_start, current_start) {
-                    (Some(rec), Some(cur)) if rec != cur => {
-                        let _ = fs::remove_file(self.pid_path());
-                        None
-                    }
-                    _ => Some((pid, recorded_start)),
-                }
-            }
-        }
-    }
-
-    fn pid_path(&self) -> PathBuf {
-        self.home.join("grove.pid")
-    }
-
-    fn log_path(&self) -> PathBuf {
-        self.home.join("serve.log")
-    }
-
-    fn url(&self) -> String {
-        format!("http://{}", self.bind)
-    }
-
-    /// An `ApiClient` bound to this server's address with the probe budget — the
-    /// one place the readiness/identity HTTP policy (timeout, proxy) is set.
-    fn api_client(&self) -> ApiClient {
-        ApiClient::at(self.bind, PROBE_TIMEOUT).for_home(&self.home)
-    }
-
-    /// The command that launches the daemon. Seam: the program/args are fields, so
-    /// tests inject a fake. Production runs `<this binary> serve`.
-    fn server_command(&self) -> Result<Command, CliError> {
-        let program = (self.server_program)();
-        if !program.exists() {
-            return Err(CliError::Daemon(format!(
-                "no grove binary to launch at {}",
-                program.display()
-            )));
-        }
-        let mut cmd = Command::new(&program);
-        cmd.args(&self.server_args);
-        // Hand the child the RESOLVED bind and home this CLI decided on. The CLI
-        // accepts a hostname (`localhost:7777`, resolved above) but the daemon binds
-        // only literal IPs, and a child that inherited a *different* `GROVE_HOME`
-        // would realize a different manifest than the one the operator is looking at.
-        cmd.env("GROVE_BIND", self.bind.to_string());
-        cmd.env("GROVE_HOME", &self.home);
-        Ok(cmd)
-    }
-
-    /// Poll until *our* child reports ready, or the timeout elapses. Readiness
-    /// means the spawned `child` is still alive AND health answers 2xx: a child
-    /// that dies on spawn (e.g. `EADDRINUSE` because another server already holds
-    /// the bind) must not read as success off that other server's 200. The child
-    /// is checked first each round so a foreign 200 can't win a race against the
-    /// death we're about to observe.
-    // ※ cli-health-poll
-    fn await_ready(&self, child: Pid) -> Result<(), CliError> {
-        let deadline = self.clock.deadline(self.ready_timeout);
-        loop {
-            if self.has_exited(child) {
-                let _ = fs::remove_file(self.pid_path());
-                return Err(CliError::Daemon(format!(
-                    "grove server process exited immediately; check logs at {} \
-                     (another process may already be bound at {})",
-                    self.log_path().display(),
-                    self.bind
-                )));
-            }
-            if self.is_ready() {
-                return Ok(());
-            }
-            if deadline.expired(&*self.clock) {
-                return Err(CliError::Daemon(format!(
-                    "server did not become ready at {} within {:?}; check logs at {}",
-                    self.bind,
-                    self.ready_timeout,
-                    self.log_path().display()
-                )));
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-    }
-
-    /// One readiness probe. `Http` means a real grove daemon — `GET /api/health`
-    /// must return 2xx (the boot state is `ready`), so we never report ready on a
-    /// merely-open socket. `Tcp` (tests) just checks the port accepts a connection.
-    fn is_ready(&self) -> bool {
-        match self.interface {
-            Interface::Http => self.api_client().health_ok(),
-            Interface::Tcp => TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok(),
-        }
-    }
-
-    /// Block until `pid` is gone or `timeout` elapses. Returns `true` if it exited.
-    fn await_exit(&self, pid: Pid, timeout: Duration) -> bool {
-        self.poll_until(timeout, || self.has_exited(pid))
     }
 
     /// The shared shape of every wait in this file: poll `done` until it holds or
@@ -563,24 +484,119 @@ impl ServerControl {
         }
     }
 
-    /// Whether `pid` is gone. Reaps first: a fake child under the test process
-    /// becomes a zombie on kill and would otherwise answer `kill(0)` alive
-    /// forever; `waitpid(WNOHANG)` reaps it and reports exit. Production's daemon
-    /// is reparented to init (`waitpid` → `ECHILD`), so we fall back to the pid
-    /// probe there.
-    fn has_exited(&self, pid: Pid) -> bool {
-        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) => false,
-            Ok(_) => true, // exited/signaled — reaped, gone
-            Err(_) => matches!((self.pid_probe)(pid), PidState::Dead),
+    /// Whether the bind port currently accepts a TCP connection — a pid-less
+    /// liveness probe (is a server there at all?) and the drain-complete signal
+    /// (has it stopped accepting?).
+    fn port_open(&self) -> bool {
+        TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok()
+    }
+
+    /// Restart the daemon: stop (awaiting full exit) then start — or, for the server
+    /// agent, hotswap's kick (one `kickstart -k`, or a reload from its plist under a managed
+    /// launch constraint, which a kickstart after a binary change trips), whose SIGTERM
+    /// drains before launchd starts it again.
+    #[inline]
+    pub fn reboot(&self) -> Result<(), CliError> {
+        if let Some(target) = self.launchd() {
+            let out = Command::new("sh")
+                .args(["-c", hotswap::KICK, SERVER, &gui()])
+                .output()
+                .map_err(|error| CliError::Daemon(format!("kick {target}: {error}")))?;
+            if !out.status.success() {
+                // a failed reload leaves the agent booted out: say why, and how to load it
+                let said = String::from_utf8_lossy(&out.stdout);
+                return Err(CliError::Daemon(format!(
+                    "kick {target} failed: {}; `grove setup` loads it again",
+                    said.trim()
+                )));
+            }
+            println!("grove server restarting under launchd ({target})");
+            return Ok(());
+        }
+        self.off()?;
+        self.on()
+    }
+
+    /// Ask the daemon to drain and stop itself. Returns `true` only when the
+    /// shutdown request was accepted (so the caller can wait for a clean exit);
+    /// `Tcp` interface (tests) and any transport error fall straight through to
+    /// signalling.
+    fn request_shutdown(&self) -> bool {
+        self.interface == Interface::Http && self.api_client().request_shutdown()
+    }
+
+    /// The live server PID, if the PID file names a running process *with the
+    /// recorded identity*. Clears the file when the pid is gone (`ESRCH`) or has
+    /// been recycled (start-time mismatch); a live-but-foreign pid (`EPERM`) is
+    /// reported running and its file preserved.
+    #[inline]
+    #[must_use]
+    pub fn running_pid(&self) -> Option<Pid> {
+        self.running_server().map(|(pid, _)| pid)
+    }
+
+    /// Resolve the running server as `(pid, recorded_start)` — the pid plus its
+    /// recorded `v2:` start-time identity token (`None` for a legacy/absent/foreign
+    /// token). Same staleness handling as [`running_pid`](Self::running_pid); `off`
+    /// carries the recorded start so each escalation signal can re-verify identity.
+    fn running_server(&self) -> Option<(Pid, Option<u64>)> {
+        let raw = fs::read_to_string(self.pid_path()).ok()?;
+        let mut lines = raw.lines();
+        let pid = Pid::from_raw(lines.next()?.trim().parse::<i32>().ok()?);
+        // Only a `v2:` token participates in the identity comparison. Any other
+        // shape (absent, pre-v2 legacy, future format) leaves `recorded_start`
+        // None ⇒ liveness-only below — a live process is never read as stale
+        // because the token DERIVATION changed underneath it.
+        let recorded_start = lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix("v2:"))
+            .and_then(|token| token.parse::<u64>().ok());
+
+        match (self.pid_probe)(pid) {
+            PidState::Dead => {
+                fs::remove_file(self.pid_path()).unwrap_or_default();
+                None
+            }
+            // Alive but not ours to inspect — never clear a file a live process holds.
+            PidState::Foreign => Some((pid, recorded_start)),
+            PidState::Alive(current_start) => {
+                // A recorded identity that no longer matches ⇒ the pid was recycled.
+                match (recorded_start, current_start) {
+                    (Some(rec), Some(cur)) if rec != cur => {
+                        fs::remove_file(self.pid_path()).unwrap_or_default();
+                        None
+                    }
+                    _ => Some((pid, recorded_start)),
+                }
+            }
         }
     }
-}
 
-/// A launchctl step's outcome, its failure a daemon error naming the step.
-fn launchctl(ok: bool, step: &str, target: &str) -> Result<(), CliError> {
-    ok.then_some(())
-        .ok_or_else(|| CliError::Daemon(format!("launchctl {step} {target} failed")))
+    /// The command that launches the daemon. Seam: the program/args are fields, so
+    /// tests inject a fake. Production runs `<this binary> serve`.
+    fn server_command(&self) -> Result<Command, CliError> {
+        let program = (self.server_program)();
+        if !program.exists() {
+            return Err(CliError::Daemon(format!(
+                "no grove binary to launch at {}",
+                program.display()
+            )));
+        }
+        let mut cmd = Command::new(&program);
+        // Hand the child the RESOLVED bind and home this CLI decided on. The CLI
+        // accepts a hostname (`localhost:7777`, resolved above) but the daemon binds
+        // only literal IPs, and a child that inherited a *different* `GROVE_HOME`
+        // would realize a different manifest than the one the operator is looking at.
+        let _: &mut Command = cmd
+            .args(&self.server_args)
+            .env("GROVE_BIND", self.bind.to_string())
+            .env("GROVE_HOME", &self.home);
+        Ok(cmd)
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.bind)
+    }
 }
 
 /// Resolve `GROVE_BIND` to a socket address. A literal `host:port` parses
@@ -592,7 +608,7 @@ fn launchctl(ok: bool, step: &str, target: &str) -> Result<(), CliError> {
 /// Note the asymmetry with the daemon's own [`grove_daemon::parse_bind`], which
 /// refuses a hostname outright: the daemon decides what to *expose* and must not
 /// let a resolver choose that; the CLI only has to reach whatever is listening.
-pub(crate) fn resolve_bind(raw: Option<String>) -> Result<SocketAddr, CliError> {
+pub fn resolve_bind(raw: Option<String>) -> Result<SocketAddr, CliError> {
     let Some(raw) = raw else {
         return Ok(grove_daemon::DEFAULT_BIND);
     };
@@ -601,7 +617,7 @@ pub(crate) fn resolve_bind(raw: Option<String>) -> Result<SocketAddr, CliError> 
     }
     raw.to_socket_addrs()
         .ok()
-        .and_then(|mut it| it.next())
+        .and_then(|mut addrs| addrs.next())
         .ok_or_else(|| {
             CliError::Daemon(format!(
                 "GROVE_BIND {raw:?} is not a valid socket address or resolvable host:port"
@@ -612,6 +628,13 @@ pub(crate) fn resolve_bind(raw: Option<String>) -> Result<SocketAddr, CliError> 
 /// Probe a pid's liveness + identity (see [`PidState`]). `EPERM` means a live
 /// process owned by another user — reported `Foreign`, never `Dead`, so its pid
 /// file is preserved. Any other `kill` error is treated as gone.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the production pid probe, installed once as a fn-pointer seam; the tests give it more callers"
+    )
+)]
 fn probe_pid(pid: Pid) -> PidState {
     match signal::kill(pid, None) {
         Ok(()) => PidState::Alive(process_start_time(pid)),
@@ -624,6 +647,13 @@ fn probe_pid(pid: Pid) -> PidState {
 /// process, distinct across a recycled pid. `None` when the platform probe is
 /// unavailable, in which case identity can't be verified (liveness only).
 #[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`probe_pid`'s one identity read; the tests give it its second caller"
+    )
+)]
 fn process_start_time(pid: Pid) -> Option<u64> {
     // /proc/<pid>/stat field 22 (starttime), in clock ticks since boot. `comm`
     // (field 2) may contain spaces and ')', so split after the final ')'.
@@ -641,23 +671,39 @@ fn process_start_time(pid: Pid) -> Option<u64> {
 /// documented as unstable across Rust releases (a rustc bump would read every
 /// live server as recycled). FNV-1a is fixed by its constants.
 #[cfg(target_os = "macos")]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`probe_pid`'s one identity read; the tests give it its second caller"
+    )
+)]
 fn process_start_time(pid: Pid) -> Option<u64> {
     let out = ps_start_command(pid).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let s = s.trim();
-    (!s.is_empty()).then(|| fnv1a_64(s.as_bytes()))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.trim();
+    // FNV-1a, 64-bit: build-stable by construction (offset basis and prime are the spec);
+    // not for security, only a cheap deterministic fingerprint of `lstart`
+    (!text.is_empty()).then(|| {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    })
 }
 
-/// FNV-1a, 64-bit — build-stable by construction (offset basis + prime are the
-/// spec). Not for security; only a cheap, deterministic fingerprint of `lstart`.
-#[cfg(target_os = "macos")]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
-        (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`probe_pid`'s one identity read; the tests give it its second caller"
+    )
+)]
+fn process_start_time(_pid: Pid) -> Option<u64> {
+    None
 }
 
 /// The `ps` invocation behind [`process_start_time`], with `LC_ALL`/`TZ` pinned.
@@ -669,33 +715,42 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// its pid file would be wrongly deleted. Forcing a canonical `C`/`UTC` on both
 /// writer and reader makes the string deterministic.
 #[cfg(target_os = "macos")]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`process_start_time`'s one `ps` call; the tests give it its second caller"
+    )
+)]
 fn ps_start_command(pid: Pid) -> Command {
     let mut cmd = Command::new("/bin/ps");
-    cmd.args(["-o", "lstart=", "-p", &pid.as_raw().to_string()])
+    let _: &mut Command = cmd
+        .args(["-o", "lstart=", "-p", &pid.as_raw().to_string()])
         .env("LC_ALL", "C")
         .env("TZ", "UTC");
     cmd
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_start_time(_pid: Pid) -> Option<u64> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use grove_ops::clock::TestClock;
+    use std::ffi::OsStr;
+    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::process;
     use std::sync::Mutex;
+
+    use grove_ops::clock::TestClock;
     use tempfile::TempDir;
+
+    use super::*;
 
     /// SIGKILLs a spawned fake child on drop, so a failing assert never leaks it.
     struct KillGuard(Option<Pid>);
+
     impl Drop for KillGuard {
         fn drop(&mut self) {
             if let Some(pid) = self.0 {
-                let _ = signal::kill(pid, Signal::SIGKILL);
+                signal::kill(pid, Signal::SIGKILL).unwrap_or_default();
             }
         }
     }
@@ -709,20 +764,20 @@ mod tests {
     /// own in `a_ready_deadline_expires_on_the_injected_clock`.
     fn control(home: &TempDir, bind: SocketAddr) -> ServerControl {
         ServerControl {
-            home: home.path().to_path_buf(),
+            agent: None,
             bind,
-            server_program: || PathBuf::from("/bin/sleep"),
-            server_args: vec!["600".to_string()],
+            clock: Arc::new(SystemClock),
+            home: home.path().to_path_buf(),
             interface: Interface::Tcp,
+            kill_timeout: Duration::from_millis(50),
+            pid_probe: probe_pid,
             ready_timeout: Duration::from_secs(2),
+            server_args: vec!["600".to_owned()],
+            server_program: || PathBuf::from("/bin/sleep"),
             // Short: `off` reaps the fake child (a child of the test process) via
             // waitpid, so a kill is observed promptly and these rarely run their
             // full duration.
             stop_grace: Duration::from_millis(50),
-            kill_timeout: Duration::from_millis(50),
-            pid_probe: probe_pid,
-            clock: Arc::new(SystemClock),
-            agent: None,
         }
     }
 
@@ -734,87 +789,56 @@ mod tests {
             .unwrap()
     }
 
-    /// A throwaway HTTP server that answers the next request with `200 OK` — the
-    /// minimum for the `Http` readiness probe to succeed.
-    fn http_ok_server() -> SocketAddr {
-        use std::io::{Read, Write};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            for mut s in listener.incoming().take(2).flatten() {
-                let _ = s.read(&mut [0u8; 1024]);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
-            }
-        });
-        addr
-    }
-
-    /// A throwaway HTTP server that answers `200 OK` to each request until it
-    /// sees a `POST` (the drain), after which it drops its listener so the port
-    /// stops accepting — models a pid-less server stopping on `POST
-    /// /api/daemon/shutdown`.
-    fn http_shutdown_server() -> SocketAddr {
-        use std::io::{Read, Write};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let mut buf = [0u8; 1024];
-                let n = s.read(&mut buf).unwrap_or(0);
-                // A grove-shaped envelope: `identifies_as_grove` gates the
-                // pid-less drain on it before any shutdown POST is sent.
-                let body = br#"{"ok":true,"data":{"status":"ready"}}"#;
-                let _ = s.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = s.write_all(body);
-                if buf[..n].starts_with(b"POST") {
-                    break; // shutdown accepted → stop accepting connections
-                }
-            }
-        });
-        addr
-    }
-
     /// A stranger on the bind: answers every request `200 OK` with `body`, and keeps
     /// each request it read so the test asserts in its own thread — a panic in the
     /// listener's fails no test.
     fn stranger(body: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
-        use std::io::{Read, Write};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
-        thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
                 let mut buf = [0u8; 1024];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
                 seen.lock().unwrap().push(request);
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-                let _ = s.write_all((head + body).as_bytes());
+                stream
+                    .write_all(format!("{head}{body}").as_bytes())
+                    .unwrap_or_default();
             }
-        });
+        }));
         (addr, requests)
     }
 
     /// Whether `off` probed the stranger's health and never sent it a shutdown POST.
     fn probed_never_posted(requests: &Mutex<Vec<String>>) -> bool {
         let requests = requests.lock().unwrap();
-        requests.iter().any(|r| r.starts_with("GET /api/health"))
-            && !requests.iter().any(|r| r.starts_with("POST"))
+        requests
+            .iter()
+            .any(|request| request.starts_with("GET /api/health"))
+            && !requests.iter().any(|request| request.starts_with("POST"))
     }
 
     #[test]
     fn http_interface_reports_ready_on_200() {
         let home = TempDir::new().unwrap();
+        // A throwaway HTTP server that answers the next request with `200 OK` — the
+        // minimum for the `Http` readiness probe to succeed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().take(2).flatten() {
+                drop(stream.read(&mut [0u8; 1024]));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .unwrap_or_default();
+            }
+        }));
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, http_ok_server())
+            ..control(&home, addr)
         };
         assert!(sc.is_ready(), "GET /api/health → 200 means ready");
     }
@@ -836,7 +860,7 @@ mod tests {
 
         assert!(sc.running_pid().is_none(), "no pid file yet");
 
-        fs::write(sc.pid_path(), std::process::id().to_string()).unwrap();
+        fs::write(sc.pid_path(), process::id().to_string()).unwrap();
         assert!(sc.running_pid().is_some(), "our own pid is alive");
 
         fs::write(sc.pid_path(), "999999999").unwrap();
@@ -919,7 +943,7 @@ mod tests {
             pid_probe: |_| PidState::Alive(Some(222)),
             ..control(&home, closed_port())
         };
-        fs::write(sc.pid_path(), format!("{}\nv2:111\n", std::process::id())).unwrap();
+        fs::write(sc.pid_path(), format!("{}\nv2:111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_none(), "start-time mismatch → stale");
         assert!(!sc.pid_path().exists(), "a recycled pid file is cleared");
     }
@@ -931,7 +955,7 @@ mod tests {
             pid_probe: |_| PidState::Alive(Some(111)),
             ..control(&home, closed_port())
         };
-        fs::write(sc.pid_path(), format!("{}\nv2:111\n", std::process::id())).unwrap();
+        fs::write(sc.pid_path(), format!("{}\nv2:111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_some(), "matching start time → live");
     }
 
@@ -947,7 +971,7 @@ mod tests {
             pid_probe: |_| PidState::Alive(Some(222)),
             ..control(&home, closed_port())
         };
-        fs::write(sc.pid_path(), format!("{}\n111\n", std::process::id())).unwrap();
+        fs::write(sc.pid_path(), format!("{}\n111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_some(), "legacy token → liveness-only");
         assert!(
             sc.pid_path().exists(),
@@ -978,11 +1002,11 @@ mod tests {
     fn process_start_time_is_stable_for_a_live_pid_and_absent_for_a_dead_one() {
         // The identity token must be deterministic across reads of the same live
         // process — a token that drifts would make a live server look recycled.
-        let me = Pid::from_raw(std::process::id().cast_signed());
-        let a = process_start_time(me);
-        let b = process_start_time(me);
-        assert!(a.is_some(), "our own start time is probeable");
-        assert_eq!(a, b, "same live pid → same token");
+        let me = Pid::from_raw(process::id().cast_signed());
+        let first = process_start_time(me);
+        let second = process_start_time(me);
+        assert!(first.is_some(), "our own start time is probeable");
+        assert_eq!(first, second, "same live pid → same token");
         assert_eq!(process_start_time(Pid::from_raw(999_999_999)), None);
     }
 
@@ -992,12 +1016,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn ps_start_command_pins_locale_and_timezone() {
-        use std::ffi::OsStr;
         let cmd = ps_start_command(Pid::from_raw(1));
         let envs: Vec<_> = cmd.get_envs().collect();
-        let pinned = |k, want| {
+        let pinned = |name, want| {
             envs.iter()
-                .any(|(key, val)| *key == OsStr::new(k) && *val == Some(OsStr::new(want)))
+                .any(|entry| entry.0 == OsStr::new(name) && entry.1 == Some(OsStr::new(want)))
         };
         assert!(pinned("LC_ALL", "C"), "LC_ALL pinned to C");
         assert!(pinned("TZ", "UTC"), "TZ pinned to UTC");
@@ -1027,7 +1050,7 @@ mod tests {
     fn on_conflicts_when_already_running() {
         let home = TempDir::new().unwrap();
         let sc = control(&home, closed_port());
-        fs::write(sc.pid_path(), std::process::id().to_string()).unwrap();
+        fs::write(sc.pid_path(), process::id().to_string()).unwrap();
 
         let err = sc.on().unwrap_err();
         assert_eq!(err.exit_code(), 5, "Conflict");
@@ -1053,13 +1076,13 @@ mod tests {
     #[test]
     fn a_ready_deadline_expires_on_the_injected_clock() {
         let home = TempDir::new().unwrap();
-        let clock = Arc::new(TestClock::new());
+        let ticker = Arc::new(TestClock::new());
+        let clock: Arc<dyn Clock> = Arc::<TestClock>::clone(&ticker);
         let sc = ServerControl {
             ready_timeout: Duration::from_secs(30),
-            clock: clock.clone(),
+            clock,
             ..control(&home, closed_port())
         };
-        let ticker = clock.clone();
         // Advance from the side: the ladder polls a live child, so the clock has to
         // move while the loop is running.
         let hand = thread::spawn(move || {
@@ -1092,7 +1115,7 @@ mod tests {
     fn off_is_ok_when_not_running() {
         let home = TempDir::new().unwrap();
         let sc = control(&home, closed_port());
-        assert!(sc.off().is_ok());
+        sc.off().expect("nothing running is a clean stop");
     }
 
     #[test]
@@ -1123,7 +1146,7 @@ mod tests {
         // on OUR child staying alive — never report success off a foreign 200 and
         // record the corpse's pid.
         let sc = ServerControl {
-            server_args: vec!["0".to_string()], // `/bin/sleep 0` → immediate exit
+            server_args: vec!["0".to_owned()], // `/bin/sleep 0` → immediate exit
             ready_timeout: Duration::from_secs(5),
             ..control(&home, closed_port())
         };
@@ -1139,12 +1162,40 @@ mod tests {
     #[test]
     fn off_drains_a_pidless_server_over_the_api() {
         let home = TempDir::new().unwrap();
+        // A throwaway HTTP server that answers `200 OK` to each request until it
+        // sees a `POST` (the drain), after which it drops its listener so the port
+        // stops accepting — models a pid-less server stopping on `POST
+        // /api/daemon/shutdown`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                // A grove-shaped envelope: `identifies_as_grove` gates the
+                // pid-less drain on it before any shutdown POST is sent.
+                let body = br#"{"ok":true,"data":{"status":"ready"}}"#;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap_or_default();
+                stream.write_all(body).unwrap_or_default();
+                if buf[..read].starts_with(b"POST") {
+                    break; // shutdown accepted → stop accepting connections
+                }
+            }
+        }));
         // A server answering on the port but with NO pid file (served mode: a
         // supervisor owns the process). `off` must drain it over the API, not
         // no-op — otherwise `grove upgrade`'s drain can never land.
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, http_shutdown_server())
+            ..control(&home, addr)
         };
         assert!(
             sc.running_pid().is_none(),
@@ -1203,7 +1254,7 @@ mod tests {
         );
         assert!(sc.has_exited(pid), "the signal reached our own process");
         assert!(!sc.pid_path().exists(), "pid file removed on stop");
-        let _ = child.wait(); // ECHILD: `off`'s own waitpid already reaped it
+        drop(child.wait()); // ECHILD: `off`'s own waitpid already reaped it
     }
 
     #[test]
@@ -1281,7 +1332,10 @@ mod tests {
         let resolved = resolve_bind(Some("localhost:8080".into())).unwrap();
         assert!(resolved.ip().is_loopback() && resolved.port() == 8080);
         // Garbage is a loud error, never a fallback to the default.
-        assert!(resolve_bind(Some("not a bind".into())).is_err());
+        assert!(
+            resolve_bind(Some("not a bind".into())).is_err(),
+            "garbage is no bind"
+        );
     }
 
     /// The child inherits the resolved bind and home the CLI decided on: a hostname
@@ -1289,16 +1343,15 @@ mod tests {
     /// manifest the operator is looking at.
     #[test]
     fn the_child_command_carries_the_resolved_bind_and_home() {
-        use std::ffi::OsStr;
         let home = TempDir::new().unwrap();
         let sc = control(&home, SocketAddr::from(([127, 0, 0, 1], 7777)));
         let cmd = sc.server_command().unwrap();
 
         let envs: Vec<_> = cmd.get_envs().collect();
-        let value = |k| {
+        let value = |name| {
             envs.iter()
-                .find(|(key, _)| *key == OsStr::new(k))
-                .and_then(|(_, v)| *v)
+                .find(|entry| entry.0 == OsStr::new(name))
+                .and_then(|entry| entry.1)
         };
         assert_eq!(value("GROVE_BIND"), Some(OsStr::new("127.0.0.1:7777")));
         assert_eq!(value("GROVE_HOME"), Some(home.path().as_os_str()));

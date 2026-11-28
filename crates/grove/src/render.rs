@@ -10,7 +10,7 @@
 //! to the catch-all arm and turned a failed apply into a success. The enums make that
 //! unrepresentable — every match below is total.
 
-use std::fmt::Write;
+use std::fmt::Write as _;
 
 use grove_api::{DoctorData, RootStatus};
 use grove_ops::doctor::{Check, CheckKind};
@@ -59,87 +59,109 @@ pub fn applied(rows: &[Applied]) -> Result<(), CliError> {
 /// The lines, in the order an operator reads them: what happened to the trunk, then
 /// where it now sits, then what the prune cost the warm pool. The tip and the prune
 /// count are indented because they are consequences of the first line, not peers of it.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the offline sync arm's one renderer; the tests give it its second caller"
+    )
+)]
 pub fn sync_report(slug: &str, report: &SyncReport) -> String {
     let not = if report.fetched { "" } else { "not " };
-    let mut out = format!(
-        "synced {slug}: {not}fetched, trunk {}\n  tip {}\n",
-        trunk(report.trunk),
-        report.tip
-    );
-    // Silent at zero: a steady-state sync prunes nothing, and a line saying so every
-    // time trains an operator to skip the place the interesting number appears.
-    if let n @ 1.. = report.stale_slots_pruned {
-        let s = if n == 1 { "" } else { "s" };
-        let _ = writeln!(out, "  {n} stale pool slot{s} recycled");
-    }
-    out
-}
-
-/// A fast-forward outcome as an operator reads it. Total over [`FastForward`], so a
-/// new outcome must be given words here before it can ship — and the two that leave
-/// the trunk untouched say *why* nothing moved, because carried law 9 makes that the
-/// answer rather than a failure.
-const fn trunk(outcome: FastForward) -> &'static str {
-    match outcome {
+    // total over `FastForward`, so a new outcome must be given words here before it can
+    // ship; the two that leave the trunk untouched say why nothing moved
+    let trunk = match report.trunk {
         FastForward::Updated => "updated",
         FastForward::AlreadyCurrent => "already current",
         FastForward::Diverged => "diverged — local commits kept, nothing forced",
         FastForward::Dirty => {
             "dirty — incoming commits would overwrite uncommitted work, nothing forced"
         }
+    };
+    let mut out = format!(
+        "synced {slug}: {not}fetched, trunk {trunk}\n  tip {}\n",
+        report.tip
+    );
+    // Silent at zero: a steady-state sync prunes nothing, and a line saying so every
+    // time trains an operator to skip the place the interesting number appears.
+    if let count @ 1.. = report.stale_slots_pruned {
+        let plural = if count == 1 { "" } else { "s" };
+        writeln!(out, "  {count} stale pool slot{plural} recycled").unwrap_or_default();
     }
+    out
 }
 
 /// The whole doctor report: shares, pools, non-`ready` roots, then the plumbing checks.
-pub fn doctor(d: &DoctorData) -> String {
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the doctor command's one renderer; the tests give it its second caller"
+    )
+)]
+#[expect(
+    clippy::use_debug,
+    reason = "the share and check statuses have no Display; their Debug names are the printed words"
+)]
+pub fn doctor(data: &DoctorData) -> String {
     let mut out = String::new();
-    if d.report.is_empty() {
+    if data.report.is_empty() {
         out += "no shares declared\n";
     }
-    for row in &d.report {
+    for row in &data.report {
         let at = suffix(" @", row.worktree.as_deref());
         let why = suffix(" — ", row.reason.as_deref());
-        let _ = writeln!(out, "{} {}{at}: {:?}{why}", row.slug, row.path, row.status);
+        writeln!(out, "{} {}{at}: {:?}{why}", row.slug, row.path, row.status).unwrap_or_default();
     }
     // Under-fill is the operator's recovery signal when a background refill failed (it
     // retries on the next event, not a timer).
-    for p in &d.pools {
-        let under = p.observed < p.target as usize;
+    for pool in &data.pools {
+        let under = pool.observed < usize::try_from(pool.target).unwrap_or(usize::MAX);
         let flag = if under { " (under-filled)" } else { "" };
-        let _ = writeln!(out, "pool {}: {}/{}{flag}", p.slug, p.observed, p.target);
+        writeln!(
+            out,
+            "pool {}: {}/{}{flag}",
+            pool.slug, pool.observed, pool.target
+        )
+        .unwrap_or_default();
     }
     // Degraded-first, the recovery signal when a clone wedged; steady `ready` roots stay
     // quiet. The error is indented under its row: `degraded` alone reads as "the clone
     // broke", and grove's refusals — a legacy layout, an occupied root directory — are
     // the opposite, each naming the command that clears it.
-    let mut rows: Vec<_> = d
+    let mut rows: Vec<_> = data
         .statuses
         .iter()
         .filter(|row| row.status != RootStatus::Ready)
         .collect();
     rows.sort_by_key(|&row| (row.status.as_str(), &row.slug));
     for row in rows {
-        let _ = writeln!(out, "root {}: {}", row.slug, row.status.as_str());
-        if let Some(error) = &row.error {
-            let _ = writeln!(out, "  {error}");
+        writeln!(out, "root {}: {}", row.slug, row.status.as_str()).unwrap_or_default();
+        if let Some(error) = row.error.as_deref() {
+            writeln!(out, "  {error}").unwrap_or_default();
         }
     }
     // Grouped by kind, because the kinds answer different questions and an operator
     // scans for the group, not the row. Passing checks are summarized in one line per
     // kind; findings print in full, because a finding is the reason to run this.
     for kind in CheckKind::ALL {
-        let (findings, ok): (Vec<&Check>, Vec<_>) = d
+        let (findings, ok): (Vec<&Check>, Vec<_>) = data
             .checks
             .iter()
             .filter(|row| row.check == kind)
             .partition(|row| row.is_finding());
-        match (findings.len(), findings.len() + ok.len()) {
+        match (findings.len(), findings.len().saturating_add(ok.len())) {
             (_, 0) => {}
-            (0, n) => {
-                let _ = writeln!(out, "check {}: {n} ok", label(kind));
+            (0, total) => {
+                writeln!(out, "check {}: {total} ok", label(kind)).unwrap_or_default();
             }
-            (f, n) => {
-                let _ = writeln!(out, "check {}: {f} of {n} need attention", label(kind));
+            (found, total) => {
+                writeln!(
+                    out,
+                    "check {}: {found} of {total} need attention",
+                    label(kind)
+                )
+                .unwrap_or_default();
                 for row in findings {
                     let at = [row.slug.as_deref(), row.name.as_deref()]
                         .into_iter()
@@ -148,7 +170,7 @@ pub fn doctor(d: &DoctorData) -> String {
                         .join(" ");
                     let at = suffix(" ", Some(at.as_str()).filter(|at| !at.is_empty()));
                     let why = suffix(" — ", row.detail.as_deref());
-                    let _ = writeln!(out, "  {:?}{at}{why}", row.status);
+                    writeln!(out, "  {:?}{at}{why}", row.status).unwrap_or_default();
                 }
             }
         }
@@ -158,7 +180,7 @@ pub fn doctor(d: &DoctorData) -> String {
 
 /// An optional tail: `sep` and the value when there is one, nothing when there is not.
 fn suffix(sep: &str, value: Option<&str>) -> String {
-    value.map_or_else(String::new, |v| format!("{sep}{v}"))
+    value.map_or_else(String::new, |text| format!("{sep}{text}"))
 }
 
 /// A check kind's operator-facing name. Total over [`CheckKind`], so a new kind must
@@ -186,11 +208,20 @@ const fn label(kind: CheckKind) -> &'static str {
 /// `missing`/`undeclared`/`mismatch` finding is either drift the reconciler already
 /// owns or a human's edit to reconcile with, and a `grove doctor` that exits non-zero
 /// on ordinary transient drift is a gate nobody can wire into anything.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the doctor command's one verdict; the tests give it its second caller"
+    )
+)]
 pub fn fail_on_unresolved(rows: &[ShareOutcome]) -> Result<(), CliError> {
     if rows.iter().any(|row| row.status.is_error()) {
         Err(CliError::Api("doctor: one or more checks errored".into()))
-    } else if let n @ 1.. = rows.iter().filter(|row| row.status.is_conflict()).count() {
-        Err(CliError::Conflict(format!("{n} unresolved conflict(s)")))
+    } else if let count @ 1.. = rows.iter().filter(|row| row.status.is_conflict()).count() {
+        Err(CliError::Conflict(format!(
+            "{count} unresolved conflict(s)"
+        )))
     } else {
         Ok(())
     }
@@ -198,11 +229,12 @@ pub fn fail_on_unresolved(rows: &[ShareOutcome]) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use grove_api::RootStatusEntry;
     use grove_ops::doctor::CheckStatus;
     use grove_ops::env::ShareStatus;
     use grove_ops::pool::PoolStatus;
+
+    use super::*;
 
     fn share(status: ShareStatus) -> ShareOutcome {
         ShareOutcome {
@@ -223,7 +255,7 @@ mod tests {
     #[test]
     fn doctor_exit_code_is_conflict_on_unresolved() {
         use ShareStatus::{Conflict, Error, Linked, Ok};
-        assert!(fail_on_unresolved(&[share(Ok), share(Linked)]).is_ok());
+        fail_on_unresolved(&[share(Ok), share(Linked)]).unwrap();
         assert_eq!(code(&[share(Conflict)]), 5);
         assert_eq!(code(&[share(Error)]), 1);
         // An error outranks a conflict (exit 1 wins).
@@ -243,7 +275,7 @@ mod tests {
             default_branch: Some("main".into()),
             error: None,
         };
-        assert!(applied(&[row(Cloned), row(Present)]).is_ok());
+        applied(&[row(Cloned), row(Present)]).unwrap();
         let err = applied(&[row(Present), row(Failed)]).unwrap_err();
         assert_eq!(err.exit_code(), 1);
     }
@@ -309,7 +341,7 @@ synced o/r: fetched, trunk dirty — incoming commits would overwrite uncommitte
             check(Worktree, Mismatch, Some("o/r"), Some("feat"), Some("x")),
             check(Drift, Undeclared, Some("o/r"), None, None),
         ];
-        checks.extend(CheckKind::ALL.map(|k| check(k, Ok, None, None, None)));
+        checks.extend(CheckKind::ALL.map(|kind| check(kind, Ok, None, None, None)));
         let root = |slug: &str, status, error: Option<&str>| RootStatusEntry {
             slug: slug.into(),
             status,

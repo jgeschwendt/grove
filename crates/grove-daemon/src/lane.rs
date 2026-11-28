@@ -62,20 +62,24 @@
 //! invisibly on runtime drop — a hang with no log line and no bound.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use grove_ops::clock::Clock;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::spawn_blocking;
 
 use crate::wait;
 
 /// The foreground backlog bound, carried from v1's `@max_queue`.
 pub const FOREGROUND_DEPTH: usize = 256;
 
-/// The read backlog bound. Deliberately shallow — see the module doc: reads come
-/// from polling, and a read backlog deeper than the work in front of it is a
-/// dashboard queueing answers it will never look at.
+/// The read backlog bound, deliberately shallow.
+///
+/// See the module doc: reads come from polling, and a read backlog deeper than the
+/// work in front of it is a dashboard queueing answers it will never look at.
 pub const READ_DEPTH: usize = 16;
 
 /// How long a lane sits idle before reaping itself. v1's `@idle_timeout`.
@@ -83,23 +87,32 @@ pub const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 
 /// Which queue an op joins.
 ///
-/// Declared in drain order: everything in [`Priority::Foreground`] runs before
-/// anything in [`Priority::Read`], which runs before anything in
-/// [`Priority::Background`] — for at most [`READ_DEPTH`] reads in a row.
+/// They drain foreground first, then read, then background: everything in
+/// [`Priority::Foreground`] runs before anything in [`Priority::Read`], which runs
+/// before anything in [`Priority::Background`] — for at most [`READ_DEPTH`] reads in
+/// a row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers name every tier; a new tier is a breaking change they must see"
+)]
 pub enum Priority {
+    /// Convergence work the engine drives; nobody is blocked on it.
+    Background,
     /// A mutation someone is waiting on.
     Foreground,
     /// A git read someone is waiting on — a snapshot row. Sheds early, and is
     /// abandoned at the head of the lane if its caller has already gone.
     Read,
-    /// Convergence work the engine drives; nobody is blocked on it.
-    Background,
 }
 
 /// Why a lane could not deliver a result. Distinct from the op's *own* failure,
 /// which travels inside the `T` the caller asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "callers match every variant to map it to a response"
+)]
 pub enum LaneError {
     /// The queue this op asked for is at its bound — [`FOREGROUND_DEPTH`] for a
     /// mutation, [`READ_DEPTH`] for a read. v1's `:ops_busy`.
@@ -109,16 +122,21 @@ pub enum LaneError {
     Lost,
 }
 
-impl std::fmt::Display for LaneError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl fmt::Display for LaneError {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match *self {
             Self::Busy => "ops busy: this root's work queue is full",
             Self::Lost => "the operation did not complete",
         })
     }
 }
 
-impl std::error::Error for LaneError {}
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "description, cause, provide and type_id are deprecated or unstable; source defaults to none"
+)]
+impl Error for LaneError {}
 
 /// The closure a caller handed in, type-erased so one lane can carry ops of every
 /// return type without a channel per type.
@@ -126,24 +144,17 @@ type Work = Box<dyn FnOnce() + Send + 'static>;
 
 /// A unit of lane work, plus its share of the in-flight count.
 ///
-/// The count is decremented by `Drop` rather than by the lane, so a job that is shed
-/// at submission, dropped with a retiring lane, or panics mid-op is accounted for
-/// exactly like one that ran — a drain that could be wedged by an unlucky exit path
-/// would be worse than no drain at all.
+/// [`Lanes::submit`] takes the slot when it builds the job; the count is decremented
+/// by `Drop` rather than by the lane, so a job that is shed at submission, dropped
+/// with a retiring lane, or panics mid-op is accounted for exactly like one that
+/// ran — a drain that could be wedged by an unlucky exit path would be worse than no
+/// drain at all.
 struct Job {
-    work: Option<Work>,
     inflight: Arc<watch::Sender<usize>>,
+    work: Option<Work>,
 }
 
 impl Job {
-    fn new(inflight: &Arc<watch::Sender<usize>>, work: Work) -> Self {
-        inflight.send_modify(|n| *n += 1);
-        Self {
-            work: Some(work),
-            inflight: Arc::clone(inflight),
-        }
-    }
-
     /// Run it, and release its slot — consuming `self`, so the two cannot separate.
     fn call(mut self) {
         if let Some(work) = self.work.take() {
@@ -158,10 +169,34 @@ impl Drop for Job {
     }
 }
 
+/// One lane's own state: its identity, its three queues, and what it reaps against.
+struct Lane {
+    background: mpsc::UnboundedReceiver<Job>,
+    clock: Arc<dyn Clock>,
+    foreground: mpsc::Receiver<Job>,
+    idle: Duration,
+    read: mpsc::Receiver<Job>,
+    /// Reads in a row since background was last seen empty.
+    reads: usize,
+    registry: Registry,
+    slug: String,
+}
+
 struct LaneEntry {
+    background: mpsc::UnboundedSender<Job>,
     foreground: mpsc::Sender<Job>,
     read: mpsc::Sender<Job>,
-    background: mpsc::UnboundedSender<Job>,
+}
+
+/// The lane registry: one per daemon, shared by the routes and every engine.
+// ※ per-root-lane
+pub struct Lanes {
+    clock: Arc<dyn Clock>,
+    idle: Duration,
+    /// Jobs accepted and not yet finished, across every lane. A `watch` rather than
+    /// a counter so [`Lanes::quiesced`] can wait on it without polling.
+    inflight: Arc<watch::Sender<usize>>,
+    registry: Registry,
 }
 
 /// The live lanes, keyed by slug.
@@ -170,27 +205,78 @@ struct LaneEntry {
 /// unregister itself without holding the registry's owner alive.
 type Registry = Arc<Mutex<HashMap<String, LaneEntry>>>;
 
-/// The lane registry: one per daemon, shared by the routes and every engine.
-// ※ per-root-lane
-pub struct Lanes {
-    registry: Registry,
-    clock: Arc<dyn Clock>,
-    idle: Duration,
-    /// Jobs accepted and not yet finished, across every lane. A `watch` rather than
-    /// a counter so [`Lanes::quiesced`] can wait on it without polling.
-    inflight: Arc<watch::Sender<usize>>,
+impl fmt::Debug for Lanes {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lanes")
+            .field("idle", &self.idle)
+            .field("inflight", &self.inflight())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Lanes {
+    /// How many lanes are alive — lazily spawned and idle-reaped, so this is the
+    /// count of *recently active* roots, not declared ones.
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// The slugs with a live lane, sorted. What a drain names in its log line when it
+    /// gives up waiting.
+    #[inline]
+    #[must_use]
+    pub fn active_slugs(&self) -> Vec<String> {
+        let mut slugs: Vec<String> = self.lock().keys().cloned().collect();
+        slugs.sort();
+        slugs
+    }
+
+    /// Jobs accepted and not yet finished, across every lane.
+    #[inline]
+    #[must_use]
+    pub fn inflight(&self) -> usize {
+        *self.inflight.borrow()
+    }
+
+    /// Whether `slug` currently has a lane.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self, slug: &str) -> bool {
+        self.lock().contains_key(slug)
+    }
+
+    /// A poisoned registry is not a reason to stop serving: the guarded value is a
+    /// map of channel handles, so a panicking holder cannot have left it half-built,
+    /// and refusing every subsequent op would turn one panic into a dead daemon.
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, LaneEntry>> {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lanes reaping after `idle`, timing off `clock`.
+    #[inline]
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>, idle: Duration) -> Self {
         Self {
-            registry: Arc::new(Mutex::new(HashMap::new())),
             clock,
             idle,
             inflight: Arc::new(watch::channel(0).0),
+            registry: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Resolve once no job is queued or running anywhere — immediately, if none is.
+    ///
+    /// The drain's half of carried law 11: a daemon may be killed at any time, but a
+    /// *graceful* stop should let the `git worktree add` it started finish rather
+    /// than return and leave the process blocking on runtime drop with nothing said.
+    /// Callers bound it — see [`crate::Daemon::serve`].
+    #[inline]
+    pub async fn quiesced(&self) {
+        // Never `Err`: that needs the sender dropped, and `&self` holds it.
+        drop(self.inflight.subscribe().wait_for(|n| *n == 0).await);
     }
 
     /// Run `op` on `slug`'s lane and wait for its result.
@@ -206,6 +292,7 @@ impl Lanes {
     /// writes nothing, so skipping one whose caller has gone is indistinguishable from
     /// running it and discarding the answer — except in the lane slot it hands back to
     /// work someone is still waiting on.
+    #[inline]
     pub async fn run<T, F>(&self, slug: &str, priority: Priority, op: F) -> Result<T, LaneError>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -224,10 +311,11 @@ impl Lanes {
                 if abandonable && tx.is_closed() {
                     return;
                 }
-                let _ = tx.send(op());
+                // a send fails only when the caller has gone, and the answer is then moot
+                tx.send(op()).unwrap_or_default();
             }),
         )?;
-        rx.await.map_err(|_| LaneError::Lost)
+        rx.await.or(Err(LaneError::Lost))
     }
 
     /// Enqueue one job, spawning the lane if this is its first use.
@@ -236,7 +324,14 @@ impl Lanes {
     /// what makes the idle reap race-free. Nothing here blocks or awaits, so the
     /// lock is held for a map lookup and a channel push.
     fn submit(&self, slug: &str, priority: Priority, work: Work) -> Result<(), LaneError> {
-        let job = Job::new(&self.inflight, work);
+        // the slot is taken here and released by the job's `Drop`
+        let job = {
+            self.inflight.send_modify(|n| *n = n.saturating_add(1));
+            Job {
+                inflight: Arc::clone(&self.inflight),
+                work: Some(work),
+            }
+        };
         let mut lanes = self.lock();
         let entry = lanes.entry(slug.to_owned()).or_insert_with(|| {
             spawn(
@@ -247,112 +342,46 @@ impl Lanes {
             )
         });
         // A shed or refused job is dropped here, which is what releases the slot
-        // `Job::new` just took.
-        match priority {
+        // taken above.
+        let sent = match priority {
+            Priority::Background => entry.background.send(job).or(Err(LaneError::Lost)),
             Priority::Foreground => entry.foreground.try_send(job).map_err(shed),
             Priority::Read => entry.read.try_send(job).map_err(shed),
-            Priority::Background => entry.background.send(job).map_err(|_| LaneError::Lost),
-        }
-    }
-
-    /// How many lanes are alive — lazily spawned and idle-reaped, so this is the
-    /// count of *recently active* roots, not declared ones.
-    #[must_use]
-    pub fn active(&self) -> usize {
-        self.lock().len()
-    }
-
-    /// The slugs with a live lane, sorted. What a drain names in its log line when it
-    /// gives up waiting.
-    #[must_use]
-    pub fn active_slugs(&self) -> Vec<String> {
-        let mut slugs: Vec<String> = self.lock().keys().cloned().collect();
-        slugs.sort();
-        slugs
-    }
-
-    /// Whether `slug` currently has a lane.
-    #[must_use]
-    pub fn is_active(&self, slug: &str) -> bool {
-        self.lock().contains_key(slug)
-    }
-
-    /// Jobs accepted and not yet finished, across every lane.
-    #[must_use]
-    pub fn inflight(&self) -> usize {
-        *self.inflight.borrow()
-    }
-
-    /// Resolve once no job is queued or running anywhere — immediately, if none is.
-    ///
-    /// The drain's half of carried law 11: a daemon may be killed at any time, but a
-    /// *graceful* stop should let the `git worktree add` it started finish rather
-    /// than return and leave the process blocking on runtime drop with nothing said.
-    /// Callers bound it — see [`crate::Daemon::serve`].
-    pub async fn quiesced(&self) {
-        // Never `Err`: that needs the sender dropped, and `&self` holds it.
-        let _ = self.inflight.subscribe().wait_for(|n| *n == 0).await;
-    }
-
-    /// A poisoned registry is not a reason to stop serving: the guarded value is a
-    /// map of channel handles, so a panicking holder cannot have left it half-built,
-    /// and refusing every subsequent op would turn one panic into a dead daemon.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LaneEntry>> {
-        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+        };
+        drop(lanes);
+        sent
     }
 }
 
-/// How a bounded queue's rejection reads to the caller.
+/// Retire this lane if it is still idle, under the registry lock.
 ///
-/// Consuming, not borrowing: the rejected [`Job`] travels back inside the error, and
-/// dropping it here is what returns the in-flight slot [`Job::new`] took on the way
-/// in. A shed that leaked its slot would leave every later drain convinced work was
-/// still outstanding.
-fn shed(e: mpsc::error::TrySendError<Job>) -> LaneError {
-    match e {
-        mpsc::error::TrySendError::Full(_job) => LaneError::Busy,
-        mpsc::error::TrySendError::Closed(_job) => LaneError::Lost,
+/// Returns whether the lane unregistered and may exit. The emptiness re-check and
+/// the unregister are one critical section with [`Lanes::submit`]'s lookup-and-
+/// enqueue, which is what makes a re-ensure unable to address a dying lane.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the lane loop's lazy step, run only when the idle deadline fires"
+)]
+fn reap(lane: &Lane) -> bool {
+    let mut lanes = lane.registry.lock().unwrap_or_else(PoisonError::into_inner);
+    if !lane.foreground.is_empty() || !lane.read.is_empty() || !lane.background.is_empty() {
+        return false;
     }
-}
-
-/// Start a lane task and return the handles that address it.
-fn spawn(slug: String, registry: Registry, clock: Arc<dyn Clock>, idle: Duration) -> LaneEntry {
-    let (fg_tx, fg_rx) = mpsc::channel(FOREGROUND_DEPTH);
-    let (read_tx, read_rx) = mpsc::channel(READ_DEPTH);
-    let (bg_tx, bg_rx) = mpsc::unbounded_channel();
-    tokio::spawn(run_lane(Lane {
-        slug,
-        registry,
-        clock,
-        idle,
-        foreground: fg_rx,
-        read: read_rx,
-        background: bg_rx,
-        reads: 0,
-    }));
-    LaneEntry {
-        foreground: fg_tx,
-        read: read_tx,
-        background: bg_tx,
-    }
-}
-
-/// One lane's own state: its identity, its three queues, and what it reaps against.
-struct Lane {
-    slug: String,
-    registry: Registry,
-    clock: Arc<dyn Clock>,
-    idle: Duration,
-    foreground: mpsc::Receiver<Job>,
-    read: mpsc::Receiver<Job>,
-    background: mpsc::UnboundedReceiver<Job>,
-    /// Reads in a row since background was last seen empty.
-    reads: usize,
+    drop(lanes.remove(&lane.slug));
+    true
 }
 
 /// The lane itself: drain foreground, then read, then background, one op at a time —
 /// except that waiting background goes ahead of the next read after [`READ_DEPTH`]
 /// reads in a row; when all three are empty, wait for work or for the idle deadline.
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio::select! expands to a remainder"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "the lane task's entry point, handed to tokio::spawn"
+)]
 async fn run_lane(mut lane: Lane) {
     loop {
         // Anything already queued runs before we consider waiting, in priority order.
@@ -370,7 +399,12 @@ async fn run_lane(mut lane: Lane) {
             .ok()
             .or_else(|| {
                 (lane.reads < READ_DEPTH)
-                    .then(|| lane.read.try_recv().ok().inspect(|_| lane.reads += 1))
+                    .then(|| {
+                        lane.read
+                            .try_recv()
+                            .ok()
+                            .inspect(|_| lane.reads = lane.reads.saturating_add(1))
+                    })
                     .flatten()
             })
             .or_else(|| {
@@ -401,36 +435,64 @@ async fn run_lane(mut lane: Lane) {
         // One op at a time, on a blocking thread. A panic inside grove-ops drops the
         // caller's oneshot — which reads as `LaneError::Lost` — and the lane keeps
         // serving: one bad op must not take the root's serialization with it.
-        if let Err(e) = tokio::task::spawn_blocking(move || job.call()).await {
-            tracing::warn!(slug = %lane.slug, error = %e, "a lane op did not complete");
+        if let Err(error) = spawn_blocking(move || job.call()).await {
+            tracing::warn!(slug = %lane.slug, error = %error, "a lane op did not complete");
         }
     }
     tracing::debug!(slug = %lane.slug, "lane reaped");
 }
 
-/// Retire this lane if it is still idle, under the registry lock.
+/// How a bounded queue's rejection reads to the caller.
 ///
-/// Returns whether the lane unregistered and may exit. The emptiness re-check and
-/// the unregister are one critical section with [`Lanes::submit`]'s lookup-and-
-/// enqueue, which is what makes a re-ensure unable to address a dying lane.
-fn reap(lane: &Lane) -> bool {
-    let mut lanes = lane.registry.lock().unwrap_or_else(PoisonError::into_inner);
-    if !lane.foreground.is_empty() || !lane.read.is_empty() || !lane.background.is_empty() {
-        return false;
+/// Consuming, not borrowing: the rejected [`Job`] travels back inside the error, and
+/// dropping it here is what returns the in-flight slot [`Lanes::submit`] took on the
+/// way in. A shed that leaked its slot would leave every later drain convinced work
+/// was still outstanding.
+fn shed(error: mpsc::error::TrySendError<Job>) -> LaneError {
+    match error {
+        mpsc::error::TrySendError::Full(_job) => LaneError::Busy,
+        mpsc::error::TrySendError::Closed(_job) => LaneError::Lost,
     }
-    lanes.remove(&lane.slug);
-    true
+}
+
+/// Start a lane task and return the handles that address it.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the lazy step of the registry's entry insert, run only on a lane's first use"
+)]
+fn spawn(slug: String, registry: Registry, clock: Arc<dyn Clock>, idle: Duration) -> LaneEntry {
+    let (fg_tx, fg_rx) = mpsc::channel(FOREGROUND_DEPTH);
+    let (read_tx, read_rx) = mpsc::channel(READ_DEPTH);
+    let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+    drop(tokio::spawn(run_lane(Lane {
+        background: bg_rx,
+        clock,
+        foreground: fg_rx,
+        idle,
+        read: read_rx,
+        reads: 0,
+        registry,
+        slug,
+    })));
+    LaneEntry {
+        background: bg_tx,
+        foreground: fg_tx,
+        read: read_tx,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_IDLE, FOREGROUND_DEPTH, LaneError, Lanes, Priority, READ_DEPTH};
+    use crate::wait::TICK;
     use grove_ops::clock::{SystemClock, TestClock};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::runtime::Builder;
     use tokio::sync::oneshot;
-    use tokio::task::JoinHandle;
+    use tokio::task::{JoinHandle, yield_now};
+    use tokio::time::{sleep, timeout};
 
     fn lanes() -> Arc<Lanes> {
         Arc::new(Lanes::new(Arc::new(SystemClock), DEFAULT_IDLE))
@@ -449,7 +511,7 @@ mod tests {
             lanes
                 .run("o/r", priority, move || {
                     started.send(()).unwrap();
-                    let _ = held.blocking_recv();
+                    held.blocking_recv().unwrap_or_default();
                 })
                 .await
         });
@@ -461,7 +523,7 @@ mod tests {
     /// have landed in their queues.
     async fn accepted(lanes: &Lanes, n: usize) {
         while lanes.inflight() < n {
-            tokio::task::yield_now().await;
+            yield_now().await;
         }
     }
 
@@ -488,28 +550,22 @@ mod tests {
     async fn two_ops_on_one_root_run_strictly_in_order() {
         let lanes = lanes();
         let live = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
         let (release, held) = oneshot::channel::<()>();
 
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order = Arc::new(Mutex::new(Vec::new()));
         let mut handles = Vec::new();
         for (n, gate) in [(0, Some(held)), (1, None)] {
-            let (lane, live, peak, order) = (
-                Arc::clone(&lanes),
-                Arc::clone(&live),
-                Arc::clone(&peak),
-                Arc::clone(&order),
-            );
+            let (lane, live, order) = (Arc::clone(&lanes), Arc::clone(&live), Arc::clone(&order));
             handles.push(tokio::spawn(async move {
                 lane.run("o/r", Priority::Foreground, move || {
-                    peak.fetch_max(live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    assert_eq!(live.fetch_add(1, Ordering::SeqCst), 0, "the ops overlapped");
                     // The first op blocks its lane until released — on a
                     // blocking thread, which is where lane ops run.
                     if let Some(gate) = gate {
-                        let _ = gate.blocking_recv();
+                        gate.blocking_recv().unwrap_or_default();
                     }
                     order.lock().unwrap().push(n);
-                    live.fetch_sub(1, Ordering::SeqCst);
+                    assert_eq!(live.fetch_sub(1, Ordering::SeqCst), 1, "the ops overlapped");
                 })
                 .await
                 .unwrap();
@@ -522,7 +578,6 @@ mod tests {
         for handle in handles {
             handle.await.unwrap();
         }
-        assert_eq!(peak.load(Ordering::SeqCst), 1, "the ops overlapped");
         assert_eq!(*order.lock().unwrap(), vec![0, 1], "out of order");
     }
 
@@ -533,7 +588,7 @@ mod tests {
         let lanes = lanes();
         let (release, holder) = hold(&lanes, Priority::Foreground).await;
 
-        let other = tokio::time::timeout(
+        let other = timeout(
             Duration::from_secs(5),
             lanes.run("o/two", Priority::Foreground, || "done"),
         )
@@ -553,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_drains_first_without_preempting() {
         let lanes = lanes();
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order = Arc::new(Mutex::new(Vec::new()));
         let released = Arc::new(AtomicBool::new(false));
         let (release, holder) = hold(&lanes, Priority::Background).await;
 
@@ -650,12 +705,7 @@ mod tests {
     #[test]
     fn a_lane_gone_with_its_runtime_answers_lost() {
         let lanes = lanes();
-        let runtime = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-        };
+        let runtime = || Builder::new_current_thread().enable_all().build().unwrap();
         runtime()
             .block_on(lanes.run("o/r", Priority::Foreground, || ()))
             .unwrap();
@@ -676,11 +726,24 @@ mod tests {
     #[tokio::test]
     async fn an_idle_lane_reaps_itself_and_respawns_on_demand() {
         let clock = Arc::new(TestClock::new());
-        let lanes = Lanes::new(clock.clone(), Duration::from_secs(1));
+        let lanes = Lanes::new(Arc::<TestClock>::clone(&clock), Duration::from_secs(1));
         lanes.run("o/r", Priority::Foreground, || ()).await.unwrap();
         assert!(lanes.is_active("o/r"));
 
-        advance_until(&clock, Duration::from_secs(1), || !lanes.is_active("o/r")).await;
+        // Step the fake clock until the lane retires. Advancing in a loop, rather
+        // than once, because the lane arms its idle deadline when it *observes* an
+        // empty queue — which may be after a single `advance` has already happened,
+        // leaving a deadline in a future the clock never reaches. The reap is observed
+        // rather than awaited: nothing in the public surface signals "a lane exited",
+        // and a channel for a test to watch would be a production seam that exists
+        // only for the test.
+        for _ in 0..200 {
+            if !lanes.is_active("o/r") {
+                break;
+            }
+            clock.advance(Duration::from_secs(1));
+            sleep(TICK).await;
+        }
 
         assert_eq!(lanes.active(), 0, "the idle lane retired");
         lanes.run("o/r", Priority::Foreground, || ()).await.unwrap();
@@ -712,10 +775,10 @@ mod tests {
             let lanes = Arc::clone(&lanes);
             hammers.push(tokio::spawn(async move {
                 for op in 0..OPS {
-                    let slug = slugs[(task + op) % slugs.len()];
+                    let slug = slugs[(task + op).rem_euclid(slugs.len())];
                     // Both bounded tiers and the unbounded one, so the reap's
                     // emptiness re-check is raced on every queue it consults.
-                    let priority = match op % 3 {
+                    let priority = match op.rem_euclid(3) {
                         0 => Priority::Foreground,
                         1 => Priority::Read,
                         _ => Priority::Background,
@@ -739,7 +802,7 @@ mod tests {
             if lanes.active() == 0 {
                 return;
             }
-            tokio::time::sleep(crate::wait::TICK).await;
+            sleep(TICK).await;
         }
         panic!("a lane outlived its work: {:?}", lanes.active_slugs());
     }
@@ -791,7 +854,7 @@ mod tests {
     /// the lane picks.
     #[tokio::test]
     async fn a_refilling_read_chain_cannot_starve_background() {
-        fn chain(lanes: &Arc<Lanes>, left: usize, log: Arc<std::sync::Mutex<Vec<&'static str>>>) {
+        fn chain(lanes: &Arc<Lanes>, left: usize, log: Arc<Mutex<Vec<&'static str>>>) {
             let next = Arc::clone(lanes);
             lanes
                 .submit(
@@ -807,7 +870,7 @@ mod tests {
                 .unwrap();
         }
         let lanes = lanes();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Vec::new()));
         let (release, holder) = hold(&lanes, Priority::Foreground).await;
         let background = {
             let (lanes, log) = (Arc::clone(&lanes), Arc::clone(&log));
@@ -826,10 +889,10 @@ mod tests {
         holder.await.unwrap().unwrap();
         background.await.unwrap().unwrap();
         lanes.quiesced().await;
-        let log = log.lock().unwrap();
+        let log = log.lock().unwrap().clone();
         assert_eq!(log.len(), 202);
         assert_eq!(
-            log.iter().position(|&e| e == "bg"),
+            log.iter().position(|&entry| entry == "bg"),
             Some(READ_DEPTH),
             "background waited out more than {READ_DEPTH} reads"
         );
@@ -850,9 +913,12 @@ mod tests {
             // `wait::within` does at the snapshot budget.
             let counted = Arc::clone(&ran);
             let op = lanes.run("o/r", priority, move || {
-                counted.fetch_add(1, Ordering::SeqCst);
+                counted.fetch_add(1, Ordering::SeqCst)
             });
-            assert!(tokio::time::timeout(Duration::ZERO, op).await.is_err());
+            assert!(
+                timeout(Duration::ZERO, op).await.is_err(),
+                "the caller gave up"
+            );
 
             release.send(()).unwrap();
             holder.await.unwrap().unwrap();
@@ -867,14 +933,14 @@ mod tests {
     #[tokio::test]
     async fn quiescence_reports_work_still_in_flight() {
         let lanes = lanes();
-        tokio::time::timeout(Duration::from_secs(5), lanes.quiesced())
+        timeout(Duration::from_secs(5), lanes.quiesced())
             .await
             .expect("an idle registry is already quiescent");
 
         let (release, holder) = hold(&lanes, Priority::Background).await;
         assert_eq!(lanes.inflight(), 1);
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), lanes.quiesced())
+            timeout(Duration::from_millis(100), lanes.quiesced())
                 .await
                 .is_err(),
             "a drain must not call a running git write finished"
@@ -882,7 +948,7 @@ mod tests {
 
         release.send(()).unwrap();
         holder.await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), lanes.quiesced())
+        timeout(Duration::from_secs(5), lanes.quiesced())
             .await
             .expect("the job landed");
         assert_eq!(lanes.inflight(), 0);
@@ -918,29 +984,8 @@ mod tests {
         for handle in queued {
             handle.await.unwrap().unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), lanes.quiesced())
+        timeout(Duration::from_secs(5), lanes.quiesced())
             .await
             .expect("everything accepted eventually landed");
-    }
-
-    /// Step the fake clock until `condition` holds.
-    ///
-    /// Advancing in a loop, rather than once, because the lane arms its idle
-    /// deadline when it *observes* an empty queue — which may be after a single
-    /// `advance` has already happened, leaving a deadline in a future the clock
-    /// never reaches. Real time has no such race; a hand-wound clock does, and the
-    /// loop is the price of not waiting a real minute. The reap itself is observed
-    /// rather than awaited: nothing in the public surface signals "a lane exited",
-    /// and adding a channel for a test to watch would be a production seam that
-    /// exists only for the test.
-    async fn advance_until(clock: &TestClock, step: Duration, condition: impl Fn() -> bool) {
-        for _ in 0..200 {
-            if condition() {
-                break;
-            }
-            clock.advance(step);
-            tokio::time::sleep(crate::wait::TICK).await;
-        }
-        assert!(condition(), "condition never held");
     }
 }

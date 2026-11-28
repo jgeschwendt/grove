@@ -13,8 +13,9 @@
 use crate::vocab::wire_enum;
 
 wire_enum! {
-    /// An `error.code` on the HTTP surface. Distinct from `grove_ops::Error::code` —
-    /// that taxonomy classifies an *operation*'s failure and drives the engine's
+    /// An `error.code` on the HTTP surface.
+    ///
+    /// Distinct from `grove_ops::Error::code` — that taxonomy classifies an *operation*'s failure and drives the engine's
     /// terminal/transient split; this one classifies a *request*'s and drives the HTTP
     /// status. The two are unrelated partitions and both are contract.
     ///
@@ -33,6 +34,7 @@ wire_enum! {
         /// A required body parameter is missing or malformed — 422.
         InvalidRequest => "invalid_request",
         /// A sync the daemon could not even decide on — 422, with `data.reason`.
+        ///
         /// Distinct from a sync that ran and reported a diverged trunk, which is not
         /// a failure at all: the engine records the note and the snapshot publishes
         /// it (carried law 9 — reported, never forced).
@@ -70,7 +72,7 @@ mod tests {
 
     #[test]
     fn all_is_free_of_duplicates() {
-        let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
+        let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
         seen.sort_unstable();
         let len = seen.len();
         seen.dedup();
@@ -81,6 +83,7 @@ mod tests {
     /// than being an accident of the derive.
     #[test]
     fn an_unknown_code_fails_to_decode() {
-        assert!(serde_json::from_str::<ErrorCode>("\"teapot\"").is_err());
+        let err = serde_json::from_str::<ErrorCode>("\"teapot\"").unwrap_err();
+        assert!(err.is_data(), "{err}");
     }
 }

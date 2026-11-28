@@ -21,13 +21,17 @@
 //! [`Config::new`]: crate::Config::new
 //! [`Config::from_env`]: crate::Config::from_env
 
+use std::fs;
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use grove_api::events::Event;
 use grove_ops::clock::{Clock, Deadline};
+use grove_ops::roots::{adopt, list};
 use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::boot::BootState;
 use crate::events::EventBus;
@@ -48,16 +52,25 @@ const MANIFEST: &str = "manifest.toml";
 /// does, and so does dropping every [`crate::ReconcileNudge`] that feeds it.
 #[derive(Debug)]
 pub struct Watcher {
+    handle: JoinHandle<()>,
     stop: mpsc::Sender<()>,
-    handle: tokio::task::JoinHandle<()>,
 }
 
 impl Watcher {
+    /// Ask the watcher to stop, and wait for it.
+    #[inline]
+    pub async fn shutdown(self) {
+        // either call fails only when the task is already gone, which is the goal
+        self.stop.send(()).await.unwrap_or_default();
+        self.handle.await.unwrap_or_default();
+    }
+
     /// Start watching `home`, consuming `nudges` as one of its triggers.
     ///
     /// Creates `home` if it is not there — v1's `mkdir_p!` at init. A daemon pointed
     /// at a home nobody has used yet must still be able to watch for the manifest
     /// that is about to appear.
+    #[inline]
     #[must_use]
     pub fn start(
         home: PathBuf,
@@ -67,18 +80,12 @@ impl Watcher {
         nudges: mpsc::Receiver<()>,
         fs_watch: bool,
     ) -> Self {
-        if let Err(e) = std::fs::create_dir_all(&home) {
-            tracing::warn!(home = %home.display(), error = %e, "could not create the grove home");
+        if let Err(error) = fs::create_dir_all(&home) {
+            tracing::warn!(home = %home.display(), error = %error, "could not create the grove home");
         }
         let (stop, stop_rx) = mpsc::channel(1);
         let handle = tokio::spawn(run(home, boot, clock, events, nudges, fs_watch, stop_rx));
-        Self { stop, handle }
-    }
-
-    /// Ask the watcher to stop, and wait for it.
-    pub async fn shutdown(self) {
-        let _ = self.stop.send(()).await;
-        let _ = self.handle.await;
+        Self { handle, stop }
     }
 }
 
@@ -90,13 +97,28 @@ impl Watcher {
 /// starves every other task including the one carrying the stop signal. Retiring the
 /// receiver retires the branch: `None` here parks, which is what "this trigger is
 /// gone" actually means.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the lazy mailbox arm of run's select!; only the tests call it a second time"
+    )
+)]
 async fn next_nudge(nudges: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
-    match nudges {
-        Some(nudges) => nudges.recv().await,
-        None => std::future::pending().await,
+    match nudges.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => pending().await,
     }
 }
 
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio::select! expands to a remainder"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "the watcher task's entry point, handed to tokio::spawn"
+)]
 async fn run(
     home: PathBuf,
     boot: Arc<BootState>,
@@ -107,16 +129,17 @@ async fn run(
     mut stop: mpsc::Receiver<()>,
 ) {
     let mut nudges = Some(nudges);
-    // `fs` is held for the task's lifetime: dropping a `notify` watcher unregisters
-    // it. It is also read once, as the "is there any trigger left?" test below.
-    let (fs, mut fs_events) = if fs_watch {
+    // `fs_guard` is held for the task's lifetime: dropping a `notify` watcher
+    // unregisters it. It is also read once, as the "is there any trigger left?" test
+    // below.
+    let (fs_guard, mut fs_events) = if fs_watch {
         match watch_manifest(&home) {
             Ok((watcher, rx)) => (Some(watcher), rx),
-            Err(e) => {
+            Err(error) => {
                 // Not fatal, by design: the nudge path is the reliable one, and a
                 // daemon that refused to start because a platform watcher was
                 // unavailable would be trading a real capability for a redundant one.
-                tracing::warn!(error = %e, "manifest watcher unavailable");
+                tracing::warn!(error = %error, "manifest watcher unavailable");
                 (None, mpsc::unbounded_channel().1)
             }
         }
@@ -159,16 +182,16 @@ async fn run(
             _ = stop.recv() => break,
             nudge = next_nudge(&mut nudges) => match nudge {
                 // Every trigger arms the same debounce; one already armed absorbs it.
-                Some(()) => { armed.get_or_insert_with(|| clock.deadline(DEBOUNCE)); }
+                Some(()) => { armed = armed.or_else(|| Some(clock.deadline(DEBOUNCE))); }
                 // Nobody can nudge us any more. With no filesystem watch either
                 // there is no trigger left, so the task is finished rather than
                 // parked forever on a closed channel.
-                None if fs.is_none() => break,
+                None if fs_guard.is_none() => break,
                 // With one, the fs watch is now the only trigger — so drop the dead
                 // receiver rather than re-reading `None` from it forever.
                 None => retire_nudges = true,
             },
-            Some(()) = fs_events.recv() => { armed.get_or_insert_with(|| clock.deadline(DEBOUNCE)); },
+            Some(()) = fs_events.recv() => { armed = armed.or_else(|| Some(clock.deadline(DEBOUNCE))); },
             Some(()) = done_rx.recv() => {
                 running = false;
                 // A trigger that arrived mid-run is honored exactly once, however
@@ -200,16 +223,20 @@ async fn run(
 /// microseconds. Failure-tolerant in both directions — an error logs and skips the
 /// broadcast (announcing a set we could not read would be worse than silence), and a
 /// panic still reports completion so a pending trigger is honored.
+#[expect(
+    clippy::single_call_fn,
+    reason = "run's conditional step, kept apart for the rule its doc states"
+)]
 fn spawn_adopt(
     home: PathBuf,
     boot: Arc<BootState>,
     events: EventBus,
     done: mpsc::UnboundedSender<()>,
 ) {
-    tokio::spawn(async move {
-        let work = tokio::task::spawn_blocking(move || {
-            grove_ops::roots::adopt(&home)?;
-            grove_ops::roots::list(&home)
+    drop(tokio::spawn(async move {
+        let work = spawn_blocking(move || {
+            drop(adopt(&home)?);
+            list(&home)
         })
         .await;
         let read = match work {
@@ -219,15 +246,16 @@ fn spawn_adopt(
                 events.publish(Event::RootsChanged { roots });
                 Ok(())
             }
-            Ok(Err(e)) => Err(format!("{e:#}")),
-            Err(e) => Err(e.to_string()),
+            Ok(Err(error)) => Err(format!("{error:#}")),
+            Err(error) => Err(error.to_string()),
         };
-        if let Err(e) = &read {
-            tracing::warn!(error = %e, "roots adopt failed");
+        if let Some(error) = read.as_ref().err() {
+            tracing::warn!(error = %error, "roots adopt failed");
         }
         boot.derived(read);
-        let _ = done.send(());
-    });
+        // a send fails only when the watcher is gone, and nobody then awaits the pass
+        done.send(()).unwrap_or_default();
+    }));
 }
 
 /// Watch `home` for writes to its `manifest.toml`.
@@ -236,6 +264,10 @@ fn spawn_adopt(
 /// object write under `code/` through the filter. Matched on **basename**, as v1
 /// matched it — a platform watcher reports the temp file and the rename under
 /// several path spellings, and the one thing they agree on is the final name.
+#[expect(
+    clippy::single_call_fn,
+    reason = "run's conditional step, kept apart for its doc"
+)]
 fn watch_manifest(
     home: &Path,
 ) -> notify::Result<(notify::RecommendedWatcher, mpsc::UnboundedReceiver<()>)> {
@@ -251,7 +283,7 @@ fn watch_manifest(
         {
             // Unbounded and non-blocking: this runs on the platform watcher's own
             // thread, which must never be parked by our debounce.
-            let _ = tx.send(());
+            tx.send(()).unwrap_or_default();
         }
     })?;
     watcher.watch(home, RecursiveMode::NonRecursive)?;
@@ -264,49 +296,62 @@ mod tests {
     use crate::boot::BootState;
     use crate::events::EventBus;
     use crate::logs::LogRing;
+    use crate::wait::TICK;
     use grove_api::BootStatus;
     use grove_api::events::Event;
     use grove_ops::clock::{Clock, Deadline, TestClock};
+    use grove_ops::manifest::add_root;
+    use grove_ops::roots::manifest_path;
     use grove_ops::testfix;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::mpsc as std_mpsc;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime};
     use tempfile::TempDir;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::runtime::Builder;
+    use tokio::sync::{broadcast, mpsc, oneshot};
+    use tokio::task::spawn_blocking;
+    use tokio::time::{sleep, timeout};
+    use tracing::subscriber::set_default;
     use tracing_subscriber::layer::SubscriberExt as _;
+
+    /// A clock on which every deadline has already passed — a zero debounce — and
+    /// which reports its first reading.
+    struct Expired {
+        clock: TestClock,
+        read: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl Clock for Expired {
+        fn deadline(&self, _: Duration) -> Deadline {
+            Deadline::at(self.now())
+        }
+
+        fn now(&self) -> Instant {
+            let taken = self.read.lock().unwrap().take();
+            if let Some(read) = taken {
+                read.send(()).unwrap();
+            }
+            self.clock.now()
+        }
+
+        fn wall(&self) -> SystemTime {
+            self.clock.wall()
+        }
+    }
 
     /// The watcher's inputs and its one output.
     struct Harness {
         boot: Arc<BootState>,
-        watcher: Option<Watcher>,
         clock: Arc<TestClock>,
+        events: broadcast::Receiver<Event>,
         nudge: mpsc::Sender<()>,
-        events: tokio::sync::broadcast::Receiver<Event>,
+        watcher: Option<Watcher>,
     }
 
     impl Harness {
-        fn start(home: std::path::PathBuf, fs_watch: bool) -> Self {
-            let clock = Arc::new(TestClock::new());
-            let bus = EventBus::new();
-            let events = bus.subscribe();
-            let (nudge, nudges) = mpsc::channel(1);
-            let boot = Arc::new(BootState::new(&*clock));
-            let watcher = Watcher::start(
-                home,
-                Arc::clone(&boot),
-                clock.clone(),
-                bus,
-                nudges,
-                fs_watch,
-            );
-            Self {
-                boot,
-                watcher: Some(watcher),
-                clock,
-                nudge,
-                events,
-            }
-        }
-
         /// Wait for the next announcement, stepping the fake clock as we go.
         ///
         /// Stepping in a loop rather than once: the watcher arms its debounce when
@@ -315,10 +360,10 @@ mod tests {
         /// reaches. Real time has no such race. The outer bound is what keeps a
         /// wedged watcher a failing test rather than a hung suite.
         async fn announced(&mut self) -> Vec<String> {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            timeout(Duration::from_secs(10), async {
                 loop {
                     self.clock.advance(DEBOUNCE);
-                    let next = tokio::time::timeout(crate::wait::TICK, self.events.recv());
+                    let next = timeout(TICK, self.events.recv());
                     if let Ok(Ok(Event::RootsChanged { roots })) = next.await {
                         return roots;
                     }
@@ -326,6 +371,29 @@ mod tests {
             })
             .await
             .expect("no announcement arrived")
+        }
+
+        fn start(home: PathBuf, fs_watch: bool) -> Self {
+            let clock = Arc::new(TestClock::new());
+            let bus = EventBus::new();
+            let events = bus.subscribe();
+            let (nudge, nudges) = mpsc::channel(1);
+            let boot = Arc::new(BootState::new(&*clock));
+            let watcher = Watcher::start(
+                home,
+                Arc::clone(&boot),
+                Arc::<TestClock>::clone(&clock),
+                bus,
+                nudges,
+                fs_watch,
+            );
+            Self {
+                boot,
+                clock,
+                events,
+                nudge,
+                watcher: Some(watcher),
+            }
         }
 
         async fn stop(mut self) {
@@ -349,19 +417,19 @@ mod tests {
     async fn the_roots_read_lifts_booting_degrades_and_recovers() {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root(&tmp);
-        let manifest = grove_ops::roots::manifest_path(&home);
-        let good = std::fs::read_to_string(&manifest).unwrap();
+        let manifest = manifest_path(&home);
+        let good = fs::read_to_string(&manifest).unwrap();
         let mut harness = Harness::start(home, false);
         assert_eq!(harness.boot.status(), BootStatus::Booting);
-        harness.announced().await;
+        drop(harness.announced().await);
         assert_eq!(harness.boot.status(), BootStatus::Ready);
 
-        std::fs::write(&manifest, "[roots\n").unwrap();
+        fs::write(&manifest, "[roots\n").unwrap();
         harness.nudge.send(()).await.unwrap();
-        let reason = tokio::time::timeout(Duration::from_secs(10), async {
+        let reason = timeout(Duration::from_secs(10), async {
             loop {
                 harness.clock.advance(DEBOUNCE);
-                tokio::time::sleep(crate::wait::TICK).await;
+                sleep(TICK).await;
                 if let BootStatus::Degraded { reason } = harness.boot.status() {
                     return reason;
                 }
@@ -371,9 +439,9 @@ mod tests {
         .expect("a manifest that will not parse degrades the daemon");
         assert!(reason.starts_with("roots unreadable: "), "{reason}");
 
-        std::fs::write(&manifest, good).unwrap();
+        fs::write(&manifest, good).unwrap();
         harness.nudge.send(()).await.unwrap();
-        harness.announced().await;
+        drop(harness.announced().await);
         assert_eq!(harness.boot.status(), BootStatus::Ready);
         harness.stop().await;
     }
@@ -397,13 +465,13 @@ mod tests {
     async fn a_burst_of_nudges_debounces_into_one_announcement() {
         let tmp = TempDir::new().unwrap();
         let mut harness = Harness::start(testfix::home_with_root(&tmp), false);
-        harness.announced().await; // the boot announcement
+        drop(harness.announced().await); // the boot announcement
 
         for _ in 0..3 {
             harness.nudge.send(()).await.unwrap();
         }
         // Time has not moved, so the debounce has not elapsed.
-        tokio::time::sleep(crate::wait::TICK * 2).await;
+        sleep(TICK * 2).await;
         assert!(
             harness.events.try_recv().is_err(),
             "the debounce must hold until its budget elapses"
@@ -412,7 +480,7 @@ mod tests {
         assert_eq!(harness.announced().await, vec![testfix::SLUG.to_owned()]);
 
         // …and exactly one: the burst coalesced rather than queueing three passes.
-        tokio::time::sleep(crate::wait::TICK * 2).await;
+        sleep(TICK * 2).await;
         assert!(harness.events.try_recv().is_err(), "the burst coalesced");
         harness.stop().await;
     }
@@ -427,13 +495,12 @@ mod tests {
             Arc::new(TestClock::new()),
             tracing::Level::INFO,
         ));
-        let _logs =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(ring.layer()));
+        let _logs = set_default(tracing_subscriber::registry().with(ring.layer()));
         let mut lines = ring.subscribe();
         let tmp = TempDir::new().unwrap();
         // A file where the home's parent belongs.
         let blocker = tmp.path().join("blocker");
-        std::fs::write(&blocker, "").unwrap();
+        fs::write(&blocker, "").unwrap();
         let home = blocker.join("home");
 
         let mut harness = Harness::start(home.clone(), true);
@@ -445,9 +512,9 @@ mod tests {
             assert_eq!(lines.recv().await.unwrap().message, message);
         }
 
-        std::fs::remove_file(&blocker).unwrap();
-        grove_ops::manifest::add_root(
-            &grove_ops::roots::manifest_path(&home),
+        fs::remove_file(&blocker).unwrap();
+        add_root(
+            &manifest_path(&home),
             "o/later",
             "https://example.invalid/o/later.git",
         )
@@ -457,31 +524,11 @@ mod tests {
         harness.stop().await;
     }
 
-    /// A clock on which every deadline has already passed — a zero debounce — and
-    /// which reports its first reading.
-    struct Expired {
-        clock: TestClock,
-        read: Mutex<Option<oneshot::Sender<()>>>,
-    }
-
-    impl Clock for Expired {
-        fn now(&self) -> Instant {
-            if let Some(read) = self.read.lock().unwrap().take() {
-                read.send(()).unwrap();
-            }
-            self.clock.now()
-        }
-
-        fn deadline(&self, _: Duration) -> Deadline {
-            Deadline::at(self.now())
-        }
-    }
-
     /// A trigger that fires while an adopt is running is honored once that adopt
     /// lands: one more pass, with nothing further asking for it.
     #[test]
     fn a_trigger_during_an_adopt_runs_one_more_pass_after_it() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
             .build()
@@ -489,8 +536,8 @@ mod tests {
         runtime.block_on(async {
             // The runtime's one blocking thread is taken, so the boot adopt queues
             // behind it: the watcher is mid-run until this is released.
-            let (unblock, blocked) = std::sync::mpsc::channel::<()>();
-            let occupant = tokio::task::spawn_blocking(move || blocked.recv());
+            let (unblock, blocked) = std_mpsc::channel::<()>();
+            let occupant = spawn_blocking(move || blocked.recv());
             let (read, first_read) = oneshot::channel();
             let clock = Arc::new(Expired {
                 clock: TestClock::new(),
@@ -518,7 +565,7 @@ mod tests {
             unblock.send(()).unwrap();
             occupant.await.unwrap().unwrap();
             for pass in ["boot", "the trigger it held"] {
-                let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
+                let event = timeout(Duration::from_secs(10), events.recv()).await;
                 assert_eq!(
                     event.expect(pass).unwrap(),
                     Event::RootsChanged {
@@ -549,7 +596,7 @@ mod tests {
 
         nudges = None;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), super::next_nudge(&mut nudges))
+            timeout(Duration::from_millis(100), super::next_nudge(&mut nudges))
                 .await
                 .is_err(),
             "…and then parks: an arm that keeps answering is an arm the loop spins on"
@@ -573,9 +620,9 @@ mod tests {
     /// exactly 128 iterations per slice.)
     #[test]
     fn a_closed_nudge_channel_does_not_spin_the_watcher() {
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
+        let (done, finished) = std_mpsc::channel();
+        drop(thread::spawn(move || {
+            let runtime = Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
                 .build()
@@ -583,7 +630,7 @@ mod tests {
             runtime.block_on(async {
                 let tmp = TempDir::new().unwrap();
                 let home = tmp.path().join("home");
-                std::fs::create_dir_all(&home).unwrap();
+                fs::create_dir_all(&home).unwrap();
                 let (nudge, nudges) = mpsc::channel(1);
                 let watcher = Watcher::start(
                     home,
@@ -595,11 +642,11 @@ mod tests {
                 );
                 // What `axum::serve` returning does to the last nudge sender.
                 drop(nudge);
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+                sleep(Duration::from_secs(3600)).await;
                 watcher.shutdown().await;
             });
-            let _ = done.send(());
-        });
+            done.send(()).unwrap_or_default();
+        }));
 
         assert!(
             finished.recv_timeout(Duration::from_secs(10)).is_ok(),
@@ -616,7 +663,7 @@ mod tests {
     async fn slow_an_fs_write_to_the_manifest_announces() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&home).unwrap();
 
         let clock = Arc::new(TestClock::new());
         let bus = EventBus::new();
@@ -625,22 +672,24 @@ mod tests {
         let watcher = Watcher::start(
             home.clone(),
             Arc::new(BootState::new(&*clock)),
-            clock.clone(),
+            Arc::<TestClock>::clone(&clock),
             bus,
             nudges,
             true,
         );
 
         // Drain the boot announcement.
-        tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        drop(
+            timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         // Let the platform watcher arm before the write it is supposed to see.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(500)).await;
 
-        grove_ops::manifest::add_root(
-            &grove_ops::roots::manifest_path(&home),
+        add_root(
+            &manifest_path(&home),
             "o/by-hand",
             "https://example.invalid/o/by-hand.git",
         )
@@ -648,11 +697,11 @@ mod tests {
 
         // The fs event arms the debounce; the fake clock releases it. Advance in a
         // loop, since we cannot know when the platform delivered the event.
-        let announced = tokio::time::timeout(Duration::from_secs(20), async {
+        let announced = timeout(Duration::from_secs(20), async {
             loop {
                 clock.advance(DEBOUNCE);
                 if let Ok(Ok(Event::RootsChanged { roots })) =
-                    tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+                    timeout(Duration::from_millis(100), events.recv()).await
                     && !roots.is_empty()
                 {
                     return roots;

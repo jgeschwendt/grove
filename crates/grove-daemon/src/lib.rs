@@ -49,6 +49,11 @@
 //! [`Daemon::take_nudges`](app::Daemon::take_nudges), which means "I am driving
 //! convergence, not you". The HTTP contract suite does exactly that.
 
+#![expect(
+    clippy::pub_use,
+    reason = "the crate root is the surface consumers import from"
+)]
+
 pub mod app;
 pub mod boot;
 pub mod config;
@@ -63,6 +68,10 @@ pub mod routes;
 pub mod stream;
 mod wait;
 pub mod watcher;
+
+// a dev-dependency only the integration binary uses
+#[cfg(test)]
+use reqwest as _;
 
 pub use app::{AppState, Daemon, ReconcileNudge, ShutdownTrigger};
 pub use boot::BootState;

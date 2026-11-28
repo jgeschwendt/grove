@@ -41,13 +41,13 @@ edges:
 
 ## Anchors in this territory
 
-- ※ boot-degrade-sticky → src/boot.rs:72
-- ※ loopback-bind-gate → src/config.rs:192
-- ※ mutation-guard → src/guard.rs:102
-- ※ per-root-lane → src/lane.rs:174
-- ※ push-only → src/engine/mod.rs:364
-- ※ readiness-whitelist → src/guard.rs:25
-- ※ status-is-a-cache → src/engine/status.rs:52
-- ※ unauthenticated-api → src/guard.rs:40
+- ※ boot-degrade-sticky → src/boot.rs:74
+- ※ loopback-bind-gate → src/config.rs:214
+- ※ mutation-guard → src/guard.rs:105
+- ※ per-root-lane → src/lane.rs:192
+- ※ push-only → src/engine/mod.rs:674
+- ※ readiness-whitelist → src/guard.rs:26
+- ※ status-is-a-cache → src/engine/status.rs:62
+- ※ unauthenticated-api → src/guard.rs:41
 
 <!-- @end -->

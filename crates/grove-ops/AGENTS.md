@@ -41,17 +41,17 @@ hazards:
 
 ## Anchors in this territory
 
-- ※ clock-seam → tests/harness_meta.rs:279
-- ※ delete-before-undeclare → src/roots.rs:243
-- ※ files-authoritative → src/manifest.rs:351
-- ※ lane-is-callers → src/env.rs:129
-- ※ never-clobber → src/env.rs:526
-- ※ promote-attach-before-move → src/pool.rs:163
-- ※ reconcile-additive → src/worktrees.rs:290
-- ※ sync-never-forces → src/roots.rs:928
-- ※ test-reachability → tests/harness_meta.rs:150
-- ※ trunk-recovery-guard → src/roots.rs:863
-- ※ wire-error-codes → src/error.rs:48
-- ※ worktree-depth → src/pool.rs:60
+- ※ clock-seam → tests/harness_meta.rs:301
+- ※ delete-before-undeclare → src/roots.rs:343
+- ※ files-authoritative → src/manifest.rs:427
+- ※ lane-is-callers → src/env.rs:386
+- ※ never-clobber → src/env.rs:633
+- ※ promote-attach-before-move → src/pool.rs:212
+- ※ reconcile-additive → src/worktrees.rs:332
+- ※ sync-never-forces → src/roots.rs:1055
+- ※ test-reachability → tests/harness_meta.rs:148
+- ※ trunk-recovery-guard → src/roots.rs:997
+- ※ wire-error-codes → src/error.rs:62
+- ※ worktree-depth → src/pool.rs:99
 
 <!-- @end -->

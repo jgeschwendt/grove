@@ -39,17 +39,19 @@
 //! the weak entry it came from still holds the channel.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
 use super::Msg;
 
 /// The shared clone bound and its waiter registry. One per daemon, in [`super::Deps`].
+#[derive(Debug)]
 pub struct ClonePermits {
     state: Mutex<State>,
 }
 
+#[derive(Debug)]
 struct State {
     free: usize,
     /// Drivers whose try failed, oldest first, **at most one entry per driver**.
@@ -72,6 +74,7 @@ struct State {
 }
 
 /// One held permit; dropping it frees the slot and pokes a parked driver.
+#[derive(Debug)]
 pub struct ClonePermit(Arc<ClonePermits>);
 
 /// A freed permit's wake-up, carried by [`Msg::PermitFreed`] into the re-dispatched
@@ -79,9 +82,23 @@ pub struct ClonePermit(Arc<ClonePermits>);
 pub(super) struct Poke(Option<Arc<ClonePermits>>);
 
 impl ClonePermits {
-    /// A bound of `limit` concurrent clones.
+    /// Permits not held right now.
+    #[inline]
     #[must_use]
-    pub fn new(limit: usize) -> Self {
+    pub fn available(&self) -> usize {
+        self.lock().free
+    }
+
+    /// Poison is survivable: every critical section is a few counter updates and a
+    /// queue push or pop, so a panicking holder cannot have left the state half-built.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A bound of `limit` concurrent clones.
+    #[inline]
+    #[must_use]
+    pub const fn new(limit: usize) -> Self {
         Self {
             state: Mutex::new(State {
                 free: limit,
@@ -92,46 +109,6 @@ impl ClonePermits {
         }
     }
 
-    /// Permits not held right now.
-    #[must_use]
-    pub fn available(&self) -> usize {
-        self.lock().free
-    }
-
-    /// Pokes ever sent. One per release under contention, plus one per steal.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pokes(&self) -> u64 {
-        self.lock().pokes
-    }
-
-    /// Registry entries right now, live or dead, for the probes in `tests/engine.rs`.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn parked(&self) -> usize {
-        self.lock().parked.len()
-    }
-
-    /// Take a free permit, or `None` — never waits and never parks.
-    #[must_use]
-    pub fn try_acquire(self: &Arc<Self>) -> Option<ClonePermit> {
-        self.take(None)
-    }
-
-    /// Take a free permit, consuming the `poke` that re-drove this try if there is one.
-    /// `None` leaves the caller to [`park`](Self::park) once its lane is released.
-    pub(super) fn take(self: &Arc<Self>, poke: Option<Poke>) -> Option<ClonePermit> {
-        // Disarmed, not forgotten: its `Drop` must not decline what this consumes.
-        let consumed = poke.map(|mut poke| poke.0.take()).is_some();
-        self.settle(|s| {
-            s.poked -= usize::from(consumed);
-            (s.free > 0).then(|| {
-                s.free -= 1;
-                ClonePermit(Arc::clone(self))
-            })
-        })
-    }
-
     /// Queue `driver` for a poke. Called when the deferral lands, with the lane already
     /// released — so a permit freed since the failed try is still seen: it left
     /// `poked < free`, and this rebalance pokes for it.
@@ -139,18 +116,34 @@ impl ClonePermits {
     /// A driver already parked keeps its one entry and its place: a re-dispatch that
     /// defers again while still queued (a `RootsChanged`, say) adds nothing.
     pub(super) fn park(self: &Arc<Self>, driver: &mpsc::UnboundedSender<Msg>) {
-        self.settle(|s| {
+        self.settle(|state| {
             // Upgrading under the lock is safe: the temporary sender is never the
             // channel's last handle — the weak entry it came from still holds it — so
             // dropping it here cannot drop a stranded message.
-            let queued = s
-                .parked
-                .iter()
-                .any(|w| w.upgrade().is_some_and(|t| t.same_channel(driver)));
+            let queued = state.parked.iter().any(|weak| {
+                weak.upgrade()
+                    .is_some_and(|sender| sender.same_channel(driver))
+            });
             if !queued {
-                s.parked.push_back(driver.downgrade());
+                state.parked.push_back(driver.downgrade());
             }
         });
+    }
+
+    /// Registry entries right now, live or dead, for the probes in `tests/engine.rs`.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn parked(&self) -> usize {
+        self.lock().parked.len()
+    }
+
+    /// Pokes ever sent. One per release under contention, plus one per steal.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn pokes(&self) -> u64 {
+        self.lock().pokes
     }
 
     /// Apply `change` under the lock, poke parked drivers until every free permit has a
@@ -158,15 +151,16 @@ impl ClonePermits {
     fn settle<T>(self: &Arc<Self>, change: impl FnOnce(&mut State) -> T) -> T {
         let mut woken = Vec::new();
         let out = {
-            let mut s = self.lock();
-            let out = change(&mut s);
-            while s.poked < s.free
-                && let Some(driver) = s.parked.pop_front()
+            let mut state = self.lock();
+            let out = change(&mut state);
+            while state.poked < state.free
+                && let Some(driver) = state.parked.pop_front()
             {
-                s.poked += 1;
-                s.pokes += 1;
+                state.poked = state.poked.saturating_add(1);
+                state.pokes = state.pokes.saturating_add(1);
                 woken.push(driver);
             }
+            drop(state);
             out
         };
         // Built out here, never under the lock: a driver that is gone — un-upgradable,
@@ -175,29 +169,46 @@ impl ClonePermits {
         for weak in woken {
             let poke = Poke(Some(Arc::clone(self)));
             if let Some(driver) = weak.upgrade() {
-                let _ = driver.send(Msg::PermitFreed(poke));
+                driver.send(Msg::PermitFreed(poke)).unwrap_or_default();
             }
         }
         out
     }
 
-    /// Poison is survivable: every critical section is a few counter updates and a
-    /// queue push or pop, so a panicking holder cannot have left the state half-built.
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Take a free permit, consuming the `poke` that re-drove this try if there is one.
+    /// `None` leaves the caller to [`park`](Self::park) once its lane is released.
+    pub(super) fn take(self: &Arc<Self>, poke: Option<Poke>) -> Option<ClonePermit> {
+        // Disarmed, not forgotten: its `Drop` must not decline what this consumes.
+        let consumed = poke.map(|mut poke| poke.0.take()).is_some();
+        self.settle(|state| {
+            state.poked = state.poked.saturating_sub(usize::from(consumed));
+            (state.free > 0).then(|| {
+                state.free = state.free.saturating_sub(1);
+                ClonePermit(Arc::clone(self))
+            })
+        })
+    }
+
+    /// Take a free permit, or `None` — never waits and never parks.
+    #[inline]
+    #[must_use]
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ClonePermit> {
+        self.take(None)
     }
 }
 
 impl Drop for ClonePermit {
+    #[inline]
     fn drop(&mut self) {
-        self.0.settle(|s| s.free += 1);
+        self.0
+            .settle(|state| state.free = state.free.saturating_add(1));
     }
 }
 
 impl Drop for Poke {
     fn drop(&mut self) {
         if let Some(permits) = self.0.take() {
-            permits.settle(|s| s.poked -= 1);
+            permits.settle(|state| state.poked = state.poked.saturating_sub(1));
         }
     }
 }
@@ -205,6 +216,7 @@ impl Drop for Poke {
 #[cfg(test)]
 mod tests {
     use super::{ClonePermits, Msg, Poke};
+    use std::iter::repeat_with;
     use std::sync::Arc;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -216,18 +228,18 @@ mod tests {
     fn contended(n: usize) -> (Arc<ClonePermits>, super::ClonePermit, Vec<Mailbox>) {
         let permits = Arc::new(ClonePermits::new(1));
         let held = permits.try_acquire().unwrap();
-        let parked = (0..n)
-            .map(|_| {
-                let (tx, rx) = unbounded_channel();
-                permits.park(&tx);
-                (tx, rx)
-            })
-            .collect();
+        let parked = repeat_with(|| {
+            let (tx, rx) = unbounded_channel();
+            permits.park(&tx);
+            (tx, rx)
+        })
+        .take(n)
+        .collect();
         (permits, held, parked)
     }
 
-    fn poke((_, rx): &mut Mailbox) -> Option<Poke> {
-        match rx.try_recv() {
+    fn poke(mailbox: &mut Mailbox) -> Option<Poke> {
+        match mailbox.1.try_recv() {
             Ok(Msg::PermitFreed(poke)) => Some(poke),
             _ => None,
         }
@@ -253,7 +265,7 @@ mod tests {
     #[test]
     fn a_poke_nobody_takes_passes_to_the_next_parked_driver() {
         let (permits, held, mut parked) = contended(3);
-        parked.remove(0);
+        drop(parked.remove(0));
         drop(held);
         assert!(poke(&mut parked[1]).is_none());
         drop(poke(&mut parked[0]));

@@ -35,12 +35,12 @@ edges:
 
 ## Anchors in this territory
 
-- ※ apply-is-ungated → src/commands.rs:554
-- ※ busy-refuses-destructive → src/commands.rs:71
-- ※ cli-health-poll → src/server.rs:506
-- ※ reachability-tri-state → src/api.rs:140
-- ※ single-realizer → src/commands.rs:35
-- ※ stop-signals-drain → src/lib.rs:260
-- ※ upgrade-agent-kept → src/setup.rs:130
+- ※ apply-is-ungated → src/commands.rs:613
+- ※ busy-refuses-destructive → src/commands.rs:104
+- ※ cli-health-poll → src/server.rs:135
+- ※ reachability-tri-state → src/api.rs:309
+- ※ single-realizer → src/commands.rs:61
+- ※ stop-signals-drain → src/lib.rs:390
+- ※ upgrade-agent-kept → src/setup.rs:151
 
 <!-- @end -->

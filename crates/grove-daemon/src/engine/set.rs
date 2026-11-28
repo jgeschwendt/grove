@@ -10,7 +10,7 @@
 //! publishes `roots_changed` updates the engines for free, and the watcher stays
 //! single-purpose (discover and announce; the engines realize).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +18,12 @@ use std::time::Duration;
 use grove_api::events::Event;
 use grove_api::routes::RootStatusEntry;
 use grove_api::status::RootStatus;
+use grove_ops::roots;
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task;
 
 use super::{Deps, Engine};
+use crate::wait;
 
 /// How long a status read waits on one engine before reporting `unavailable`.
 ///
@@ -37,17 +40,55 @@ pub struct RootSet {
 }
 
 enum Msg {
+    Engine(String, oneshot::Sender<Option<Engine>>),
     /// Re-read the manifest and reconcile against it — the cold boot, and the
     /// recovery path when the bus tells us we missed events.
     Resync,
-    Engine(String, oneshot::Sender<Option<Engine>>),
+    Shutdown,
     Slugs(oneshot::Sender<Vec<String>>),
     /// Every running engine's status, or just one root's.
     Statuses(Option<String>, oneshot::Sender<Vec<RootStatusEntry>>),
-    Shutdown,
+}
+
+struct Set {
+    deps: Deps,
+    engines: BTreeMap<String, Engine>,
 }
 
 impl RootSet {
+    async fn ask<T>(&self, msg: impl FnOnce(oneshot::Sender<T>) -> Msg) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(msg(tx)).ok()?;
+        rx.await.ok()
+    }
+
+    /// The engine driving `slug`, if one is running.
+    #[inline]
+    pub async fn engine(&self, slug: &str) -> Option<Engine> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Msg::Engine(slug.to_owned(), tx)).ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Re-read the manifest and reconcile the engine set against it.
+    #[inline]
+    pub fn resync(&self) {
+        // a stopped set has nobody to tell
+        self.tx.send(Msg::Resync).unwrap_or_default();
+    }
+
+    /// Stop every engine and the set itself.
+    #[inline]
+    pub fn shutdown(&self) {
+        self.tx.send(Msg::Shutdown).unwrap_or_default();
+    }
+
+    /// The slugs with a running engine.
+    #[inline]
+    pub async fn slugs(&self) -> Vec<String> {
+        self.ask(Msg::Slugs).await.unwrap_or_default()
+    }
+
     /// Start the set, subscribing to `deps.events` and cold-booting from the
     /// manifest.
     ///
@@ -55,37 +96,21 @@ impl RootSet {
     /// broadcast, for v1's reason: the boot-time announcement can be published before
     /// this task subscribes, and a set that waited for it would sit empty until the
     /// next manifest change.
+    #[inline]
     #[must_use]
     pub fn start(deps: Deps) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let events = deps.events.subscribe();
-        tokio::spawn(
+        drop(tokio::spawn(
             Set {
                 deps,
-                engines: HashMap::new(),
+                engines: BTreeMap::new(),
             }
             .run(rx, events),
-        );
+        ));
         let set = Self { tx };
         set.resync();
         set
-    }
-
-    /// Re-read the manifest and reconcile the engine set against it.
-    pub fn resync(&self) {
-        let _ = self.tx.send(Msg::Resync);
-    }
-
-    /// The engine driving `slug`, if one is running.
-    pub async fn engine(&self, slug: &str) -> Option<Engine> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Msg::Engine(slug.to_owned(), tx)).ok()?;
-        rx.await.ok().flatten()
-    }
-
-    /// The slugs with a running engine.
-    pub async fn slugs(&self) -> Vec<String> {
-        self.ask(Msg::Slugs).await.unwrap_or_default()
     }
 
     /// Engine statuses for `POST /api/doctor` — scoped to `slug` when the request
@@ -94,31 +119,45 @@ impl RootSet {
     /// This is the only place `cloning` and `degraded` are observable: neither is
     /// derivable from disk, so a root mid-clone or stopped on a terminal fault is
     /// invisible to every other check doctor runs.
+    #[inline]
     pub async fn statuses(&self, slug: Option<&str>) -> Vec<RootStatusEntry> {
         let slug = slug.map(ToOwned::to_owned);
         self.ask(|reply| Msg::Statuses(slug, reply))
             .await
             .unwrap_or_default()
     }
-
-    /// Stop every engine and the set itself.
-    pub fn shutdown(&self) {
-        let _ = self.tx.send(Msg::Shutdown);
-    }
-
-    async fn ask<T>(&self, msg: impl FnOnce(oneshot::Sender<T>) -> Msg) -> Option<T> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(msg(tx)).ok()?;
-        rx.await.ok()
-    }
-}
-
-struct Set {
-    deps: Deps,
-    engines: HashMap<String, Engine>,
 }
 
 impl Set {
+    /// Start what is declared and not running, stop what is running and not
+    /// declared, and tell the survivors the manifest moved.
+    fn reconcile(&mut self, declared: Vec<String>) {
+        self.engines.retain(|slug, engine| {
+            let keep = declared.iter().any(|name| name == slug);
+            if !keep {
+                engine.stop();
+            }
+            keep
+        });
+        for slug in declared {
+            // Already running: it re-derives and re-dispatches a reconcile — the op
+            // is idempotent and worktrees may have changed out of band, so this
+            // fires even for a realized root. New: it starts with a reconcile
+            // already pending, so it needs no separate nudge.
+            if let Some(engine) = self.engines.get(&slug) {
+                engine.roots_changed();
+            } else {
+                let engine = Engine::start(self.deps.clone(), slug.clone());
+                drop(self.engines.insert(slug, engine));
+            }
+        }
+        tracing::debug!(engines = self.engines.len(), "engine set reconciled");
+    }
+
+    #[expect(
+        clippy::integer_division_remainder_used,
+        reason = "tokio::select! picks its first branch with %"
+    )]
     async fn run(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Msg>,
@@ -135,12 +174,10 @@ impl Set {
                         }
                     }
                     Some(Msg::Engine(slug, reply)) => {
-                        let _ = reply.send(self.engines.get(&slug).cloned());
+                        reply.send(self.engines.get(&slug).cloned()).unwrap_or_default();
                     }
                     Some(Msg::Slugs(reply)) => {
-                        let mut slugs: Vec<String> = self.engines.keys().cloned().collect();
-                        slugs.sort();
-                        let _ = reply.send(slugs);
+                        reply.send(self.engines.keys().cloned().collect()).unwrap_or_default();
                     }
                     Some(Msg::Statuses(slug, reply)) => self.spawn_statuses(slug.as_deref(), reply),
                     Some(Msg::Shutdown) | None => break,
@@ -168,45 +205,20 @@ impl Set {
         }
     }
 
-    /// Start what is declared and not running, stop what is running and not
-    /// declared, and tell the survivors the manifest moved.
-    fn reconcile(&mut self, declared: Vec<String>) {
-        self.engines.retain(|slug, engine| {
-            let keep = declared.iter().any(|d| d == slug);
-            if !keep {
-                engine.stop();
-            }
-            keep
-        });
-        for slug in declared {
-            // Already running: it re-derives and re-dispatches a reconcile — the op
-            // is idempotent and worktrees may have changed out of band, so this
-            // fires even for a realized root. New: it starts with a reconcile
-            // already pending, so it needs no separate nudge.
-            if let Some(engine) = self.engines.get(&slug) {
-                engine.roots_changed();
-            } else {
-                let engine = Engine::start(self.deps.clone(), slug.clone());
-                self.engines.insert(slug, engine);
-            }
-        }
-        tracing::debug!(engines = self.engines.len(), "engine set reconciled");
-    }
-
     /// Read every engine's status off the set's own task, so one slow engine does not
     /// stall the set's mailbox behind it.
     fn spawn_statuses(&self, slug: Option<&str>, reply: oneshot::Sender<Vec<RootStatusEntry>>) {
-        let engines: Vec<Engine> = match slug {
-            Some(slug) => self.engines.get(slug).cloned().into_iter().collect(),
-            None => self.engines.values().cloned().collect(),
-        };
+        let engines: Vec<Engine> = slug.map_or_else(
+            || self.engines.values().cloned().collect(),
+            |slug| self.engines.get(slug).cloned().into_iter().collect(),
+        );
         let clock = Arc::clone(&self.deps.clock);
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let budget = clock.deadline(STATUS_BUDGET);
             let mut out = Vec::with_capacity(engines.len());
             for engine in engines {
                 // On the injected clock, not tokio's — see `wait::within`.
-                let info = crate::wait::within(budget, &*clock, engine.status_info())
+                let info = wait::within(budget, &*clock, engine.status_info())
                     .await
                     .and_then(Result::ok);
                 out.push(RootStatusEntry {
@@ -217,14 +229,14 @@ impl Set {
             }
             // Degraded first, then by slug: the recovery channel for a wedged clone
             // must be the first thing an operator reads, not buried alphabetically.
-            out.sort_by(|a, b| {
-                let rank = |s: RootStatus| u8::from(s != RootStatus::Degraded);
-                rank(a.status)
-                    .cmp(&rank(b.status))
-                    .then_with(|| a.slug.cmp(&b.slug))
+            out.sort_by(|left, right| {
+                let rank = |status: RootStatus| u8::from(status != RootStatus::Degraded);
+                rank(left.status)
+                    .cmp(&rank(right.status))
+                    .then_with(|| left.slug.cmp(&right.slug))
             });
-            let _ = reply.send(out);
-        });
+            reply.send(out).unwrap_or_default();
+        }));
     }
 }
 
@@ -245,13 +257,13 @@ impl Set {
 /// destructive.
 async fn read_declared(home: &Path) -> Option<Vec<String>> {
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || grove_ops::roots::list(&home))
+    task::spawn_blocking(move || roots::list(&home))
         .await
-        .map_err(|e| tracing::warn!(error = %e, "reading declared roots panicked"))
+        .map_err(|error| tracing::warn!(error = %error, "reading declared roots panicked"))
         .ok()?
-        .map_err(
-            |e| tracing::warn!(error = %e, "reading declared roots failed; keeping every engine"),
-        )
+        .map_err(|error| {
+            tracing::warn!(error = %error, "reading declared roots failed; keeping every engine");
+        })
         .ok()
-        .map(|roots| roots.into_iter().map(|root| root.slug).collect())
+        .map(|list| list.into_iter().map(|root| root.slug).collect())
 }

@@ -3,37 +3,37 @@
   "landmarks": {
     "api-envelope": {
       "file": "crates/grove-api/src/envelope.rs",
-      "line": 30,
+      "line": 35,
       "node": "crates/grove-api"
     },
     "apply-is-ungated": {
       "file": "crates/grove/src/commands.rs",
-      "line": 554,
+      "line": 613,
       "node": "crates/grove"
     },
     "boot-degrade-sticky": {
       "file": "crates/grove-daemon/src/boot.rs",
-      "line": 72,
+      "line": 74,
       "node": "crates/grove-daemon"
     },
     "busy-refuses-destructive": {
       "file": "crates/grove/src/commands.rs",
-      "line": 71,
+      "line": 104,
       "node": "crates/grove"
     },
     "cli-health-poll": {
       "file": "crates/grove/src/server.rs",
-      "line": 506,
+      "line": 135,
       "node": "crates/grove"
     },
     "clock-seam": {
       "file": "crates/grove-ops/tests/harness_meta.rs",
-      "line": 279,
+      "line": 301,
       "node": "crates/grove-ops"
     },
     "delete-before-undeclare": {
       "file": "crates/grove-ops/src/roots.rs",
-      "line": 243,
+      "line": 343,
       "node": "crates/grove-ops"
     },
     "doc-gate": {
@@ -43,107 +43,107 @@
     },
     "files-authoritative": {
       "file": "crates/grove-ops/src/manifest.rs",
-      "line": 351,
+      "line": 427,
       "node": "crates/grove-ops"
     },
     "lane-is-callers": {
       "file": "crates/grove-ops/src/env.rs",
-      "line": 129,
+      "line": 386,
       "node": "crates/grove-ops"
     },
     "loopback-bind-gate": {
       "file": "crates/grove-daemon/src/config.rs",
-      "line": 192,
+      "line": 214,
       "node": "crates/grove-daemon"
     },
     "mutation-guard": {
       "file": "crates/grove-daemon/src/guard.rs",
-      "line": 102,
+      "line": 105,
       "node": "crates/grove-daemon"
     },
     "never-clobber": {
       "file": "crates/grove-ops/src/env.rs",
-      "line": 526,
+      "line": 633,
       "node": "crates/grove-ops"
     },
     "per-root-lane": {
       "file": "crates/grove-daemon/src/lane.rs",
-      "line": 174,
+      "line": 192,
       "node": "crates/grove-daemon"
     },
     "promote-attach-before-move": {
       "file": "crates/grove-ops/src/pool.rs",
-      "line": 163,
+      "line": 212,
       "node": "crates/grove-ops"
     },
     "push-only": {
       "file": "crates/grove-daemon/src/engine/mod.rs",
-      "line": 364,
+      "line": 674,
       "node": "crates/grove-daemon"
     },
     "reachability-tri-state": {
       "file": "crates/grove/src/api.rs",
-      "line": 140,
+      "line": 309,
       "node": "crates/grove"
     },
     "readiness-whitelist": {
       "file": "crates/grove-daemon/src/guard.rs",
-      "line": 25,
+      "line": 26,
       "node": "crates/grove-daemon"
     },
     "reconcile-additive": {
       "file": "crates/grove-ops/src/worktrees.rs",
-      "line": 290,
+      "line": 332,
       "node": "crates/grove-ops"
     },
     "single-realizer": {
       "file": "crates/grove/src/commands.rs",
-      "line": 35,
+      "line": 61,
       "node": "crates/grove"
     },
     "status-is-a-cache": {
       "file": "crates/grove-daemon/src/engine/status.rs",
-      "line": 52,
+      "line": 62,
       "node": "crates/grove-daemon"
     },
     "stop-signals-drain": {
       "file": "crates/grove/src/lib.rs",
-      "line": 260,
+      "line": 390,
       "node": "crates/grove"
     },
     "sync-never-forces": {
       "file": "crates/grove-ops/src/roots.rs",
-      "line": 928,
+      "line": 1055,
       "node": "crates/grove-ops"
     },
     "test-reachability": {
       "file": "crates/grove-ops/tests/harness_meta.rs",
-      "line": 150,
+      "line": 148,
       "node": "crates/grove-ops"
     },
     "trunk-recovery-guard": {
       "file": "crates/grove-ops/src/roots.rs",
-      "line": 863,
+      "line": 997,
       "node": "crates/grove-ops"
     },
     "unauthenticated-api": {
       "file": "crates/grove-daemon/src/guard.rs",
-      "line": 40,
+      "line": 41,
       "node": "crates/grove-daemon"
     },
     "upgrade-agent-kept": {
       "file": "crates/grove/src/setup.rs",
-      "line": 130,
+      "line": 151,
       "node": "crates/grove"
     },
     "wire-error-codes": {
       "file": "crates/grove-ops/src/error.rs",
-      "line": 48,
+      "line": 62,
       "node": "crates/grove-ops"
     },
     "worktree-depth": {
       "file": "crates/grove-ops/src/pool.rs",
-      "line": 60,
+      "line": 99,
       "node": "crates/grove-ops"
     }
   },
@@ -156,11 +156,11 @@
           "enforced_by": "crates/grove-ops/tests/harness_meta.rs",
           "id": "the-slow-tier-is-configured-and-inhabited",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/tests/harness_meta.rs:231",
+          "resolved": "crates/grove-ops/tests/harness_meta.rs:253",
           "text": "the slow tier is a NAMING convention enforced by a nextest filter — a test named slow_* is excluded by the default profile and included by ci — so a tier is visible at the call site and needs no registration; #[ignore] is forbidden, since an ignored test runs under neither profile",
           "verified": {
-            "digest": "b88dbd8cbce1a83dbf77fa8fa0dfd128c1bcf224135fb13f1800c107672261e6",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "40339a583129ace36bccd6d1ce3d7d31d72f03176bb7a6e2674dadaaab127aa6",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -188,11 +188,11 @@
           "enforced_by": null,
           "id": "files-authoritative",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/manifest.rs:351",
+          "resolved": "crates/grove-ops/src/manifest.rs:427",
           "text": "files are authoritative — manifest.toml is desired state, git on disk is actual state, and there is no database; every daemon-held status, pool count and log line is a cache",
           "verified": {
-            "digest": "5fd46bcf3b33924905906bd128156f8b1bde191fe0f71d50ae6283f5ba9674c0",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "386b8a57a4acea6ff4dfe1e724b4eadc9c8b3d56c84676a40a7de21d4be80076",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -200,11 +200,11 @@
           "enforced_by": "crates/grove-daemon/tests/engine.rs",
           "id": "push-only",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/engine/mod.rs:364",
+          "resolved": "crates/grove-daemon/src/engine/mod.rs:674",
           "text": "push-based convergence, no timers — an engine picks its next background op on an event, and a failure waits for the next event rather than a retry clock (the sanctioned exception carries its own invariant: crates/grove/cli-health-poll)",
           "verified": {
-            "digest": "4bd3cd269614c5f57821636b0e884fdf2e11010a94c6b62a229d44726f9c4453",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "fda13e05de61a38d5a03d4a7e11abe9639b2144334678f1b4f9538a6ecd7055a",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -212,11 +212,11 @@
           "enforced_by": null,
           "id": "single-realizer",
           "kind": "invariant",
-          "resolved": "crates/grove/src/commands.rs:35",
+          "resolved": "crates/grove/src/commands.rs:61",
           "text": "one realizer, ever — declaration is universal, but realization belongs to a reachable daemon and to the CLI only when none answers; a daemon that connects but does not answer is still a realizer, so the CLI declares and stops rather than racing it into a dual clone",
           "verified": {
-            "digest": "d308b54650af83cefdf7c8d3b3483022474d87850f29e91788d2230df846e232",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "6e9960cf59c2237ecc9f913a829e6e507ccc017768f41d77d8b82313b60fc805",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -224,11 +224,11 @@
           "enforced_by": "crates/grove-daemon/tests/engine.rs",
           "id": "status-is-a-cache",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/engine/status.rs:52",
+          "resolved": "crates/grove-daemon/src/engine/status.rs:62",
           "text": "reactivation is a cold boot — engine status is never persisted and is re-derived from disk, so the daemon may be killed and restarted with only the filesystem intact",
           "verified": {
             "digest": "fbf8ce1366a7a22bf5c8164168f03a5316909c0a69b0e524c1c653e5d44d98dc",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -263,11 +263,11 @@
           "enforced_by": "crates/grove-api/tests/wire_vocab.rs",
           "id": "wire-vocab-matches-fixture",
           "kind": "invariant",
-          "resolved": "crates/grove-api/tests/wire_vocab.rs:338",
+          "resolved": "crates/grove-api/tests/wire_vocab.rs:377",
           "text": "wire-vocab.json is a generated projection of the producing types (grove-ops for the operation vocabularies, grove-api for the HTTP ones), never hand-edited; the snapshot test fails on any drift, forcing a deliberate re-bless (BLESS_WIRE=1) plus a regen on each consuming side",
           "verified": {
-            "digest": "66b82f0d7336f6457a42a5c616493c06e2dd924914bfe319828249838db8767f",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "193d8b73bb484d786c355ff14c4caf1d622a666943611a6ab8de38cf13440020",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -318,11 +318,11 @@
           "enforced_by": null,
           "id": "apply-is-ungated",
           "kind": "hazard",
-          "resolved": "crates/grove/src/commands.rs:554",
+          "resolved": "crates/grove/src/commands.rs:613",
           "text": "`grove apply` is UNGATED, not safe: it is the only realizing command that never probes GET /api/health, so with a daemon up it reconciles every root off any lane while that root's engine may be inside the same call, racing git's locks. The gated path to the same convergence is `grove clone add` / POST /api/roots/reconcile.",
           "verified": {
             "digest": "885a37e87f5988674792c8cdf1a26b2597927b77ac4ee6b489b0a2e7ccdd9441",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -330,11 +330,11 @@
           "enforced_by": null,
           "id": "busy-refuses-destructive",
           "kind": "invariant",
-          "resolved": "crates/grove/src/commands.rs:71",
+          "resolved": "crates/grove/src/commands.rs:104",
           "text": "a busy daemon REFUSES rather than guessing, at exit 4, wherever there is no declare-only half to fall back on: a remove, since deleting in-process races the realizer and undeclaring alone leaves the bare for adopt to resurrect, and `grove sync`, which is a git write on the root and not a declaration at all",
           "verified": {
-            "digest": "b43d174ebda27754dd18d37c8aaa828e0c41de0820ac55da6010e3d3f085c320",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "d2de062c49fc9e32f7b9b94b84aa855ee6d32a1a763d6e3119a5ed8eec85e507",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -342,11 +342,11 @@
           "enforced_by": null,
           "id": "cli-health-poll",
           "kind": "invariant",
-          "resolved": "crates/grove/src/server.rs:506",
+          "resolved": "crates/grove/src/server.rs:135",
           "text": "`grove on` polls GET /api/health in a loop until ready — the sanctioned exception to the push-only rule: a one-shot CLI has no channel for the daemon it spawned to push readiness back",
           "verified": {
-            "digest": "2141ca7e3f79f128a601adebf8aede2be9c1b3143ef477b33705d76bb906c286",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "ca78fc162ef4bb0aa4a67e84e81cea7edfb38218cb555c0e664981ecb692b217",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -354,11 +354,11 @@
           "enforced_by": null,
           "id": "exit-code",
           "kind": "invariant",
-          "resolved": "crates/grove/src/error.rs:28",
+          "resolved": "crates/grove/src/error.rs:32",
           "text": "exit codes 1/3/4/5/6/7 are a published contract, and the grove_ops::Error to CliError map is what makes the offline codes reachable; an error envelope from the server is exit 1 carrying its code, its message AND error.data's detail, since two of the codes say nothing else",
           "verified": {
-            "digest": "a29912cefc1837407f1b61d6a03f94e8c4f01ed185191c7c960992b2a74dea8f",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "795d5aaa84858289106e237bd7b1356dbc1c378ac815e60809324a71c8d23189",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -366,11 +366,11 @@
           "enforced_by": null,
           "id": "reachability-tri-state",
           "kind": "invariant",
-          "resolved": "crates/grove/src/api.rs:140",
+          "resolved": "crates/grove/src/api.rs:309",
           "text": "only a connection-level failure means `no daemon`; a timeout or any other post-connect error is a daemon that exists and is slow, and must never trigger in-process realization",
           "verified": {
-            "digest": "566db73782d93e4e319b0569e3df3fc72aa1ffe124cbcbb59d6f89990ace2437",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "5898433da6bb25aa1b9285abe9b43c1375a385b43724d7782c77ba7c61f157a1",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -378,11 +378,11 @@
           "enforced_by": null,
           "id": "serves-another-home",
           "kind": "invariant",
-          "resolved": "crates/grove/src/api.rs:166",
+          "resolved": "crates/grove/src/api.rs:401",
           "text": "a daemon whose GET /api/health names a DIFFERENT home than the client was pointed at is not this home's realizer and reads as offline — GROVE_HOME and GROVE_BIND resolve independently, so without the identity on the wire a client scoped to one home delegates a destructive op to whatever answers the default bind and it is executed against the daemon's home",
           "verified": {
             "digest": "47fd6ce056ca449fc37313dc692d8b7c9bbc0b9867035729889786dcf7c034ae",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -390,11 +390,11 @@
           "enforced_by": "crates/grove/tests/cli_e2e.rs",
           "id": "stop-signals-drain",
           "kind": "invariant",
-          "resolved": "crates/grove/src/lib.rs:260",
+          "resolved": "crates/grove/src/lib.rs:390",
           "text": "SIGTERM, SIGINT and SIGHUP run the shutdown route's drain and exit 0 with an exit line, inside the server agent's ExitTimeOut; a daemon launchd owns is stopped by bootout and swapped by one kickstart -k, or by a reload from its plist when a managed launch constraint would trip the kickstart, never by a drain raced against KeepAlive's respawn",
           "verified": {
-            "digest": "af1ecd1dc01014bca1b68f30495968e1821e37290c0207c786157aed42382173",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "681c98dad5e7afdb92208c3e62e08304e7ef4653b334694b9d8bcc851829cb9e",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -402,11 +402,11 @@
           "enforced_by": "crates/grove/tests/setup_e2e.rs",
           "id": "upgrade-agent-kept",
           "kind": "invariant",
-          "resolved": "crates/grove/src/setup.rs:130",
+          "resolved": "crates/grove/src/setup.rs:151",
           "text": "`grove setup` writes, loads and reloads only the server agent, never the upgrade agent: that one is hotswap::ensure's alone, and setup runs inside the swap it started, where a bootout would kill that swap",
           "verified": {
-            "digest": "7985b6c69279c16f4d9a08d67836e92ea5ec89a92f4127bc944ba00b4028a58e",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "952cb09f9946e114d481debf38e14d278c4f830945c9b119ddb22f69e04906f0",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -442,11 +442,11 @@
           "enforced_by": null,
           "id": "api-envelope",
           "kind": "invariant",
-          "resolved": "crates/grove-api/src/envelope.rs:30",
+          "resolved": "crates/grove-api/src/envelope.rs:35",
           "text": "the envelope is tagged on its `ok` boolean, never on which of data/error is present, and error.data survives the round trip typed — a body that disagrees with its own tag is a decode error",
           "verified": {
-            "digest": "a3505b7dd0c8419b3b51934100cb69735ffa3fa23b7083ab8e9b8f318b5f42f8",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "d2749cc581a21bdd5196f9071c001cc0ecd3a378b6327de596fad457d7abbc50",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -454,11 +454,11 @@
           "enforced_by": null,
           "id": "classify-error",
           "kind": "invariant",
-          "resolved": "crates/grove-api/src/policy.rs:75",
+          "resolved": "crates/grove-api/src/policy.rs:64",
           "text": "the terminal/transient partition over grove_ops::Error is a total match with no catch-all, so a new error category stops the build until it is classified",
           "verified": {
-            "digest": "39506fe65e84ab831a62e0e1191b1321ca30b7b611c3d53f86c403e9e54f64ca",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "44436b65d4c6019c8aca937e9914f6d307c40eb378cf3f5667c3936e1a3f12ad",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -491,11 +491,11 @@
           "enforced_by": null,
           "id": "boot-degrade-sticky",
           "kind": "hazard",
-          "resolved": "crates/grove-daemon/src/boot.rs:72",
+          "resolved": "crates/grove-daemon/src/boot.rs:74",
           "text": "a degrade is STICKY: mark_ready never clears it, a successful roots read clears only the degrade a failed one set, and anything else only a fresh process clears. A boot-time degrade must survive the ready signal, or `grove upgrade`'s health smoke would accept the release that broke it.",
           "verified": {
             "digest": "612a6229efbe49e6715e8bd3ad09b8edb383bc0c2bf14f05ba6fb4cd7d7ba456",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -503,11 +503,11 @@
           "enforced_by": null,
           "id": "clonepermits",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/engine/permits.rs:49",
+          "resolved": "crates/grove-daemon/src/engine/permits.rs:50",
           "text": "a clone permit is TRIED at the head of a root's lane and never waited for there: waiting dispatch-side would hold a permit against roots whose lanes are free, and waiting inside the lane job holds the lane, so a handful of stalled clones would shed every other root's snapshot reads as unavailable while health still says ready. Failing the try, the job returns the lane at once and the driver parks in the shared registry; a freed permit pokes exactly one parked driver, which re-dispatches into the same try",
           "verified": {
             "digest": "018cf8ecc1c10534a144d3c5c90e0ae4d29f52bd0d7636513b690b083112d929",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -515,11 +515,11 @@
           "enforced_by": "crates/grove-daemon/tests/drain.rs",
           "id": "default-drain",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/app.rs:40",
+          "resolved": "crates/grove-daemon/src/app.rs:44",
           "text": "the graceful drain is BOUNDED — open responses first, then lane work, on one budget under the CLI's stop grace — because an SSE response finishes only when its body is written and one peer that stopped reading would otherwise hold every stop open until SIGKILL",
           "verified": {
             "digest": "ec6308359e0abeb405da6b0f300233cd5c8fc5e8ff4f5216c5249df9088d220c",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -527,11 +527,11 @@
           "enforced_by": null,
           "id": "loopback-bind-gate",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/config.rs:192",
+          "resolved": "crates/grove-daemon/src/config.rs:214",
           "text": "the daemon binds only a LITERAL loopback address and refuses a hostname rather than resolving it; there is no override, and the gate runs again at bind so a hand-built Config cannot slip past it",
           "verified": {
             "digest": "8a2d11c743fad6f1aad925953674387b2950cb16240910edeae3f28791ef742e",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -539,11 +539,11 @@
           "enforced_by": "crates/grove-daemon/tests/http_contract.rs",
           "id": "mutation-guard",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/guard.rs:102",
+          "resolved": "crates/grove-daemon/src/guard.rs:105",
           "text": "the mutation guard allows a state-changing request only with NO Origin (every non-browser client) or an Origin whose host is in a FIXED loopback set — never the request's own Host, which is what makes it a DNS-rebinding defense",
           "verified": {
-            "digest": "39a5d5e343f2e2a69809bb83087ba8af4e61fb8594d0dadd484ae7cc6aa48276",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "74e7fc302d7761c8bdb84dcf23d6d8f975a826e2965b0d910014bd64e8a5e142",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -551,11 +551,11 @@
           "enforced_by": null,
           "id": "next-status",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/engine/status.rs:53",
+          "resolved": "crates/grove-daemon/src/engine/status.rs:63",
           "text": "the status transition table is the one place a root's status changes: disk-ready always wins upward, a Derive preserves the driver-owned cloning/degraded transients, and a ReconcileError trusts disk plainly so no stale transient is stranded",
           "verified": {
             "digest": "fbf8ce1366a7a22bf5c8164168f03a5316909c0a69b0e524c1c653e5d44d98dc",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -563,11 +563,11 @@
           "enforced_by": null,
           "id": "per-root-lane",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/lane.rs:174",
+          "resolved": "crates/grove-daemon/src/lane.rs:192",
           "text": "every git-writing op for a root runs on that root's lane — reconcile (the warm-slot promote included), sync, fill, remove, worktree ops and doctor's converge — with three tiers draining foreground before read before background (reads yielding to waiting background after READ_DEPTH in a row) and no preemption of an op already running",
           "verified": {
-            "digest": "510b1e0f0df004a2fcdb9fa1be86f57dd14104e539f89168ec0fd7101b586abe",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "b1e3b23ce018090e1744b587b9c760c6fc3b8491e4fa3c03d3e52dbb14330561",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -575,11 +575,11 @@
           "enforced_by": "crates/grove-daemon/tests/http_contract.rs",
           "id": "readiness-whitelist",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/guard.rs:25",
+          "resolved": "crates/grove-daemon/src/guard.rs:26",
           "text": "the readiness gate 503s every non-whitelisted /api route while draining or degraded; the whitelist is exactly /api/health, /api/daemon/shutdown and /api/roots/reconcile, so state stays observable, a stop request stays reachable, and a daemon degraded by an unreadable manifest can be nudged to read it again",
           "verified": {
             "digest": "709f625faf2b2beb2dfecf6aa08a44249f9635b4542902784e10cdbe6fa491b4",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -587,11 +587,11 @@
           "enforced_by": "crates/grove-daemon/tests/http_contract.rs",
           "id": "sync",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/routes.rs:151",
+          "resolved": "crates/grove-daemon/src/routes.rs:179",
           "text": "POST /api/roots/sync is ACCEPT-ONLY and takes no lane of its own: it answers {sync: accepted} once the root's engine has recorded the request, so a burst coalesces through the engine's single background slot, and completion is observed on root_sync_changed / the snapshot's syncing+sync_note rather than returned. Declaredness is read off the manifest first (404), and a declared root no engine is driving is 503 — acknowledging there would be a request nothing recorded and a root_sync_changed no client ever sees",
           "verified": {
-            "digest": "9c59b5d8d348c9c100b26acd40e1fd549015d736db7aacb783bb72fb4e458ab7",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "1f765f589f48fabb17678eea4c8972b5a9d6855649fd74b9b39d48c060d917b5",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -599,11 +599,11 @@
           "enforced_by": null,
           "id": "unauthenticated-api",
           "kind": "hazard",
-          "resolved": "crates/grove-daemon/src/guard.rs:40",
+          "resolved": "crates/grove-daemon/src/guard.rs:41",
           "text": "the mutating API is UNAUTHENTICATED until served-mode auth lands; the loopback bind gate, the readiness gate and this fixed loopback allowlist — checked against every request's Host and every mutation's Origin — are the whole of the compensating control, and another app already on a loopback port can still present a loopback origin",
           "verified": {
             "digest": "5ef29b9294becba41a7b7d6322661d47d8e9bbccb36a60c741fa3c6b4fd52f72",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -637,11 +637,11 @@
           "enforced_by": "crates/grove-ops/tests/harness_meta.rs",
           "id": "clock-seam",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/tests/harness_meta.rs:279",
+          "resolved": "crates/grove-ops/tests/harness_meta.rs:301",
           "text": "every wall-clock read goes through the clock seam — Instant::now() appears only in grove_ops::clock, and budgets are absolute Deadlines rather than Durations re-based at each layer",
           "verified": {
-            "digest": "8124d2a64bb266f5aa40d99b13feef24e2bb070a56603baee1e856e8c502a494",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "01dafca6b777e6c41d4946976253d45a1c14e530b3d15bbf7c564d62b4bef812",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -649,11 +649,11 @@
           "enforced_by": null,
           "id": "create",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/worktrees.rs:108",
+          "resolved": "crates/grove-ops/src/worktrees.rs:142",
           "text": "the warm pool is claimed by the realizer, not by a caller: worktrees::create and worktrees::reconcile both promote a slot before cold-checking-out, so every path that realizes a declared worktree redeems the pool; and convergence runs both ways, fill adding a slot below target and reclaim giving the highest one back above it",
           "verified": {
-            "digest": "6ffc8eab9ca33a90e2fd8117a18e8fb9e9a51707ebb0f4753c22a67e0d4e7f2a",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "b98209b8126dcef2b634657ef90db103403e9e386a16b41615d92a114e52ad47",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -661,11 +661,11 @@
           "enforced_by": null,
           "id": "delete-before-undeclare",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/roots.rs:243",
+          "resolved": "crates/grove-ops/src/roots.rs:343",
           "text": "an explicit root removal deletes on disk BEFORE it undeclares, and that ordering is settled: undeclaring first lets the watcher's adopt, which runs off the lane, re-find the still-present bare and resurrect the root, while the declared-but-missing window it would close is invisible to reconcile — remove holds the root's lane throughout, and reconcile_one re-reads the declaration under that lane; a partial delete propagates before the undeclare, so the slug stays declared and visibly broken",
           "verified": {
-            "digest": "13cb4139fb4cfef994e519eebb2c3971c71747f221b8b2709ab4e42fd082ca57",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "f6533a5e7dbee58f9d3a27d38f6e1dbb3c98a4550851af83f4b8b2e294d85125",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -673,11 +673,11 @@
           "enforced_by": null,
           "id": "lane-is-callers",
           "kind": "hazard",
-          "resolved": "crates/grove-ops/src/env.rs:129",
+          "resolved": "crates/grove-ops/src/env.rs:386",
           "text": "this crate holds NO per-root mutex: its flock serializes the manifest, deliberately not git. Per-root git serialization is the caller's to supply, and a concurrent caller that does not supply it loses an invariant this crate was written against.",
           "verified": {
             "digest": "0fbbef54fed890ae8ff6a99dfab9c3ebde1d00072c558a1ffe385ff567d7761e",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -685,11 +685,11 @@
           "enforced_by": null,
           "id": "never-clobber",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/env.rs:526",
+          "resolved": "crates/grove-ops/src/env.rs:633",
           "text": "a share never destroys a human's or agent's file — only a symlink climbing to the trunk checkout exactly as grove writes it (or the legacy .trunk, or the old trunk in the one pass a trunk change runs before moving HEAD) is grove's own and may be repointed or GC'd; a real file, a directory or a foreign symlink is a reported conflict, and --fix backs it up before linking",
           "verified": {
-            "digest": "92975da8bcb1e94111f44e8fa99089bc43161bce5441c659eb85d382eb61de25",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "5d858612696180eadd1f093921b1f953d8ca12876da016575308b646d4a31440",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -697,11 +697,11 @@
           "enforced_by": null,
           "id": "promote-attach-before-move",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/pool.rs:163",
+          "resolved": "crates/grove-ops/src/pool.rs:212",
           "text": "promote attaches the branch IN the slot before the move, so any worktree that ever reaches the user path carries a branch and an interrupted promote is adoptable rather than a stranded detached orphan",
           "verified": {
-            "digest": "d5b0dbaeb7a6dbff80f7e38aea80615759e1bd18570a30bc7733a2de559f15e7",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "3bf7fe6cf4d676a33264944600a2f8fc4d8fc5e9fbb48f2945ca129b976ca994",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -709,11 +709,11 @@
           "enforced_by": null,
           "id": "reconcile-additive",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/worktrees.rs:290",
+          "resolved": "crates/grove-ops/src/worktrees.rs:332",
           "text": "worktree reconcile is two-way and additive and never deletes: create declared-but-missing, adopt in-git-but-undeclared, prune only git-level ghosts whose working tree is already gone",
           "verified": {
-            "digest": "d8ec42f61c8d8fe3a1298213b7df4bd6d962fa38bb9e20b31fc2529eb61177b6",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "fe627e342f82eb613aa412911a41f5c13afd351aea99c3116695ed9f3d213ba8",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -721,11 +721,11 @@
           "enforced_by": null,
           "id": "sync-never-forces",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/roots.rs:928",
+          "resolved": "crates/grove-ops/src/roots.rs:1055",
           "text": "a trunk carrying local commits is never forced, and uncommitted edits are carried across the fast-forward — sync reports diverged, or dirty only when an incoming commit would overwrite an edit, and stops",
           "verified": {
-            "digest": "28d550f9df226c63ae2529a5cf077aaa27b50f43cedbc8150053b82534f1e266",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "14f38c5a1fe8411838648eef97f364749571aaeafb6b5c86363553f16cba59eb",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -733,11 +733,11 @@
           "enforced_by": null,
           "id": "trunk-recovery-guard",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/roots.rs:863",
+          "resolved": "crates/grove-ops/src/roots.rs:997",
           "text": "a root whose trunk checkout vanished out of band is REPAIRED by re-adding the worktree from the bare already on disk, never by wiping the code dir; a re-clone is the last resort, refused when any other live worktree hangs off the bare (the pool's slots excluded by path) and refused again when the code dir holds anything at all or the bare holds an unpushed branch or a stash; and a root carrying a legacy layout, or a code dir holding any entry but .DS_Store, is refused outright — reconcile never clones into an occupied directory",
           "verified": {
-            "digest": "a3d9f4b7278e0633d0aeda307ab19a3c472a873ff0cc221967c94e435045f60a",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "6591450019e4532dbda5a6073e2e4cfd03d6d7609b1ce870851c74aea079b6eb",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -745,11 +745,11 @@
           "enforced_by": null,
           "id": "unsaved-work",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/roots.rs:305",
+          "resolved": "crates/grove-ops/src/roots.rs:410",
           "text": "a root removal refuses an UNDECLARED slug before any path reaches remove_dir_all, and refuses a declared one holding uncommitted tracked changes, unpushed commits on any local branch, a stash, or a code-dir entry that is no worktree of its bare unless the caller forces — <home>/code/<slug> is a real directory whether or not grove put it there, and the command that deletes N worktrees at once must not protect less than the one that deletes one",
           "verified": {
-            "digest": "c26a1ee7d3819efac6c222189e8aa51abdc2fbec18daab447b83e090eebfcbd4",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "b4d6cfd92062cee7db599fda3b527916d98d27009e5669605a267c0d702cdfba",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -757,11 +757,11 @@
           "enforced_by": "crates/grove-api/tests/wire_vocab.rs",
           "id": "wire-error-codes",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/error.rs:48",
+          "resolved": "crates/grove-ops/src/error.rs:62",
           "text": "every op failure carries one of seven stable snake_case codes (not_declared | not_ready | invalid_input | conflict | network | git | io); the daemon's engine reads the category to tell a terminal failure from a transient one",
           "verified": {
-            "digest": "74f0d74c5c6033865a48416aac6dac78179fe16a8935d73ff6181bf8a5f93d92",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "8680850f992a5543837828cc52d10682f09d51012f5232a0aef70ccc96c5bfcf",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         },
         {
@@ -769,11 +769,11 @@
           "enforced_by": null,
           "id": "worktree-depth",
           "kind": "invariant",
-          "resolved": "crates/grove-ops/src/pool.rs:60",
+          "resolved": "crates/grove-ops/src/pool.rs:99",
           "text": "worktree depth is load-bearing: every worktree is a direct sibling of the trunk checkout inside the code dir and shares materialize only there, so pool.fill adds a slot under roots/<slug>/pool, outside the code tree, and materializes nothing",
           "verified": {
-            "digest": "7c7b0ba99ec47e9950839c6bb188f180a29d639fe8589c494b42b0d212ab2f3a",
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "digest": "123206942656250a430a79bf04f6eaa673b27b5d5abd18614fac0243a89bc561",
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],
@@ -805,7 +805,7 @@
           "text": "these docs describe the system that exists — no migration copy, no `previously`, no decision narrative in the reference pages (decisions live on index.html) — and a change that invalidates a claim fixes the doc in the same commit; the stele gate catches a lost anchor and lock drift outright, and leashes a doc claim by churn, so re-reading is owed on a schedule rather than left to notice",
           "verified": {
             "digest": null,
-            "sha": "da62ce216214dd0098783f95c8965bbb49a6ff82"
+            "sha": "077621bc0acc587195cf22b1794510a8a27012af"
           }
         }
       ],

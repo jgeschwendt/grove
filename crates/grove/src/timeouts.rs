@@ -83,6 +83,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 mod tests {
+    use grove_daemon::app::DEFAULT_DRAIN;
+
     use super::{KILL, OPS, PROBE, STOP_GRACE};
 
     /// The relationships the constants exist to make checkable. A budget that
@@ -93,7 +95,7 @@ mod tests {
     fn the_budgets_stay_in_their_intended_order() {
         assert!(PROBE < STOP_GRACE, "a probe must not outlast a whole stop");
         assert!(
-            STOP_GRACE > grove_daemon::app::DEFAULT_DRAIN,
+            STOP_GRACE > DEFAULT_DRAIN,
             "the daemon must be able to finish draining inside `grove off`'s grace"
         );
         assert!(KILL < STOP_GRACE);

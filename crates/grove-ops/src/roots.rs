@@ -1,4 +1,5 @@
 //! Root lifecycle: declare a repo in the manifest, then realize it on disk.
+//!
 //! Manifest is desired state, git on disk is actual state, and reconcile drives
 //! actual → desired (clone what's declared-but-missing). Two reconciler halves:
 //! `adopt` (global discovery — declare undeclared bares, no clone) and
@@ -6,22 +7,171 @@
 //! shares). The Watcher calls `adopt` and the per-root engines call `reconcile_one`;
 //! `add` declares a root then realizes just that one via `reconcile_one`.
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, DirEntry, File, TryLockError};
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::wire::{AdoptStatus, ReconcileStatus};
-use crate::{Error, git, manifest};
+use crate::wire::{AdoptStatus, ReconcileStatus, WorktreeOutcomeStatus};
+use crate::{Error, env, git, layout, manifest, pool, worktrees};
 
+/// Written under `roots/<slug>` for the length of a clone, a repair or a trunk change
+/// and the passes after it; see [`clone_and_trunk`] and [`reconcile_one`].
+const CLONING_MARKER: &str = "cloning";
+
+/// The refusal a second realizer reports while the marker's lock is held.
+pub const IN_FLIGHT: &str =
+    "a clone or trunk change of this root is in flight in another realizer; nothing touched";
+
+/// Whether a [`remove`] surveys the root for unsaved work before deleting it.
+///
+/// The default is [`Removal::Guarded`]. `grove tree remove` inherits git's own
+/// refusal on a dirty checkout, and a root remove — whose blast radius is *every*
+/// worktree under it — must not be the one destructive command that protects less
+/// than the smaller one beside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match both gestures exhaustively"
+)]
+pub enum Removal {
+    /// Delete regardless — the operator said `--force`, which is the gesture that
+    /// distinguishes "I know what is in there" from "I didn't".
+    Forced,
+    /// Refuse with a [`Error::Conflict`] naming every worktree that holds
+    /// uncommitted tracked changes or unpushed commits, every unpushed branch, a
+    /// stash, and any code-dir entry that is not a worktree of the root.
+    Guarded,
+}
+
+/// A root's trunk with whether a change onto it is pending.
+///
+/// `Changing` while the bare's `HEAD` (`from`) still names another branch than
+/// [`trunk`] resolves (`to`) — a manifest edit `converge_trunk` has not yet made disk,
+/// or a hand-moved `HEAD` — else `Settled`.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match both states exhaustively"
+)]
+pub enum TrunkState {
+    /// The bare's `HEAD` names a branch other than the declared trunk.
+    Changing {
+        /// The branch the bare's `HEAD` names now.
+        from: String,
+        /// The trunk the manifest declares.
+        to: Trunk,
+    },
+    /// The bare's `HEAD` already names the declared trunk.
+    Settled {
+        /// The declared trunk.
+        trunk: Trunk,
+    },
+}
+
+/// Per-root outcome of a `reconcile_one` or an `adopt`.
+///
+/// The two halves report different vocabularies over the same shape, so the status is
+/// the type parameter: `Applied` (the default) is a reconcile outcome,
+/// `Applied<AdoptStatus>` a discovery one. That is what lets the daemon's engine
+/// classify a reconcile result with a *total* match — `adopted`/`skipped` cannot reach
+/// it to need a catch-all arm.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct Applied<S = ReconcileStatus> {
+    /// The root's slug.
+    pub slug: String,
+    /// What the pass did to it.
+    pub status: S,
+    /// The branch it was cloned onto, when a clone ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Why it failed or was skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Report of a [`sync`]: the fetch landed (or the op errored), the trunk outcome,
+/// the tip the root now sits at, and how many stale warm slots were recycled.
+#[derive(Debug, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct SyncReport {
+    /// Whether the fetch landed.
+    pub fetched: bool,
+    /// `updated | already_current | diverged | dirty` — see `git::FastForward`.
+    pub trunk: git::FastForward,
+    /// The trunk's HEAD after the op — the tip new pool slots should sit at.
+    pub tip: String,
+    /// How many warm slots at another tip were recycled.
+    pub stale_slots_pruned: usize,
+}
+
+/// The root's trunk: its branch, its directory name, and the checkout's path.
+///
+/// One value rather than three lookups, because the three must never disagree — the
+/// directory name is [`worktrees::name_for`] of the branch, and every consumer
+/// that opens the trunk, links a share through it or fast-forwards it needs both
+/// halves.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read every field and build it as a literal"
+)]
+pub struct Trunk {
+    /// The branch grove integrates on.
+    pub branch: String,
+    /// The absolute path of the trunk's checkout.
+    pub dir: PathBuf,
+    /// The directory the branch checks out under.
+    pub name: String,
+}
+
+impl TrunkState {
+    /// The trunk either way: the declared one, pending or not.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "binding through &self needs default binding modes; ref patterns are linted too"
+    )]
+    pub const fn trunk(&self) -> &Trunk {
+        match self {
+            Self::Changing { to: trunk, .. } | Self::Settled { trunk } => trunk,
+        }
+    }
+}
+
+/// The declarative manifest's path under `home`.
 #[must_use]
+#[inline]
 pub fn manifest_path(home: &Path) -> PathBuf {
     home.join("manifest.toml")
 }
 
-/// Everything grove owns for a root — `roots/<slug>`: the bare (`bare/`), the warm
-/// pool (`pool/`), and the in-flight-clone marker. Nothing a human writes belongs
-/// here, and nothing of a root lives anywhere else but here and its [`code_dir`].
+/// Everything grove owns for a root — `roots/<slug>`.
+///
+/// It holds the bare (`bare/`), the warm pool (`pool/`), and the in-flight-clone
+/// marker. Nothing a human writes belongs here, and nothing of a root lives anywhere
+/// else but here and its [`code_dir`].
 ///
 /// Published rather than crate-private: the daemon's engine derives a root's status
 /// by asking whether the bare and the trunk are both there, and v1 duplicated exactly
@@ -29,15 +179,18 @@ pub fn manifest_path(home: &Path) -> PathBuf {
 /// the layout that a rename would have split silently. One process now, so one
 /// definition.
 #[must_use]
+#[inline]
 pub fn root_dir(home: &Path, slug: &str) -> PathBuf {
     home.join("roots").join(slug)
 }
 
-/// A root's checkouts, and only checkouts — `code/<slug>`. Every entry is a git
-/// worktree of the root's bare, which is what lets an editor, a `find`, or an
-/// operator's eye read the directory without an "except grove's own" clause. The one
-/// tolerated stranger is `.DS_Store`; see [`foreign_entries`].
+/// A root's checkouts, and only checkouts — `code/<slug>`.
+///
+/// Every entry is a git worktree of the root's bare, which is what lets an editor, a
+/// `find`, or an operator's eye read the directory without an "except grove's own"
+/// clause. The one tolerated stranger is `.DS_Store`; see [`foreign_entries`].
 #[must_use]
+#[inline]
 pub fn code_dir(home: &Path, slug: &str) -> PathBuf {
     home.join("code").join(slug)
 }
@@ -48,41 +201,31 @@ pub fn code_dir(home: &Path, slug: &str) -> PathBuf {
 /// would make that directory look like a repository to every tool that walks upward,
 /// so `git status` under it errors and an editor opened there sees no working tree.
 #[must_use]
+#[inline]
 pub fn bare_dir(home: &Path, slug: &str) -> PathBuf {
     root_dir(home, slug).join("bare")
 }
 
-/// The root's trunk: the branch grove integrates on, the directory that branch
-/// checks out under, and the absolute path of that checkout.
-///
-/// One value rather than three lookups, because the three must never disagree — the
-/// directory name is [`crate::worktrees::name_for`] of the branch, and every consumer
-/// that opens the trunk, links a share through it or fast-forwards it needs both
-/// halves.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Trunk {
-    pub branch: String,
-    pub name: String,
-    pub dir: PathBuf,
-}
-
 /// Resolve a root's trunk: the manifest's `trunk` when the root declares one, else
-/// the bare's `HEAD` — which reconcile sets from that same declaration, so an
-/// adopted or undeclared root has a trunk too (whatever it was cloned onto).
+/// the bare's `HEAD`.
+///
+/// Reconcile sets `HEAD` from that same declaration, so an adopted or undeclared root
+/// has a trunk too (whatever it was cloned onto).
 ///
 /// The manifest is desired state and `HEAD` is actual state; reading desired first
 /// means a freshly-declared `trunk` resolves here before any convergence has run.
 /// This is the one place the trunk is resolved — nothing else spells its path.
+#[inline]
 pub fn trunk(home: &Path, slug: &str) -> Result<Trunk> {
     let declared = manifest::list(&manifest_path(home))?
         .into_iter()
-        .find(|r| r.slug == slug)
-        .and_then(|r| r.trunk);
+        .find(|root| root.slug == slug)
+        .and_then(|root| root.trunk);
     let branch = match declared {
         Some(branch) => branch,
         None => git::default_branch(&bare_dir(home, slug))?,
     };
-    let name = crate::worktrees::name_for(&branch);
+    let name = worktrees::name_for(&branch);
     Ok(Trunk {
         dir: code_dir(home, slug).join(&name),
         branch,
@@ -90,28 +233,10 @@ pub fn trunk(home: &Path, slug: &str) -> Result<Trunk> {
     })
 }
 
-/// A root's trunk with whether a change onto it is pending: `Changing` while the bare's
-/// `HEAD` (`from`) still names another branch than [`trunk`] resolves (`to`) — a
-/// manifest edit `converge_trunk` has not yet made disk, or a hand-moved `HEAD` —
-/// else `Settled`.
-#[derive(Debug)]
-pub enum TrunkState {
-    Changing { from: String, to: Trunk },
-    Settled { trunk: Trunk },
-}
-
-impl TrunkState {
-    /// The trunk either way: the declared one, pending or not.
-    #[must_use]
-    pub fn trunk(&self) -> &Trunk {
-        match self {
-            Self::Changing { to: trunk, .. } | Self::Settled { trunk } => trunk,
-        }
-    }
-}
-
-/// Resolve [`TrunkState`]: [`trunk`], then the bare's `HEAD` once. The one place a
-/// pending trunk change is decided.
+/// Resolve [`TrunkState`]: [`trunk`], then the bare's `HEAD` once.
+///
+/// The one place a pending trunk change is decided.
+#[inline]
 pub fn trunk_state(home: &Path, slug: &str) -> Result<TrunkState> {
     let to = trunk(home, slug)?;
     let from = git::default_branch(&bare_dir(home, slug))?;
@@ -122,41 +247,29 @@ pub fn trunk_state(home: &Path, slug: &str) -> Result<TrunkState> {
     })
 }
 
-/// The trunk checkout's path, best-effort — for callers that only want a path and
-/// have nowhere to put a failure (a presence probe, a doctor row). A manifest that
-/// cannot be read falls back to the bare's `HEAD`, the trunk a converged root is on,
-/// and a git that cannot run to `<code>/main`, so the probe reports "missing" rather
-/// than blanking.
+/// The trunk checkout's path, best-effort.
+///
+/// For callers that only want a path and have nowhere to put a failure (a presence
+/// probe, a doctor row). A manifest that cannot be read falls back to the bare's
+/// `HEAD`, the trunk a converged root is on, and a git that cannot run to
+/// `<code>/main`, so the probe reports "missing" rather than blanking.
 ///
 /// **Anything that can report an error should call [`trunk`] instead** — it is the
 /// same lookup without the guess.
 #[must_use]
+#[inline]
 pub fn trunk_dir(home: &Path, slug: &str) -> PathBuf {
     trunk(home, slug).map_or_else(
         |_| {
             let head = git::default_branch(&bare_dir(home, slug));
-            code_dir(home, slug).join(crate::worktrees::name_for(&head.unwrap_or("main".into())))
+            code_dir(home, slug).join(worktrees::name_for(&head.unwrap_or_else(|_| "main".into())))
         },
-        |t| t.dir,
+        |found| found.dir,
     )
 }
 
-/// Per-root outcome of a `reconcile_one` or an `adopt`. The two halves report
-/// different vocabularies over the same shape, so the status is the type parameter:
-/// `Applied` (the default) is a reconcile outcome, `Applied<AdoptStatus>` a discovery
-/// one. That is what lets the daemon's engine classify a reconcile result with a
-/// *total* match — `adopted`/`skipped` cannot reach it to need a catch-all arm.
-#[derive(Debug, PartialEq, Serialize)]
-pub struct Applied<S = ReconcileStatus> {
-    pub slug: String,
-    pub status: S,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
 /// Declared roots (desired state).
+#[inline]
 pub fn list(home: &Path) -> Result<Vec<manifest::Root>, Error> {
     manifest::list(&manifest_path(home)).map_err(Error::io)
 }
@@ -164,11 +277,12 @@ pub fn list(home: &Path) -> Result<Vec<manifest::Root>, Error> {
 /// The declared root `slug` names, looked up before any caller builds a path from it:
 /// an invalid or non-canonical slug is `InvalidInput`, a valid one no root carries is
 /// `NotDeclared`.
+#[inline]
 pub fn declared(home: &Path, slug: &str) -> Result<manifest::Root, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;
     list(home)?
         .into_iter()
-        .find(|r| r.slug == slug)
+        .find(|root| root.slug == slug)
         .ok_or_else(|| Error::NotDeclared(format!("root not declared: {slug}")))
 }
 
@@ -179,6 +293,7 @@ pub fn declared(home: &Path, slug: &str) -> Result<manifest::Root, Error> {
 /// declared-but-unrealized (or mid-clone) is an ordinary, transient state the
 /// dashboard already renders via the engine's own `cloning`/`missing` status, so
 /// failing the whole read for it would blank the worktree list too.
+#[inline]
 pub fn trunk_status(home: &Path, slug: &str) -> Result<Option<git::Status>, Error> {
     let trunk = trunk_dir(home, slug);
     if !trunk.is_dir() {
@@ -190,30 +305,15 @@ pub fn trunk_status(home: &Path, slug: &str) -> Result<Option<git::Status>, Erro
 /// Declare a root (slug → url), then realize **just that root** (clone the one new
 /// bare via `reconcile_one`) — not a global reconcile. Returns a single-entry
 /// `Vec<Applied>` for the declared slug.
+#[inline]
 pub fn add(home: &Path, slug: &str, url: &str) -> Result<Vec<Applied>, Error> {
     manifest::add_root(&manifest_path(home), slug, url).map_err(Error::io)?;
     Ok(vec![reconcile_one(home, slug)?])
 }
 
-/// Whether a [`remove`] surveys the root for unsaved work before deleting it.
+/// Delete a root's on-disk repository **then** undeclare it — delete first.
 ///
-/// The default is [`Removal::Guarded`]. `grove tree remove` inherits git's own
-/// refusal on a dirty checkout, and a root remove — whose blast radius is *every*
-/// worktree under it — must not be the one destructive command that protects less
-/// than the smaller one beside it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Removal {
-    /// Refuse with a [`Error::Conflict`] naming every worktree that holds
-    /// uncommitted tracked changes or unpushed commits, every unpushed branch, a
-    /// stash, and any code-dir entry that is not a worktree of the root.
-    Guarded,
-    /// Delete regardless — the operator said `--force`, which is the gesture that
-    /// distinguishes "I know what is in there" from "I didn't".
-    Forced,
-}
-
-/// Delete a root's on-disk repository **then** undeclare it — delete first, so the
-/// removal sticks (D4).
+/// The removal sticks (D4).
 ///
 /// Undeclaring first opens a race: the Watcher's `adopt` runs on the manifest save,
 /// re-finds the still-present bare, and re-declares the slug — the engine then
@@ -241,10 +341,11 @@ pub enum Removal {
 /// root nesting with `slug` is an [`Error::Conflict`] in both modes, since `--force`
 /// discards the operator's own unsaved work, never a neighbour.
 // ※ delete-before-undeclare
+#[inline]
 pub fn remove(home: &Path, slug: &str, removal: Removal) -> Result<(), Error> {
     // Validate before building a path we `remove_dir_all` — a traversal slug
     // must never reach the filesystem here.
-    declared(home, slug)?;
+    drop(declared(home, slug)?);
     if let Some(why) = nesting(home, slug)? {
         return Err(Error::Conflict(why));
     }
@@ -260,7 +361,7 @@ pub fn remove(home: &Path, slug: &str, removal: Removal) -> Result<(), Error> {
     }
     for dir in [code_dir(home, slug), root_dir(home, slug)] {
         if dir.exists() {
-            std::fs::remove_dir_all(&dir)
+            fs::remove_dir_all(&dir)
                 .with_context(|| format!("remove {}", dir.display()))
                 .map_err(Error::io)?;
         }
@@ -273,7 +374,7 @@ pub fn remove(home: &Path, slug: &str, removal: Removal) -> Result<(), Error> {
 fn nesting(home: &Path, slug: &str) -> Result<Option<String>, Error> {
     Ok(list(home)?
         .into_iter()
-        .find(|r| r.slug != slug && manifest::nests(&r.slug, slug))
+        .find(|root| root.slug != slug && manifest::nests(&root.slug, slug))
         .map(|other| {
             format!(
                 "{slug} nests with declared root {}, so one's directories sit inside the \
@@ -302,37 +403,42 @@ fn nesting(home: &Path, slug: &str) -> Result<Option<String>, Error> {
 /// Best-effort by construction: a worktree git cannot read contributes nothing
 /// rather than blocking the remove — the guard exists to catch the ordinary "I
 /// forgot what was in there", not to be a lock.
+#[expect(
+    clippy::single_call_fn,
+    reason = "runs only on a guarded remove, and a stele claim anchors it by name"
+)]
 fn unsaved_work(home: &Path, slug: &str) -> Vec<String> {
     let bare = bare_dir(home, slug);
-    let name = |p: &Path| {
-        p.file_name()
-            .and_then(|n| n.to_str())
+    let name = |path: &Path| {
+        path.file_name()
+            .and_then(|part| part.to_str())
             .unwrap_or("?")
             .to_owned()
     };
     let registered = git::worktree_list(&bare).unwrap_or_default();
     let live: Vec<_> = registered
         .iter()
-        .filter(|wt| !crate::worktrees::under_pool(home, slug, &wt.path) && wt.path.is_dir())
+        .filter(|tree| !worktrees::under_pool(home, slug, &tree.path) && tree.path.is_dir())
         .collect();
     let mut unsaved: Vec<String> = live
         .iter()
-        .filter(|wt| {
-            let dirty =
-                git::status(&wt.path).is_ok_and(|s| s.staged + s.unstaged + s.conflicted > 0);
-            dirty || git::unpushed_count(&wt.path).is_ok_and(|n| n > 0)
+        .filter(|tree| {
+            let dirty = git::status(&tree.path)
+                .is_ok_and(|state| state.staged > 0 || state.unstaged > 0 || state.conflicted > 0);
+            dirty || git::unpushed_count(&tree.path).is_ok_and(|count| count > 0)
         })
-        .map(|wt| name(&wt.path))
+        .map(|tree| name(&tree.path))
         .collect();
     // A branch a live worktree has checked out was answered above, by the tree's name.
-    unsaved.extend(held_by_bare(&bare, |b| {
-        live.iter().any(|wt| wt.branch.as_deref() == Some(b))
+    unsaved.extend(held_by_bare(&bare, |branch| {
+        live.iter()
+            .any(|tree| tree.branch.as_deref() == Some(branch))
     }));
     unsaved.extend(
         foreign_entries(&code_dir(home, slug))
             .into_iter()
-            .filter(|e| !registered.iter().any(|wt| name(&wt.path) == *e))
-            .map(|e| format!("{e} (not grove's)")),
+            .filter(|entry| !registered.iter().any(|tree| name(&tree.path) == *entry))
+            .map(|entry| format!("{entry} (not grove's)")),
     );
     unsaved
 }
@@ -343,8 +449,8 @@ fn held_by_bare(bare: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
     let mut held: Vec<String> = git::unpushed_branches(bare)
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| !skip(b))
-        .map(|b| format!("branch {b}"))
+        .filter(|branch| !skip(branch))
+        .map(|branch| format!("branch {branch}"))
         .collect();
     if git::rev_parse(bare, "refs/stash").is_ok() {
         held.push("refs/stash".into());
@@ -352,11 +458,12 @@ fn held_by_bare(bare: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
     held
 }
 
-/// Per-root realize for one **declared** root: clone the declared-but-missing bare
-/// (gix, the bounded-timeout path), reconcile that root's worktrees (two-way
-/// additive), materialize its shares. Idempotent: a `present` root re-reconciles
-/// to a no-op (no re-clone). The bare-but-trunk-missing re-clone guard (re-clone
-/// only if no other live worktrees, else `failed`) is preserved.
+/// Per-root realize for one **declared** root.
+///
+/// Clone the declared-but-missing bare (gix, the bounded-timeout path), reconcile that
+/// root's worktrees (two-way additive), materialize its shares. Idempotent: a `present`
+/// root re-reconciles to a no-op (no re-clone). The bare-but-trunk-missing re-clone
+/// guard (re-clone only if no other live worktrees, else `failed`) is preserved.
 ///
 /// `Err` is reserved for not-declared / lookup faults; a clone or guard failure is
 /// an `Ok(Applied{status: Failed})` so one wedged root never aborts the rest.
@@ -365,6 +472,7 @@ fn held_by_bare(bare: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
 /// such a failure before anything is claimed, created or deleted: its directories are
 /// the other's, so a clone would write into the other's bare and a failed realize's
 /// cleanup would delete it.
+#[inline]
 pub fn reconcile_one(home: &Path, slug: &str) -> Result<Applied, Error> {
     let root = declared(home, slug)?;
     if let Some(why) = nesting(home, slug)? {
@@ -399,8 +507,8 @@ pub fn reconcile_one(home: &Path, slug: &str) -> Result<Applied, Error> {
             &root,
             claim.filter(|_| leftover || trunk_dir(home, &root.slug).exists()),
         ),
-        Err(e) => (
-            failed(&root.slug, format!("{e:#}")),
+        Err(err) => (
+            failed(&root.slug, format!("{err:#}")),
             claim.filter(|_| !leftover),
         ),
     };
@@ -413,37 +521,45 @@ pub fn reconcile_one(home: &Path, slug: &str) -> Result<Applied, Error> {
     // channel: the CLI prints it, and the daemon's log pipeline picks it up.
     // Kept off the wire — `Applied` is unchanged.
     if applied.status != ReconcileStatus::Failed {
-        match crate::worktrees::reconcile(home, slug) {
+        match worktrees::reconcile(home, slug) {
             Ok(report) => {
                 for line in reconcile_warnings(slug, &report) {
                     eprintln!("{line}");
                 }
             }
-            Err(e) => eprintln!("grove-ops WARN reconcile: failed for slug={slug}: {e:#}"),
+            Err(err) => eprintln!("grove-ops WARN reconcile: failed for slug={slug}: {err:#}"),
         }
-        let _ = crate::env::materialize(home, Some(slug), crate::env::Fix::Safe);
+        drop(env::materialize(home, Some(slug), env::Fix::Safe));
     }
     // The root is whole, so the marker goes — before the lock, which drops with
     // `claim`, so a realizer waiting on it wakes to a root with no marker at all.
     if claim.is_some() {
-        let _ = std::fs::remove_file(&marker);
+        drop(fs::remove_file(&marker));
     }
     Ok(applied)
 }
 
-/// One operator-facing warning line per worktree the reconcile could not recreate
-/// (`status == Failed`) — the observability half of the reconcile report. Pure and
+/// One operator-facing warning line per worktree the reconcile could not recreate.
+///
+/// `status == Failed` — the observability half of the reconcile report. Pure and
 /// separate from the emission so the surfaced content (slug, worktree, git error) is
 /// testable; the caller writes each line to stderr. A healthy report yields none.
-fn reconcile_warnings(slug: &str, report: &[crate::worktrees::WorktreeOutcome]) -> Vec<String> {
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "kept pure and apart from the emission so tests read its content"
+    )
+)]
+fn reconcile_warnings(slug: &str, report: &[worktrees::WorktreeOutcome]) -> Vec<String> {
     report
         .iter()
-        .filter(|o| o.status == crate::wire::WorktreeOutcomeStatus::Failed)
-        .map(|o| {
+        .filter(|outcome| outcome.status == WorktreeOutcomeStatus::Failed)
+        .map(|outcome| {
             format!(
                 "grove-ops WARN reconcile: could not recreate worktree slug={slug} name={} err={}",
-                o.name,
-                o.error.as_deref().unwrap_or("")
+                outcome.name,
+                outcome.error.as_deref().unwrap_or("")
             )
         })
         .collect()
@@ -480,22 +596,24 @@ fn reconcile_warnings(slug: &str, report: &[crate::worktrees::WorktreeOutcome]) 
 /// the look repeated under it — a racing realizer may have converged meanwhile — and
 /// it is left in `claim` for [`reconcile_one`] to hold through its passes. A no-op
 /// converge claims nothing, and a held marker is [`IN_FLIGHT`] with nothing touched.
-fn converge_trunk(home: &Path, slug: &str, claim: &mut Option<std::fs::File>) -> Result<()> {
+fn converge_trunk(home: &Path, slug: &str, claim: &mut Option<File>) -> Result<()> {
     let bare = bare_dir(home, slug);
     if !bare.exists() {
         return Ok(());
     }
-    let state = trunk_state(home, slug)?;
-    let want = state.trunk();
+    let (want, from) = match trunk_state(home, slug)? {
+        TrunkState::Changing { from, to } => (to, Some(from)),
+        TrunkState::Settled { trunk } => (trunk, None),
+    };
     let occupant = manifest::list_worktrees(&manifest_path(home), slug)
         .unwrap_or_default()
         .into_iter()
         // By directory, not spelling: on APFS a case twin is this checkout.
-        .find(|w| {
-            w.name == want.name
-                || crate::worktrees::same_dir(&code_dir(home, slug).join(&w.name), &want.dir)
+        .find(|tree| {
+            tree.name == want.name
+                || worktrees::same_dir(&code_dir(home, slug).join(&tree.name), &want.dir)
         });
-    if matches!(state, TrunkState::Settled { .. }) && occupant.is_none() {
+    if from.is_none() && occupant.is_none() {
         return Ok(());
     }
     if claim.is_none() {
@@ -508,15 +626,15 @@ fn converge_trunk(home: &Path, slug: &str, claim: &mut Option<std::fs::File>) ->
     // checkouts asking for one path, which no order of operations resolves — refuse,
     // naming both, rather than drop somebody's declaration or leave the trunk sitting
     // on a branch it does not name.
-    if let Some(w) = &occupant
-        && w.branch != want.branch
+    if let Some(tree) = occupant.as_ref()
+        && tree.branch != want.branch
     {
         bail!(
             "cannot move the trunk of {slug} to `{}`: worktree `{}` already occupies \
              that directory on branch `{}`; rename or remove it first",
             want.branch,
-            w.name,
-            w.branch
+            tree.name,
+            tree.branch
         );
     }
     if !git::branch_exists(&bare, &want.branch) {
@@ -526,29 +644,29 @@ fn converge_trunk(home: &Path, slug: &str, claim: &mut Option<std::fs::File>) ->
             want.branch
         );
     }
-    if let Some(w) = &occupant {
-        manifest::remove_worktree(&manifest_path(home), slug, &w.name)?;
+    if let Some(tree) = occupant.as_ref() {
+        manifest::remove_worktree(&manifest_path(home), slug, &tree.name)?;
     }
     if !want.dir.exists() {
         // The same prune `recover_trunk` opens with: a directory removed out-of-band
         // leaves a registration git refuses to re-add over.
-        let _ = git::worktree_prune(&bare);
+        drop(git::worktree_prune(&bare));
         git::worktree_add(&bare, &want.dir, &want.branch, None)?;
     }
-    if let TrunkState::Changing { from, .. } = &state {
+    if let Some(old) = from.as_deref() {
         // Shares first, while `HEAD` still names the old trunk: it is the one record of
         // which links and sources were grove's, and moving it forgets them — so a pass
         // with an error row leaves `HEAD` where it is, for the next event to retry.
-        if let Some(o) = crate::env::carry(home, slug, &crate::worktrees::name_for(from))
+        if let Some(row) = env::carry(home, slug, &worktrees::name_for(old))
             .into_iter()
-            .find(|o| o.status.is_error())
+            .find(|out| out.status.is_error())
         {
             bail!(
                 "cannot move the trunk of {slug} to `{}`: share `{}` in {} failed to carry: {}",
                 want.branch,
-                o.path,
-                o.worktree.as_deref().unwrap_or("the trunk"),
-                o.reason.unwrap_or_default()
+                row.path,
+                row.worktree.as_deref().unwrap_or("the trunk"),
+                row.reason.unwrap_or_default()
             );
         }
         git::set_head(&bare, &want.branch)?;
@@ -562,11 +680,14 @@ fn converge_trunk(home: &Path, slug: &str, claim: &mut Option<std::fs::File>) ->
 /// made whole, for `reconcile_one` to hold through its passes and then shed the marker;
 /// a refusal drops it and leaves the marker, so a crashed clone — or a root whose
 /// repair failed under it — stays visibly grove's.
-fn realize(
-    home: &Path,
-    root: &manifest::Root,
-    mut claim: Option<std::fs::File>,
-) -> (Applied, Option<std::fs::File>) {
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "a lazy step of reconcile_one; tests drive it directly"
+    )
+)]
+fn realize(home: &Path, root: &manifest::Root, mut claim: Option<File>) -> (Applied, Option<File>) {
     let bare = bare_dir(home, &root.slug);
     let trunk = trunk_dir(home, &root.slug);
 
@@ -604,14 +725,14 @@ fn realize(
             }
             // A racing realizer's repair may have landed since the look above.
             if trunk.exists() {
-                let _ = std::fs::remove_file(&marker);
+                drop(fs::remove_file(&marker));
                 return (present(&root.slug), None);
             }
         }
         if has_live_worktrees(home, &root.slug, &bare) {
             // A human's checkouts are no clone's leftover: a marker this call laid goes.
             if fresh {
-                let _ = std::fs::remove_file(&marker);
+                drop(fs::remove_file(&marker));
             }
             return (
                 failed(
@@ -625,7 +746,7 @@ fn realize(
         }
         match recover_trunk(home, &root.slug, &bare) {
             Ok(branch) => return (cloned(&root.slug, branch), claim),
-            Err(e) => {
+            Err(err) => {
                 // The re-clone deletes the bare too, and with it what no checkout
                 // shows: the guarded `remove` refuses over the same work.
                 let mut foreign = foreign_entries(&code_dir(home, &root.slug));
@@ -635,7 +756,7 @@ fn realize(
                         failed(
                             &root.slug,
                             format!(
-                                "could not recreate the trunk ({e:#}), and re-cloning would \
+                                "could not recreate the trunk ({err:#}), and re-cloning would \
                                  delete {}; move it aside, or \
                                  `grove clone remove` the root",
                                 foreign.join(", ")
@@ -644,8 +765,8 @@ fn realize(
                         None,
                     );
                 }
-                let _ = std::fs::remove_dir_all(code_dir(home, &root.slug));
-                let _ = std::fs::remove_dir_all(root_dir(home, &root.slug));
+                drop(fs::remove_dir_all(code_dir(home, &root.slug)));
+                drop(fs::remove_dir_all(root_dir(home, &root.slug)));
                 // The marker went with the root dir; the clone claims a fresh one.
                 claim = None;
             }
@@ -668,7 +789,7 @@ fn realize(
     // Both refuse rather than migrate or move: reconcile adds, never deletes, and the
     // migration is `grove doctor --fix`'s, where the operator asked for it.
     let dir = code_dir(home, &root.slug);
-    if let Some(legacy) = crate::layout::legacy(home, &root.slug) {
+    if let Some(legacy) = layout::legacy(home, &root.slug) {
         return (
             failed(
                 &root.slug,
@@ -697,23 +818,32 @@ fn realize(
 
     match clone_and_trunk(home, root, &bare, claim) {
         Ok((branch, claim)) => (cloned(&root.slug, branch), Some(claim)),
-        Err(e) => (failed(&root.slug, format!("{e:#}")), None),
+        Err(err) => (failed(&root.slug, format!("{err:#}")), None),
     }
 }
 
 /// Lay both halves of a root down: the bare under `roots/<slug>`, the trunk checkout
-/// under `code/<slug>`. Both directories are created here, because a root that exists
-/// at all exists in both trees.
+/// under `code/<slug>`.
+///
+/// Both directories are created here, because a root that exists at all exists in both
+/// trees.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the clone arm of realize, run only on an unrealized root; tests drive it directly"
+    )
+)]
 fn clone_and_trunk(
     home: &Path,
     root: &manifest::Root,
     bare: &Path,
-    claim: Option<std::fs::File>,
-) -> Result<(String, std::fs::File)> {
+    claim: Option<File>,
+) -> Result<(String, File)> {
     let dir = root_dir(home, &root.slug);
     let code = code_dir(home, &root.slug);
-    for d in [&dir, &code] {
-        std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+    for tree in [&dir, &code] {
+        fs::create_dir_all(tree).with_context(|| format!("create {}", tree.display()))?;
     }
 
     // A marker for the whole of the network clone, so `adopt` does not declare the
@@ -729,7 +859,7 @@ fn clone_and_trunk(
     // `reconcile_one` makes the root whole. It lives beside the bare rather than in
     // the code dir, which holds checkouts and nothing else.
     let marker = dir.join(CLONING_MARKER);
-    let Some(claim) = claim.map_or_else(|| claim_marker(&marker), |c| Ok(Some(c)))? else {
+    let Some(claim) = claim.map_or_else(|| claim_marker(&marker), |held| Ok(Some(held)))? else {
         bail!(IN_FLIGHT);
     };
     let cloned = git::clone_bare(&root.url, bare).and_then(|cloned_onto| {
@@ -740,34 +870,29 @@ fn clone_and_trunk(
         // and a declared one never spends a moment on the wrong branch.
         let branch = root.trunk.clone().unwrap_or(cloned_onto);
         git::set_head(bare, &branch)?;
-        let trunk = code.join(crate::worktrees::name_for(&branch));
+        let trunk = code.join(worktrees::name_for(&branch));
         git::worktree_add(bare, &trunk, &branch, None).map(|()| branch)
     });
     if cloned.is_err() {
-        let _ = std::fs::remove_file(&marker);
+        drop(fs::remove_file(&marker));
     }
     cloned.map(|branch| (branch, claim))
 }
 
-/// Written under `roots/<slug>` for the length of a clone, a repair or a trunk change
-/// and the passes after it; see [`clone_and_trunk`] and [`reconcile_one`].
-const CLONING_MARKER: &str = "cloning";
-
-/// The refusal a second realizer reports while the marker's lock is held.
-pub const IN_FLIGHT: &str =
-    "a clone or trunk change of this root is in flight in another realizer; nothing touched";
-
-/// Block until the clone or trunk change in flight on `slug` ends — its marker gone, or its lock
-/// released, a free leftover the retry then claims — and answer `true`; `false` at
-/// once only when the marker cannot be opened or locked at all, so a caller retrying
-/// on `true` never spins on a refusal no clone will clear.
+/// Block until the clone or trunk change in flight on `slug` ends.
+///
+/// Ended is its marker gone, or its lock released, a free leftover the retry then
+/// claims — and the answer is `true`; `false` at once only when the marker cannot be
+/// opened or locked at all, so a caller retrying on `true` never spins on a refusal no
+/// clone will clear.
 #[must_use]
+#[inline]
 pub fn await_clone(home: &Path, slug: &str) -> bool {
-    match std::fs::File::open(root_dir(home, slug).join(CLONING_MARKER)) {
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    match File::open(root_dir(home, slug).join(CLONING_MARKER)) {
+        Err(err) => err.kind() == ErrorKind::NotFound,
         Ok(marker) => match marker.try_lock() {
             Ok(()) => true,
-            Err(e) => matches!(e, std::fs::TryLockError::WouldBlock) && marker.lock().is_ok(),
+            Err(err) => matches!(err, TryLockError::WouldBlock) && marker.lock().is_ok(),
         },
     }
 }
@@ -775,54 +900,63 @@ pub fn await_clone(home: &Path, slug: &str) -> bool {
 /// Claim the marker — only a leftover one when `leftover`, answering `Ok(None)` when
 /// there is none — or the refusal to report while another realizer holds it, or,
 /// naming the file, when it cannot be opened, which no other realizer's exit will clear.
-fn claim_root(slug: &str, marker: &Path, leftover: bool) -> Result<Option<std::fs::File>, Applied> {
+fn claim_root(slug: &str, marker: &Path, leftover: bool) -> Result<Option<File>, Applied> {
     match (!leftover || marker.exists()).then(|| claim_marker(marker)) {
         None => Ok(None),
         Some(Ok(Some(claim))) => Ok(Some(claim)),
         Some(Ok(None)) => Err(failed(slug, IN_FLIGHT.into())),
-        Some(Err(e)) => Err(failed(slug, format!("{e:#}"))),
+        Some(Err(err)) => Err(failed(slug, format!("{err:#}"))),
     }
 }
 
-/// Create `marker` and take its exclusive flock without blocking: `None` while another
-/// realizer holds it (any lock error reads as held — backing off is the safe answer).
-/// The lock lives as long as the returned handle, and std opens it `O_CLOEXEC`, so no
-/// spawned git outlives it holding the lock. A lock on an inode the holder unlinked
-/// between our open and our lock is no claim: the next realizer creates a fresh marker
-/// and locks that, so the lock counts only while `marker` still names it.
-fn claim_marker(marker: &Path) -> Result<Option<std::fs::File>> {
-    let file =
-        std::fs::File::create(marker).with_context(|| format!("create {}", marker.display()))?;
-    Ok(file
-        .try_lock()
-        .ok()
-        .filter(|()| names(marker, &file))
-        .map(|()| file))
+/// Create `marker` and take its exclusive flock without blocking.
+///
+/// `None` while another realizer holds it (any lock error reads as held — backing off
+/// is the safe answer). The lock lives as long as the returned handle, and std opens
+/// it `O_CLOEXEC`, so no spawned git outlives it holding the lock. A lock on an inode
+/// the holder unlinked between our open and our lock is no claim: the next realizer
+/// creates a fresh marker and locks that, so the lock counts only while `marker` still
+/// names it.
+fn claim_marker(marker: &Path) -> Result<Option<File>> {
+    let file = File::create(marker).with_context(|| format!("create {}", marker.display()))?;
+    Ok((file.try_lock().is_ok() && names(marker, &file)).then_some(file))
 }
 
 /// Does `path` still name the inode `file` has open?
-fn names(path: &Path, file: &std::fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt;
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the inode check of claim_marker, which tests also drive directly"
+    )
+)]
+fn names(path: &Path, file: &File) -> bool {
     matches!((path.metadata(), file.metadata()),
-        (Ok(p), Ok(f)) if (p.dev(), p.ino()) == (f.dev(), f.ino()))
+        (Ok(left), Ok(right)) if (left.dev(), left.ino()) == (right.dev(), right.ino()))
 }
 
-/// Re-add the missing trunk checkout from the bare that is already on disk — the
-/// whole of the repair when a checkout, not a repository, is what went missing.
+/// Re-add the missing trunk checkout from the bare that is already on disk.
+///
+/// The whole of the repair when a checkout, not a repository, is what went missing.
 ///
 /// Pruning first is what makes it work at all: a checkout deleted out-of-band leaves
 /// a `prunable` registration under the bare's `worktrees/`, and git refuses to re-add
 /// a path it still believes is registered.
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step of realize, run only when the trunk checkout is missing"
+)]
 fn recover_trunk(home: &Path, slug: &str, bare: &Path) -> Result<String> {
-    let _ = git::worktree_prune(bare);
+    drop(git::worktree_prune(bare));
     let trunk = trunk(home, slug)?;
     git::worktree_add(bare, &trunk.dir, &trunk.branch, None)?;
     Ok(trunk.branch)
 }
 
-/// Names under a **code dir** that are not checkouts grove laid down, sorted — what a
-/// clone or a re-clone would have to write over. A code dir holds checkouts and only
-/// checkouts, so this is every entry in it bar one: `.DS_Store`, a Finder artefact
+/// Names under a **code dir** that are not checkouts grove laid down, sorted.
+///
+/// What a clone or a re-clone would have to write over. A code dir holds checkouts and
+/// only checkouts, so this is every entry in it bar one: `.DS_Store`, a Finder artefact
 /// that appears in any directory a Mac has looked at and that no operator chose to put
 /// there. An unreadable directory reports none: it is about to be created or
 /// re-created anyway, and a read error is not evidence of a human's files.
@@ -831,12 +965,12 @@ fn recover_trunk(home: &Path, slug: &str, bare: &Path) -> Result<String> {
 /// of the same directory — "is anything in there?" — and must get the realizer's
 /// answer, `.DS_Store` tolerance included.
 pub(crate) fn foreign_entries(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name != ".DS_Store")
         .collect();
     names.sort();
@@ -861,25 +995,28 @@ pub(crate) fn foreign_entries(dir: &Path) -> Vec<String> {
 /// can still own live checkouts), assume worktrees may exist and refuse the wipe. A
 /// genuinely partial clone has a valid bare, so this still re-clones cleanly.
 // ※ trunk-recovery-guard
+#[expect(
+    clippy::single_call_fn,
+    reason = "a lazy step of realize, run only when the trunk checkout is missing"
+)]
 fn has_live_worktrees(home: &Path, slug: &str, bare: &Path) -> bool {
     let trunk = trunk(home, slug).ok();
-    let trunk = trunk.as_ref().map(|t| t.name.as_str());
-    match git::worktree_list(bare) {
-        Ok(wts) => wts.iter().any(|wt| {
-            let is_trunk = wt
+    let trunk = trunk.as_ref().map(|found| found.name.as_str());
+    git::worktree_list(bare).map_or(true, |listed| {
+        listed.iter().any(|tree| {
+            let is_trunk = tree
                 .path
                 .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| trunk == Some(n));
-            !is_trunk && !crate::worktrees::under_pool(home, slug, &wt.path)
-        }),
-        Err(_) => true,
-    }
+                .and_then(|part| part.to_str())
+                .is_some_and(|part| trunk == Some(part));
+            !is_trunk && !worktrees::under_pool(home, slug, &tree.path)
+        })
+    })
 }
 
 fn cloned(slug: &str, branch: String) -> Applied {
     Applied {
-        slug: slug.to_string(),
+        slug: slug.to_owned(),
         status: ReconcileStatus::Cloned,
         default_branch: Some(branch),
         error: None,
@@ -888,7 +1025,7 @@ fn cloned(slug: &str, branch: String) -> Applied {
 
 fn failed(slug: &str, error: String) -> Applied {
     Applied {
-        slug: slug.to_string(),
+        slug: slug.to_owned(),
         status: ReconcileStatus::Failed,
         default_branch: None,
         error: Some(error),
@@ -897,27 +1034,17 @@ fn failed(slug: &str, error: String) -> Applied {
 
 fn present(slug: &str) -> Applied {
     Applied {
-        slug: slug.to_string(),
+        slug: slug.to_owned(),
         status: ReconcileStatus::Present,
         default_branch: None,
         error: None,
     }
 }
 
-/// Report of a [`sync`]: the fetch landed (or the op errored), the trunk outcome,
-/// the tip the root now sits at, and how many stale warm slots were recycled.
-#[derive(Debug, Serialize)]
-pub struct SyncReport {
-    pub fetched: bool,
-    /// `updated | already_current | diverged | dirty` — see `git::FastForward`.
-    pub trunk: git::FastForward,
-    /// The trunk's HEAD after the op — the tip new pool slots should sit at.
-    pub tip: String,
-    pub stale_slots_pruned: usize,
-}
-
-/// Sync one **ready** root with its remote: fetch the default branch (bounded,
-/// single-refspec), fast-forward the trunk checkout onto the tracking ref, then prune any
+/// Sync one **ready** root with its remote.
+///
+/// Fetch the default branch (bounded, single-refspec), fast-forward the trunk
+/// checkout onto the tracking ref, then prune any
 /// warm-pool slot stranded at a pre-sync tip (a stale slot defeats the pool's
 /// purpose; the engine's fill loop restores the target at the new tip). One lane
 /// call = atomic per root, like `reconcile_one`. Never forces: a diverged or
@@ -926,6 +1053,7 @@ pub struct SyncReport {
 /// exactly the slots a fresh `pool.fill` would no longer produce, whichever way
 /// the trunk outcome went.
 // ※ sync-never-forces
+#[inline]
 pub fn sync(home: &Path, slug: &str) -> Result<SyncReport, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;
     // Both halves of "not ready" name the path that is missing: the two are different
@@ -956,15 +1084,14 @@ pub fn sync(home: &Path, slug: &str) -> Result<SyncReport, Error> {
 
     // Recycle slots detached at any other commit. Best-effort per slot — a locked
     // slot is skipped, not fatal; the count reports what actually happened.
-    let mut pruned = 0;
-    for slot in crate::pool::slots(home, slug).map_err(Error::git)? {
-        let Ok(head) = git::rev_parse(&slot, "HEAD") else {
-            continue;
-        };
-        if head != tip && git::worktree_remove(&bare, &slot).is_ok() {
-            pruned += 1;
-        }
-    }
+    let pruned = pool::slots(home, slug)
+        .map_err(Error::git)?
+        .iter()
+        .filter(|slot| {
+            git::rev_parse(slot, "HEAD").is_ok_and(|head| head != tip)
+                && git::worktree_remove(&bare, slot).is_ok()
+        })
+        .count();
 
     Ok(SyncReport {
         fetched: true,
@@ -974,7 +1101,9 @@ pub fn sync(home: &Path, slug: &str) -> Result<SyncReport, Error> {
     })
 }
 
-/// The url `clone add` declares for what the operator typed. A GitHub `owner/name`
+/// The url `clone add` declares for what the operator typed.
+///
+/// A GitHub `owner/name`
 /// (optionally `github.com/`-prefixed) expands to the house's scp-style ssh URL; any
 /// other relative path is a local one and is pinned to `cwd`, because the manifest
 /// outlives the shell — the daemon that realizes it runs from `/`. URLs, scp-style
@@ -982,54 +1111,59 @@ pub fn sync(home: &Path, slug: &str) -> Result<SyncReport, Error> {
 /// relative path, which is never what `clone add` means by it, so a local path that
 /// shape needs a `./`.
 #[must_use]
+#[inline]
 pub fn clone_url(repo: &str, cwd: &Path) -> String {
-    let s = repo.trim().trim_end_matches('/');
-    let gh = s.strip_prefix("github.com/").unwrap_or(s);
+    let spec = repo.trim().trim_end_matches('/');
+    let stripped = spec.strip_prefix("github.com/").unwrap_or(spec);
     let shorthand = matches!(
-        gh.split('/').collect::<Vec<_>>().as_slice(),
+        stripped.split('/').collect::<Vec<_>>().as_slice(),
         [owner, name] if [owner, name].iter().all(|seg| {
             !seg.is_empty()
                 && !seg.starts_with('.')
-                && seg.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                && seg.chars().all(|ch| ch.is_ascii_alphanumeric() || "._-".contains(ch))
         })
     );
     if shorthand {
-        format!("git@github.com:{}.git", gh.trim_end_matches(".git"))
-    } else if manifest::is_relative_path(s) {
-        cwd.join(s.trim_start_matches("./")).display().to_string()
+        format!("git@github.com:{}.git", stripped.trim_end_matches(".git"))
+    } else if manifest::is_relative_path(spec) {
+        cwd.join(spec.trim_start_matches("./"))
+            .display()
+            .to_string()
     } else {
-        s.to_string()
+        spec.to_owned()
     }
 }
 
 /// Derive an `owner/repo` slug from a clone URL (https, ssh, or scp-style).
+#[inline]
 pub fn slug_from_url(url: &str) -> Result<String> {
-    let s = url.trim();
+    let spec = url.trim();
 
-    let rest = if let Some((_, after)) = s.split_once("://") {
-        after.split_once('/').map_or("", |x| x.1)
-    } else if s
+    let rest = if let Some((_, after)) = spec.split_once("://") {
+        after.split_once('/').map_or("", |split| split.1)
+    } else if spec
         .split_once(':')
         .is_some_and(|(host, _)| !host.contains('/'))
     {
         // scp-style, user or not: git's rule is a colon before any slash.
-        s.rsplit_once(':').map_or(s, |(_, p)| p)
+        spec.rsplit_once(':').map_or(spec, |(_, path)| path)
     } else {
-        s
+        spec
     };
 
     let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    let segs: Vec<&str> = rest.split('/').filter(|x| !x.is_empty()).collect();
+    let segs: Vec<&str> = rest.split('/').filter(|seg| !seg.is_empty()).collect();
 
-    match segs.as_slice() {
+    match *segs.as_slice() {
         [.., owner, repo] => Ok(format!("{owner}/{repo}")),
-        [repo] => Ok((*repo).to_string()),
+        [repo] => Ok(repo.to_owned()),
         [] => bail!("cannot derive slug from url: {url}"),
     }
 }
 
-/// Global discovery pass: adopt undeclared on-disk bare repos into the manifest,
-/// **no cloning, no worktree/share work** (that's `reconcile_one`'s job). Walks
+/// Global discovery pass: adopt undeclared on-disk bare repos into the manifest.
+///
+/// **No cloning, no worktree/share work** (that's `reconcile_one`'s job). Walks
 /// `roots/<org>/<name>/` (depth-2, dotfile dirs like `.trash` skipped at both levels)
 /// for the slugs, reads the origin URL of each slug's bare under [`bare_dir`], and
 /// declares any slug not already in the manifest. Idempotent and additive — never
@@ -1043,18 +1177,18 @@ pub fn slug_from_url(url: &str) -> Result<String> {
 /// checkouts of what is exactly the question — so a code dir with no root behind it is
 /// a doctor finding ([`crate::doctor::orphan_code_checks`]) rather than something to
 /// declare a root from.
+#[inline]
 pub fn adopt(home: &Path) -> Result<Vec<Applied<AdoptStatus>>, Error> {
     let tree = home.join("roots");
     if !tree.is_dir() {
         return Ok(vec![]);
     }
 
-    let declared: std::collections::HashSet<String> =
-        list(home)?.into_iter().map(|r| r.slug).collect();
+    let declared: HashSet<String> = list(home)?.into_iter().map(|root| root.slug).collect();
     let manifest = manifest_path(home);
     let mut adopted = Vec::new();
 
-    for org_entry in std::fs::read_dir(&tree)
+    for org_entry in fs::read_dir(&tree)
         .with_context(|| format!("read {}", tree.display()))
         .map_err(Error::io)?
     {
@@ -1071,7 +1205,7 @@ pub fn adopt(home: &Path) -> Result<Vec<Applied<AdoptStatus>>, Error> {
             }
         };
 
-        let Ok(repos) = std::fs::read_dir(org_entry.path()) else {
+        let Ok(repos) = fs::read_dir(org_entry.path()) else {
             continue;
         };
         for repo_entry in repos {
@@ -1122,58 +1256,49 @@ pub fn adopt(home: &Path) -> Result<Vec<Applied<AdoptStatus>>, Error> {
 
     // The watcher runs adopt on every manifest *save*, so this is where a pure
     // hand-edit reorder gets canonicalized (the declares above already sort via
-    // `write_doc`; this catches a save that declared nothing). Write-if-changed, so
+    // `sort_doc`; this catches a save that declared nothing). Write-if-changed, so
     // it doesn't loop on its own file-change event. Best-effort — a malformed save
     // mustn't fail the adopt.
-    let _ = manifest::canonicalize(&manifest);
+    drop(manifest::canonicalize(&manifest));
     Ok(adopted)
 }
 
-/// A directory name as a slug segment: UTF-8 passes through; a non-UTF-8 name is
-/// the `skipped` report line (a U+FFFD-laced `to_string_lossy` slug would no
-/// longer round-trip to the real directory, so it must never be minted). `org`
-/// prefixes the lossy rendering for a repo-level skip. Pure — the decision is
+/// A directory name as a slug segment: UTF-8 passes through.
+///
+/// A non-UTF-8 name is the `skipped` report line (a U+FFFD-laced `to_string_lossy`
+/// slug would no longer round-trip to the real directory, so it must never be minted).
+/// `org` prefixes the lossy rendering for a repo-level skip. Pure — the decision is
 /// unit-testable with a synthetic `OsStr`, since APFS won't host an invalid-UTF-8
 /// name to exercise the filesystem path.
-fn slug_segment(
-    name: &std::ffi::OsStr,
-    org: Option<&str>,
-) -> std::result::Result<String, Applied<AdoptStatus>> {
-    if let Some(s) = name.to_str() {
-        Ok(s.to_string())
-    } else {
+fn slug_segment(name: &OsStr, org: Option<&str>) -> Result<String, Applied<AdoptStatus>> {
+    name.to_str().map(str::to_owned).ok_or_else(|| {
         let lossy = name.to_string_lossy();
-        Err(skipped(&org.map_or_else(
-            || lossy.to_string(),
-            |org| format!("{org}/{lossy}"),
-        )))
-    }
+        Applied {
+            slug: org.map_or_else(|| lossy.to_string(), |org| format!("{org}/{lossy}")),
+            status: AdoptStatus::Skipped,
+            default_branch: None,
+            error: Some("non-UTF-8 directory name; cannot form a slug".into()),
+        }
+    })
 }
 
-/// A report line for a directory adoption skipped because its name isn't UTF-8.
-/// `name` is the lossy rendering — for the operator's eyes only, never used as a slug.
-fn skipped(name: &str) -> Applied<AdoptStatus> {
-    Applied {
-        slug: name.to_string(),
-        status: AdoptStatus::Skipped,
-        default_branch: None,
-        error: Some("non-UTF-8 directory name; cannot form a slug".into()),
-    }
-}
-
-fn is_adoptable_dir(entry: &std::fs::DirEntry) -> bool {
+fn is_adoptable_dir(entry: &DirEntry) -> bool {
     let name = entry.file_name();
     let name = name.to_string_lossy();
-    !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_dir())
+    !name.starts_with('.') && entry.file_type().is_ok_and(|kind| kind.is_dir())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testfix;
+    use std::fs::Permissions;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use tempfile::TempDir;
 
     fn fixture_repo(dir: &Path) {
-        crate::testfix::fixture_repo(dir);
+        testfix::fixture_repo(dir);
     }
 
     #[test]
@@ -1221,8 +1346,8 @@ mod tests {
         // single segment is kept as-is (the manifest key)
         assert_eq!(slug_from_url("r").unwrap(), "r");
         // nothing to derive
-        assert!(slug_from_url("").is_err());
-        assert!(slug_from_url("https://host/").is_err());
+        drop(slug_from_url("").unwrap_err());
+        drop(slug_from_url("https://host/").unwrap_err());
     }
 
     #[test]
@@ -1249,10 +1374,10 @@ mod tests {
         // Declaring a second root realizes only it — the first is untouched.
         let other = tmp.path().join("src2");
         fixture_repo(&other);
-        let applied = add(&home, "o/r2", other.to_str().unwrap()).unwrap();
-        assert_eq!(applied.len(), 1);
-        assert_eq!(applied[0].slug, "o/r2");
-        assert_eq!(applied[0].status, ReconcileStatus::Cloned);
+        let second = add(&home, "o/r2", other.to_str().unwrap()).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].slug, "o/r2");
+        assert_eq!(second[0].status, ReconcileStatus::Cloned);
     }
 
     /// Declare `trunk` the way a hand-edit or a git-sync would. There is no mutator
@@ -1260,10 +1385,9 @@ mod tests {
     /// only input.
     fn declare_trunk(home: &Path, slug: &str, branch: &str) {
         let path = manifest_path(home);
-        let mut doc: toml_edit::DocumentMut =
-            std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let mut doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
         doc["roots"][slug]["trunk"] = toml_edit::value(branch);
-        std::fs::write(&path, doc.to_string()).unwrap();
+        fs::write(&path, doc.to_string()).unwrap();
     }
 
     /// Who the trunk is and whether a change is pending are this module's answers
@@ -1271,8 +1395,8 @@ mod tests {
     #[test]
     fn only_roots_reads_the_bares_head() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for e in std::fs::read_dir(&src).unwrap().flatten() {
-            let (name, text) = (e.file_name(), std::fs::read_to_string(e.path()).unwrap());
+        for entry in fs::read_dir(&src).unwrap().flatten() {
+            let (name, text) = (entry.file_name(), fs::read_to_string(entry.path()).unwrap());
             assert!(
                 ["git.rs", "roots.rs"].contains(&name.to_str().unwrap())
                     || !text.contains("default_branch("),
@@ -1287,9 +1411,9 @@ mod tests {
     #[test]
     fn trunk_reads_the_declaration_and_falls_back_to_the_bares_head() {
         let tmp = TempDir::new().unwrap();
-        let home = crate::testfix::home_with_root(&tmp);
+        let home = testfix::home_with_root(&tmp);
         let code = code_dir(&home, "o/r");
-        crate::testfix::git(&bare_dir(&home, "o/r"), &["branch", "canary", "main"]);
+        testfix::git(&bare_dir(&home, "o/r"), &["branch", "canary", "main"]);
 
         let fallback = trunk(&home, "o/r").unwrap();
         assert_eq!(fallback.branch, "main");
@@ -1310,9 +1434,9 @@ mod tests {
 
         // An unreadable manifest is an error, never HEAD's guess at a trunk it hides;
         // only the best-effort path guesses, and through HEAD before `main`.
-        crate::git::set_head(&bare_dir(&home, "o/r"), "release/2.0").unwrap();
-        std::fs::write(manifest_path(&home), "[roots").unwrap();
-        assert!(trunk(&home, "o/r").is_err());
+        git::set_head(&bare_dir(&home, "o/r"), "release/2.0").unwrap();
+        fs::write(manifest_path(&home), "[roots").unwrap();
+        drop(trunk(&home, "o/r").unwrap_err());
         assert_eq!(trunk_dir(&home, "o/r"), code.join("release-2.0"));
     }
 
@@ -1325,7 +1449,7 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        crate::testfix::git(&src, &["branch", "canary", "main"]);
+        testfix::git(&src, &["branch", "canary", "main"]);
 
         manifest::add_root(&manifest_path(&home), "o/r", src.to_str().unwrap()).unwrap();
         declare_trunk(&home, "o/r", "canary");
@@ -1349,7 +1473,7 @@ mod tests {
     /// trunk change needs: two branches the root can integrate on, one at a time.
     fn fixture_repo_with_canary(dir: &Path) {
         fixture_repo(dir);
-        crate::testfix::git(dir, &["branch", "canary", "main"]);
+        testfix::git(dir, &["branch", "canary", "main"]);
     }
 
     fn declared_worktrees(home: &Path, slug: &str) -> Vec<manifest::Worktree> {
@@ -1361,9 +1485,9 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo_with_canary(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".env"]).unwrap();
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         let code = code_dir(&home, "o/r");
         (home, code)
     }
@@ -1375,18 +1499,18 @@ mod tests {
     fn a_refused_trunk_change_leaves_links_through_the_old_trunk_alone() {
         let tmp = TempDir::new().unwrap();
         let (home, code) = shared_root(&tmp);
-        crate::worktrees::create(&home, "o/r", "canary", "feature/y", Some("main")).unwrap();
+        worktrees::create(&home, "o/r", "canary", "feature/y", Some("main")).unwrap();
         declare_trunk(&home, "o/r", "canary");
         assert!(reconcile_one(&home, "o/r").unwrap().error.is_some());
 
-        let out = crate::env::materialize(&home, Some("o/r"), crate::env::Fix::Safe).unwrap();
+        let out = env::materialize(&home, Some("o/r"), env::Fix::Safe).unwrap();
         assert!(
             out.iter()
-                .any(|o| o.worktree.as_deref() == Some("feat") && o.status.is_conflict()),
+                .any(|row| row.worktree.as_deref() == Some("feat") && row.status.is_conflict()),
             "{out:?}"
         );
         assert_eq!(
-            std::fs::read_link(code.join("feat/.env")).unwrap(),
+            fs::read_link(code.join("feat/.env")).unwrap(),
             Path::new("../main/.env")
         );
     }
@@ -1404,26 +1528,26 @@ mod tests {
             let shares = [share, "config/db.toml"];
             manifest::add_share(&manifest_path(&home), "o/r", "symlink", &shares).unwrap();
             if share == ".k1" {
-                std::fs::write(code.join("main/.real"), "K").unwrap();
-                std::os::unix::fs::symlink(".real", code.join("main/.k1")).unwrap();
+                fs::write(code.join("main/.real"), "K").unwrap();
+                symlink(".real", code.join("main/.k1")).unwrap();
             } else {
-                std::fs::create_dir(code.join("main/.other")).unwrap();
+                fs::create_dir_all(code.join("main/.other")).unwrap();
             }
-            crate::env::materialize(&home, Some("o/r"), crate::env::Fix::Safe).unwrap();
+            drop(env::materialize(&home, Some("o/r"), env::Fix::Safe).unwrap());
             declare_trunk(&home, "o/r", "canary");
             let error = reconcile_one(&home, "o/r").unwrap().error.unwrap();
             assert!(error.contains(share), "{error}");
             // The dry run holds as the pass would: a pending row per source — a nested one
             // too, whose parent the new trunk lacks — and no link row.
-            let rows = crate::env::diagnose(&home, Some("o/r")).unwrap();
+            let rows = env::diagnose(&home, Some("o/r")).unwrap();
             assert!(
                 rows.len() == 3
-                    && rows.iter().all(|o| o.worktree.is_none()
-                        && o.reason.as_deref()
+                    && rows.iter().all(|row| row.worktree.is_none()
+                        && row.reason.as_deref()
                             == Some("trunk change pending; reconcile carries it")),
                 "{rows:?}"
             );
-            crate::worktrees::create(&home, "o/r", "late", "feature/z", Some("main")).unwrap();
+            worktrees::create(&home, "o/r", "late", "feature/z", Some("main")).unwrap();
             assert!(reconcile_one(&home, "o/r").unwrap().error.is_some());
             for absent in [
                 "canary/.env",
@@ -1431,15 +1555,12 @@ mod tests {
                 "late/.env",
                 &format!("canary/{share}"),
             ] {
-                assert!(
-                    std::fs::symlink_metadata(code.join(absent)).is_err(),
-                    "{absent}"
-                );
+                assert!(fs::symlink_metadata(code.join(absent)).is_err(), "{absent}");
             }
-            for p in [".env", share] {
+            for shared in [".env", share] {
                 assert_eq!(
-                    std::fs::read_link(code.join("feat").join(p)).unwrap(),
-                    Path::new("../main").join(p)
+                    fs::read_link(code.join("feat").join(shared)).unwrap(),
+                    Path::new("../main").join(shared)
                 );
             }
             assert_eq!(
@@ -1455,15 +1576,15 @@ mod tests {
     fn a_failing_worktree_row_holds_the_trunk_change_before_any_write() {
         let tmp = TempDir::new().unwrap();
         let (home, code) = shared_root(&tmp);
-        std::fs::write(code.join("secret"), "S").unwrap();
-        std::os::unix::fs::symlink("../secret", code.join("main/.cfg")).unwrap();
+        fs::write(code.join("secret"), "S").unwrap();
+        symlink("../secret", code.join("main/.cfg")).unwrap();
         manifest::add_share(&manifest_path(&home), "o/r", "copy", &[".cfg"]).unwrap();
         declare_trunk(&home, "o/r", "canary");
         let error = reconcile_one(&home, "o/r").unwrap().error.unwrap();
         assert!(error.contains("`.cfg` in feat"), "{error}");
-        assert!(std::fs::symlink_metadata(code.join("canary/.cfg")).is_err());
+        drop(fs::symlink_metadata(code.join("canary/.cfg")).unwrap_err());
         assert_eq!(
-            std::fs::read_link(code.join("feat/.env")).unwrap(),
+            fs::read_link(code.join("feat/.env")).unwrap(),
             Path::new("../main/.env")
         );
     }
@@ -1477,16 +1598,16 @@ mod tests {
         for held in [true, false] {
             let tmp = TempDir::new().unwrap();
             let (home, code) = shared_root(&tmp);
-            std::fs::rename(code.join("main"), tmp.path().join("moved")).unwrap();
+            fs::rename(code.join("main"), tmp.path().join("moved")).unwrap();
             if held {
-                std::os::unix::fs::symlink(tmp.path().join("moved"), code.join("main")).unwrap();
+                symlink(tmp.path().join("moved"), code.join("main")).unwrap();
             }
             declare_trunk(&home, "o/r", "canary");
             assert_eq!(reconcile_one(&home, "o/r").unwrap().error.is_some(), held);
             let trunk = if held { "main" } else { "canary" };
             assert_eq!(git::default_branch(&bare_dir(&home, "o/r")).unwrap(), trunk);
             assert_eq!(
-                std::fs::read_link(code.join("feat/.env")).unwrap(),
+                fs::read_link(code.join("feat/.env")).unwrap(),
                 Path::new("..").join(trunk).join(".env")
             );
         }
@@ -1498,20 +1619,17 @@ mod tests {
     fn a_copy_flipped_with_the_trunk_copies_the_source_seeded_over_the_laid_link() {
         let tmp = TempDir::new().unwrap();
         let (home, code) = shared_root(&tmp);
-        std::fs::write(code.join("main/.cfg"), "C").unwrap();
+        fs::write(code.join("main/.cfg"), "C").unwrap();
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".cfg"]).unwrap();
-        crate::worktrees::create(&home, "o/r", "canary", "canary", None).unwrap();
+        worktrees::create(&home, "o/r", "canary", "canary", None).unwrap();
         manifest::remove_share(&manifest_path(&home), "o/r", "symlink", ".cfg").unwrap();
         manifest::add_share(&manifest_path(&home), "o/r", "copy", &[".cfg"]).unwrap();
         declare_trunk(&home, "o/r", "canary");
         let applied = reconcile_one(&home, "o/r").unwrap();
         assert_eq!(applied.error, None);
-        let meta = std::fs::symlink_metadata(code.join("feat/.cfg")).unwrap();
+        let meta = fs::symlink_metadata(code.join("feat/.cfg")).unwrap();
         assert!(meta.is_file());
-        assert_eq!(
-            std::fs::read_to_string(code.join("feat/.cfg")).unwrap(),
-            "C"
-        );
+        assert_eq!(fs::read_to_string(code.join("feat/.cfg")).unwrap(), "C");
     }
 
     /// A worktree promoted to trunk carries grove's link through the old trunk in its
@@ -1521,36 +1639,36 @@ mod tests {
     fn a_promoted_worktree_seeds_its_source_over_its_share_link() {
         let tmp = TempDir::new().unwrap();
         let (home, code) = shared_root(&tmp);
-        std::fs::write(code.join("main/.env"), "SECRET").unwrap();
-        std::fs::create_dir(code.join("main/data")).unwrap();
+        fs::write(code.join("main/.env"), "SECRET").unwrap();
+        fs::create_dir_all(code.join("main/data")).unwrap();
         let shares = [".k", ".env.local", "data"];
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &shares).unwrap();
-        crate::worktrees::create(&home, "o/r", "canary", "canary", None).unwrap();
+        worktrees::create(&home, "o/r", "canary", "canary", None).unwrap();
         // an absent old source seeds empty; a link not the one grove lays here, or one
         // reading a directory, stays the link it is
-        std::fs::remove_file(code.join("main/.k")).unwrap();
-        std::fs::remove_file(code.join("canary/.env.local")).unwrap();
-        std::os::unix::fs::symlink("../main/.env", code.join("canary/.env.local")).unwrap();
+        fs::remove_file(code.join("main/.k")).unwrap();
+        fs::remove_file(code.join("canary/.env.local")).unwrap();
+        symlink("../main/.env", code.join("canary/.env.local")).unwrap();
         declare_trunk(&home, "o/r", "canary");
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
             ReconcileStatus::Present
         );
-        for (p, file) in [
+        for (shared, file) in [
             (".env", true),
             (".k", true),
             (".env.local", false),
             ("data", false),
         ] {
-            let meta = std::fs::symlink_metadata(code.join("canary").join(p)).unwrap();
-            assert_eq!(meta.is_file(), file, "{p}");
+            let meta = fs::symlink_metadata(code.join("canary").join(shared)).unwrap();
+            assert_eq!(meta.is_file(), file, "{shared}");
         }
         let info = bare_dir(&home, "o/r").join("info");
-        std::fs::create_dir_all(&info).unwrap();
-        std::fs::write(info.join("exclude"), ".env*\n").unwrap();
-        crate::worktrees::remove(&home, "o/r", "main").unwrap();
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("exclude"), ".env*\n").unwrap();
+        worktrees::remove(&home, "o/r", "main").unwrap();
         assert_eq!(
-            std::fs::read_to_string(code.join("feat/.env")).unwrap(),
+            fs::read_to_string(code.join("feat/.env")).unwrap(),
             "SECRET"
         );
     }
@@ -1562,36 +1680,33 @@ mod tests {
     fn a_trunk_change_carries_share_links_and_sources_onto_the_new_trunk() {
         let tmp = TempDir::new().unwrap();
         let (home, code) = shared_root(&tmp);
-        std::fs::write(code.join("main/.env"), "SECRET").unwrap();
+        fs::write(code.join("main/.env"), "SECRET").unwrap();
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".key"]).unwrap();
-        std::fs::write(code.join("secret.key"), "KEY").unwrap();
-        std::os::unix::fs::symlink("../secret.key", code.join("main/.key")).unwrap();
+        fs::write(code.join("secret.key"), "KEY").unwrap();
+        symlink("../secret.key", code.join("main/.key")).unwrap();
 
         declare_trunk(&home, "o/r", "canary");
-        reconcile_one(&home, "o/r").unwrap();
-        let out = crate::env::diagnose(&home, Some("o/r")).unwrap();
+        drop(reconcile_one(&home, "o/r").unwrap());
+        let out = env::diagnose(&home, Some("o/r")).unwrap();
         assert!(
             !out.iter()
-                .any(|o| o.worktree.as_deref() == Some("feat") && o.status.is_conflict()),
+                .any(|row| row.worktree.as_deref() == Some("feat") && row.status.is_conflict()),
             "a link through the ex-trunk is grove's own: {out:?}"
         );
         assert_eq!(
-            std::fs::read_link(code.join("feat/.env")).unwrap(),
+            fs::read_link(code.join("feat/.env")).unwrap(),
             Path::new("../canary/.env")
         );
         assert_eq!(
-            std::fs::read_to_string(code.join("feat/.env")).unwrap(),
+            fs::read_to_string(code.join("feat/.env")).unwrap(),
             "SECRET",
             "the new trunk's source is seeded from the old one"
         );
         assert_eq!(
-            std::fs::read_link(code.join("canary/.key")).unwrap(),
+            fs::read_link(code.join("canary/.key")).unwrap(),
             Path::new("../secret.key")
         );
-        assert_eq!(
-            std::fs::read_to_string(code.join("feat/.key")).unwrap(),
-            "KEY"
-        );
+        assert_eq!(fs::read_to_string(code.join("feat/.key")).unwrap(), "KEY");
     }
 
     /// Changing the trunk is a manifest edit and reconcile is what makes it disk: the
@@ -1604,7 +1719,7 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo_with_canary(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         let code = code_dir(&home, "o/r");
         assert!(
             code.join("main/README.md").is_file(),
@@ -1650,9 +1765,9 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo_with_canary(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         declare_trunk(&home, "o/r", "canary");
-        let manifest = std::fs::read_to_string(manifest_path(&home)).unwrap();
+        let manifest = fs::read_to_string(manifest_path(&home)).unwrap();
         let marker = root_dir(&home, "o/r").join(CLONING_MARKER);
         let held = claim_marker(&marker).unwrap();
 
@@ -1663,13 +1778,10 @@ mod tests {
             "main"
         );
         assert!(!code_dir(&home, "o/r").join("canary").exists());
-        assert_eq!(
-            std::fs::read_to_string(manifest_path(&home)).unwrap(),
-            manifest
-        );
+        assert_eq!(fs::read_to_string(manifest_path(&home)).unwrap(), manifest);
 
         drop(held);
-        std::fs::remove_file(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
         let applied = reconcile_one(&home, "o/r").unwrap();
         assert_eq!(applied.status, ReconcileStatus::Present, "{applied:?}");
         assert!(!marker.exists());
@@ -1688,14 +1800,14 @@ mod tests {
             let home = tmp.path().join("home");
             let src = tmp.path().join("src");
             fixture_repo_with_canary(&src);
-            add(&home, "o/r", src.to_str().unwrap()).unwrap();
-            crate::worktrees::create(&home, "o/r", name, "canary", None).unwrap();
+            drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+            worktrees::create(&home, "o/r", name, "canary", None).unwrap();
             let code = code_dir(&home, "o/r");
             // A twin is the same checkout only where the filesystem folds case.
             if !code.join("canary").exists() {
                 continue;
             }
-            std::fs::write(code.join(name).join("IN-FLIGHT.txt"), "not grove's").unwrap();
+            fs::write(code.join(name).join("IN-FLIGHT.txt"), "not grove's").unwrap();
 
             declare_trunk(&home, "o/r", "canary");
             assert_eq!(
@@ -1735,7 +1847,7 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         declare_trunk(&home, "o/r", "canry");
         let applied = reconcile_one(&home, "o/r").unwrap();
@@ -1771,10 +1883,10 @@ mod tests {
             let home = tmp.path().join("home");
             let src = tmp.path().join("src");
             fixture_repo_with_canary(&src);
-            add(&home, "o/r", src.to_str().unwrap()).unwrap();
-            crate::worktrees::create(&home, "o/r", name, branch, Some("main")).unwrap();
+            drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+            worktrees::create(&home, "o/r", name, branch, Some("main")).unwrap();
             // A twin holds the trunk's directory only where the filesystem folds case.
-            let dir = crate::worktrees::name_for(trunk);
+            let dir = worktrees::name_for(trunk);
             if !code_dir(&home, "o/r").join(dir).exists() {
                 continue;
             }
@@ -1812,8 +1924,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let mine = home.join("code/mine/notes");
-        std::fs::create_dir_all(&mine).unwrap();
-        std::fs::write(mine.join("IMPORTANT.txt"), "not grove's").unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("IMPORTANT.txt"), "not grove's").unwrap();
 
         let err = remove(&home, "mine/notes", Removal::Guarded).unwrap_err();
         assert_eq!(err.code(), "not_declared", "{err}");
@@ -1829,11 +1941,13 @@ mod tests {
     #[test]
     fn remove_refuses_a_slug_nesting_with_another_declared_root() {
         let tmp = TempDir::new().unwrap();
-        let home = crate::testfix::home_with_root(&tmp);
+        let home = testfix::home_with_root(&tmp);
         let path = manifest_path(&home);
-        let edited =
-            std::fs::read_to_string(&path).unwrap() + "[roots.\"o/r/bare\"]\nurl = \"u\"\n";
-        std::fs::write(&path, edited).unwrap();
+        let edited = format!(
+            "{}[roots.\"o/r/bare\"]\nurl = \"u\"\n",
+            fs::read_to_string(&path).unwrap()
+        );
+        fs::write(&path, edited).unwrap();
         assert_eq!(root_dir(&home, "o/r/bare"), bare_dir(&home, "o/r"));
 
         for removal in [Removal::Guarded, Removal::Forced] {
@@ -1853,21 +1967,24 @@ mod tests {
     #[test]
     fn reconcile_one_refuses_a_slug_pair_that_nests_and_touches_nothing() {
         let tmp = TempDir::new().unwrap();
-        let home = crate::testfix::home_with_root(&tmp);
+        let home = testfix::home_with_root(&tmp);
         let path = manifest_path(&home);
         let url = tmp.path().join("src");
-        let edited = std::fs::read_to_string(&path).unwrap()
-            + &format!("[roots.\"o/r/bare\"]\nurl = {:?}\n", url.to_str().unwrap());
-        std::fs::write(&path, edited).unwrap();
+        let edited = format!(
+            "{}[roots.\"o/r/bare\"]\nurl = {:?}\n",
+            fs::read_to_string(&path).unwrap(),
+            url.to_str().unwrap()
+        );
+        fs::write(&path, edited).unwrap();
         let bare = bare_dir(&home, "o/r");
         let snapshot = || {
-            let mut names: Vec<_> = std::fs::read_dir(&bare)
+            let mut names: Vec<_> = fs::read_dir(&bare)
                 .unwrap()
-                .map(|e| e.unwrap().file_name())
+                .map(|entry| entry.unwrap().file_name())
                 .collect();
             names.sort();
             let tip = git::rev_parse(&bare, "refs/heads/main").unwrap();
-            (names, std::fs::read(bare.join("HEAD")).unwrap(), tip)
+            (names, fs::read(bare.join("HEAD")).unwrap(), tip)
         };
         let before = snapshot();
 
@@ -1893,10 +2010,10 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         // A tracked file, edited and not committed.
-        std::fs::write(home.join("code/o/r/feat/README.md"), "in flight").unwrap();
+        fs::write(home.join("code/o/r/feat/README.md"), "in flight").unwrap();
 
         let err = remove(&home, "o/r", Removal::Guarded).unwrap_err();
         assert_eq!(err.code(), "conflict", "{err}");
@@ -1917,8 +2034,8 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
-        std::fs::write(trunk_dir(&home, "o/r").join(".env"), "SHARED=1").unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+        fs::write(trunk_dir(&home, "o/r").join(".env"), "SHARED=1").unwrap();
 
         remove(&home, "o/r", Removal::Guarded).unwrap();
         assert!(!home.join("code/o/r").exists());
@@ -1935,7 +2052,7 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         let (code, trunk) = (code_dir(&home, "o/r"), trunk_dir(&home, "o/r"));
         let commit = [
             "-c",
@@ -1946,11 +2063,11 @@ mod tests {
             "-qam",
             "w",
         ];
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         // A tag spelling the branch makes `%(refname:short)` read `heads/feature/x`.
-        crate::testfix::git(&bare_dir(&home, "o/r"), &["tag", "feature/x", "HEAD"]);
-        std::fs::write(code.join("feat/README.md"), "precious").unwrap();
-        crate::testfix::git(&code.join("feat"), &commit);
+        testfix::git(&bare_dir(&home, "o/r"), &["tag", "feature/x", "HEAD"]);
+        fs::write(code.join("feat/README.md"), "precious").unwrap();
+        testfix::git(&code.join("feat"), &commit);
         let refusal = || {
             remove(&home, "o/r", Removal::Guarded)
                 .unwrap_err()
@@ -1961,20 +2078,20 @@ mod tests {
             "a checked-out branch is its tree's"
         );
 
-        crate::worktrees::remove(&home, "o/r", "feat").unwrap();
-        std::fs::write(trunk.join("README.md"), "stashed").unwrap();
-        crate::testfix::git(
+        worktrees::remove(&home, "o/r", "feat").unwrap();
+        fs::write(trunk.join("README.md"), "stashed").unwrap();
+        testfix::git(
             &trunk,
             &["-c", "user.name=t", "-c", "user.email=t@t", "stash"],
         );
         fixture_repo(&code.join("myfork"));
-        std::fs::write(code.join("TODO.md"), "notes").unwrap();
-        let r = refusal();
+        fs::write(code.join("TODO.md"), "notes").unwrap();
+        let refused = refusal();
         assert!(
-            r.contains(
+            refused.contains(
                 "in branch feature/x, refs/stash, TODO.md (not grove's), myfork (not grove's);"
             ),
-            "{r}"
+            "{refused}"
         );
         assert!(code.join("myfork/.git").exists());
 
@@ -1995,10 +2112,10 @@ mod tests {
 
         // A bare with no code dir at all…
         let bare = bare_dir(&home, "o/r");
-        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-        git::clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        drop(git::clone_bare(src.to_str().unwrap(), &bare).unwrap());
         // …and a code dir with no root behind it, which doctor reports as orphan code.
-        std::fs::create_dir_all(code_dir(&home, "x/y").join("main")).unwrap();
+        fs::create_dir_all(code_dir(&home, "x/y").join("main")).unwrap();
 
         let adopted = adopt(&home).unwrap();
         assert_eq!(adopted.len(), 1, "{adopted:?}");
@@ -2008,7 +2125,7 @@ mod tests {
             list(&home)
                 .unwrap()
                 .into_iter()
-                .map(|r| r.slug)
+                .map(|root| root.slug)
                 .collect::<Vec<_>>(),
             vec!["o/r"],
             "the code dir declared nothing"
@@ -2020,9 +2137,9 @@ mod tests {
     /// under the code dir).
     fn plant_bare(home: &Path, slug: &str, src: &Path) {
         let bare = bare_dir(home, slug);
-        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(code_dir(home, slug)).unwrap();
-        git::clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        fs::create_dir_all(code_dir(home, slug)).unwrap();
+        drop(git::clone_bare(src.to_str().unwrap(), &bare).unwrap());
         git::worktree_add(&bare, &trunk_dir(home, slug), "main", None).unwrap();
     }
 
@@ -2055,9 +2172,7 @@ mod tests {
         // Canonicalize both sides — on macOS, `/var/...` symlinks to
         // `/private/var/...`, and gix records the canonical form.
         assert_eq!(
-            std::path::Path::new(&declared[0].url)
-                .canonicalize()
-                .unwrap(),
+            Path::new(&declared[0].url).canonicalize().unwrap(),
             src.canonicalize().unwrap(),
             "url recovered via `git remote get-url origin`"
         );
@@ -2082,9 +2197,9 @@ mod tests {
         .unwrap();
         plant_bare(&home, "o/r", &src);
 
-        let before = std::fs::read_to_string(manifest_path(&home)).unwrap();
-        adopt(&home).unwrap();
-        let after = std::fs::read_to_string(manifest_path(&home)).unwrap();
+        let before = fs::read_to_string(manifest_path(&home)).unwrap();
+        drop(adopt(&home).unwrap());
+        let after = fs::read_to_string(manifest_path(&home)).unwrap();
         assert_eq!(before, after, "declared root is left alone by adopt");
         assert_eq!(
             list(&home).unwrap()[0].url,
@@ -2098,11 +2213,10 @@ mod tests {
     /// org dir that cannot be read are each skipped without failing the walk.
     #[test]
     fn adopt_skips_all_but_a_readable_bare_with_an_origin() {
-        use std::os::unix::fs::PermissionsExt;
         struct Unlock(PathBuf);
         impl Drop for Unlock {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                drop(fs::set_permissions(&self.0, Permissions::from_mode(0o755)));
             }
         }
         let tmp = TempDir::new().unwrap();
@@ -2114,17 +2228,17 @@ mod tests {
         // what the walk would have to refuse.
         for slug in [".trash/old/r", "o/.old"] {
             let bare = bare_dir(&home, slug);
-            std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-            std::fs::create_dir_all(code_dir(&home, slug)).unwrap();
-            git::clone_bare(src.to_str().unwrap(), &bare).unwrap();
+            fs::create_dir_all(bare.parent().unwrap()).unwrap();
+            fs::create_dir_all(code_dir(&home, slug)).unwrap();
+            drop(git::clone_bare(src.to_str().unwrap(), &bare).unwrap());
         }
-        std::fs::write(root_dir(&home, "o/notes"), "").unwrap();
-        std::fs::create_dir_all(root_dir(&home, "o/empty")).unwrap();
-        std::fs::create_dir_all(bare_dir(&home, "o/local")).unwrap();
-        crate::testfix::git(&bare_dir(&home, "o/local"), &["init", "-q", "--bare"]);
+        fs::write(root_dir(&home, "o/notes"), "").unwrap();
+        fs::create_dir_all(root_dir(&home, "o/empty")).unwrap();
+        fs::create_dir_all(bare_dir(&home, "o/local")).unwrap();
+        testfix::git(&bare_dir(&home, "o/local"), &["init", "-q", "--bare"]);
         let locked = home.join("roots/locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
         let _unlock = Unlock(locked);
 
         assert!(adopt(&home).unwrap().is_empty());
@@ -2148,7 +2262,7 @@ mod tests {
             tmp.path().join("src"),
         );
         fixture_repo(&src);
-        crate::testfix::git(&src, &["branch", "dev"]);
+        testfix::git(&src, &["branch", "dev"]);
         let id = "-c user.email=t@grove -c user.name=grove";
         for args in [
             "init -q -b dev",
@@ -2156,7 +2270,7 @@ mod tests {
             "checkout -q --detach",
             &format!("remote add origin {}", src.display()),
         ] {
-            crate::testfix::git(enc, &args.split(' ').collect::<Vec<_>>());
+            testfix::git(enc, &args.split(' ').collect::<Vec<_>>());
         }
         let snapshot = || {
             let read = |args: &str| {
@@ -2169,18 +2283,18 @@ mod tests {
         let before = snapshot();
 
         let slug = "o/hollow";
-        std::fs::create_dir_all(bare_dir(&home, slug)).unwrap();
+        fs::create_dir_all(bare_dir(&home, slug)).unwrap();
         // a bare linked to a hollow dir deeper in the enclosing repo is fenced there too
-        std::fs::create_dir_all(enc.join("deep/hollow")).unwrap();
-        std::fs::create_dir_all(root_dir(&home, "o/linked")).unwrap();
-        std::os::unix::fs::symlink(enc.join("deep/hollow"), bare_dir(&home, "o/linked")).unwrap();
+        fs::create_dir_all(enc.join("deep/hollow")).unwrap();
+        fs::create_dir_all(root_dir(&home, "o/linked")).unwrap();
+        symlink(enc.join("deep/hollow"), bare_dir(&home, "o/linked")).unwrap();
         assert!(adopt(&home).unwrap().is_empty(), "no origin of its own");
         manifest::add_root(&manifest_path(&home), slug, src.to_str().unwrap()).unwrap();
         declare_trunk(&home, slug, "dev");
-        std::fs::create_dir_all(trunk_dir(&home, slug)).unwrap();
+        fs::create_dir_all(trunk_dir(&home, slug)).unwrap();
         assert!(sync(&home, slug).is_err(), "nothing to fetch into");
         assert!(trunk_status(&home, slug).is_err(), "no checkout to read");
-        std::fs::remove_dir(trunk_dir(&home, slug)).unwrap();
+        fs::remove_dir(trunk_dir(&home, slug)).unwrap();
         let applied = reconcile_one(&home, slug).unwrap();
         assert_eq!(applied.status, ReconcileStatus::Failed, "{applied:?}");
 
@@ -2193,8 +2307,7 @@ mod tests {
     /// cannot be constructed here.
     #[test]
     fn a_non_utf8_dir_name_is_skipped_not_minted_as_a_slug() {
-        use std::os::unix::ffi::OsStrExt;
-        let bad = std::ffi::OsStr::from_bytes(b"acme\xff");
+        let bad = OsStr::from_bytes(b"acme\xff");
 
         let report = slug_segment(bad, None).unwrap_err();
         assert_eq!(report.status, AdoptStatus::Skipped);
@@ -2205,16 +2318,16 @@ mod tests {
         assert!(report.error.as_deref().unwrap_or("").contains("non-UTF-8"));
 
         // Repo-level: the (valid) org prefixes the report line.
-        let report = slug_segment(bad, Some("acme")).unwrap_err();
+        let prefixed = slug_segment(bad, Some("acme")).unwrap_err();
         assert!(
-            report.slug.starts_with("acme/"),
+            prefixed.slug.starts_with("acme/"),
             "org-prefixed: {}",
-            report.slug
+            prefixed.slug
         );
 
         // The happy path passes through untouched.
         assert_eq!(
-            slug_segment(std::ffi::OsStr::new("widgets"), Some("acme")).unwrap(),
+            slug_segment(OsStr::new("widgets"), Some("acme")).unwrap(),
             "widgets"
         );
     }
@@ -2260,11 +2373,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = declared_unrealized(&tmp);
         let code = code_dir(&home, "o/r");
-        let legacy_bare = code.join(crate::layout::LEGACY_BARE);
-        let legacy_trunk = code.join(crate::layout::LEGACY_TRUNK);
-        std::fs::create_dir_all(&legacy_bare).unwrap();
-        std::fs::write(legacy_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::create_dir_all(&legacy_trunk).unwrap();
+        let legacy_bare = code.join(layout::LEGACY_BARE);
+        let legacy_trunk = code.join(layout::LEGACY_TRUNK);
+        fs::create_dir_all(&legacy_bare).unwrap();
+        fs::write(legacy_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&legacy_trunk).unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
 
@@ -2291,8 +2404,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = declared_unrealized(&tmp);
         let code = code_dir(&home, "o/r");
-        std::fs::create_dir_all(&code).unwrap();
-        std::fs::write(code.join("notes.txt"), "mine").unwrap();
+        fs::create_dir_all(&code).unwrap();
+        fs::write(code.join("notes.txt"), "mine").unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
 
@@ -2313,8 +2426,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = declared_unrealized(&tmp);
         let code = code_dir(&home, "o/r");
-        std::fs::create_dir_all(&code).unwrap();
-        std::fs::write(code.join(".DS_Store"), "finder").unwrap();
+        fs::create_dir_all(&code).unwrap();
+        fs::write(code.join(".DS_Store"), "finder").unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
 
@@ -2329,11 +2442,11 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         // A worktree born out-of-band, plus a declared share — reconcile_one must
         // adopt the worktree and materialize the share into both worktrees.
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".env"]).unwrap();
 
         assert_eq!(
@@ -2356,12 +2469,12 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         // Simulate a clone that crashed between the bare and the trunk: bare present,
         // trunk checkout gone, its `cloning` marker left behind unlocked.
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
-        std::fs::write(root_dir(&home, "o/r").join(CLONING_MARKER), "").unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        fs::write(root_dir(&home, "o/r").join(CLONING_MARKER), "").unwrap();
 
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
@@ -2383,18 +2496,15 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
 
         let (applied, claim) = realize(&home, &declared(&home, "o/r").unwrap(), None);
 
         assert_eq!(applied.status, ReconcileStatus::Cloned, "{applied:?}");
         assert!(claim.is_some());
-        let marker = std::fs::File::open(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
-        assert!(matches!(
-            marker.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        let marker = File::open(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
+        assert!(matches!(marker.try_lock(), Err(TryLockError::WouldBlock)));
     }
 
     /// Under its claim the repair looks at the trunk again: one a racing realizer
@@ -2406,10 +2516,10 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         let marker = root_dir(&home, "o/r").join(CLONING_MARKER);
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
-        std::os::unix::fs::symlink(&marker, trunk_dir(&home, "o/r")).unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        symlink(&marker, trunk_dir(&home, "o/r")).unwrap();
 
         let (applied, claim) = realize(&home, &declared(&home, "o/r").unwrap(), None);
 
@@ -2423,11 +2533,11 @@ mod tests {
     fn a_marker_names_only_the_inode_it_still_points_at() {
         let tmp = TempDir::new().unwrap();
         let marker = tmp.path().join(CLONING_MARKER);
-        let file = std::fs::File::create(&marker).unwrap();
+        let file = File::create(&marker).unwrap();
         assert!(names(&marker, &file));
-        std::fs::remove_file(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
         assert!(!names(&marker, &file), "unlinked");
-        std::fs::write(&marker, "").unwrap();
+        fs::write(&marker, "").unwrap();
         assert!(!names(&marker, &file), "replaced by a fresh marker");
     }
 
@@ -2442,21 +2552,21 @@ mod tests {
         let src = tmp.path().join("src");
         fixture_repo(&src);
         manifest::add_root(&manifest_path(&home), "o/r", src.to_str().unwrap()).unwrap();
-        std::fs::create_dir_all(root_dir(&home, "o/r")).unwrap();
-        let held = std::fs::File::create(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
+        fs::create_dir_all(root_dir(&home, "o/r")).unwrap();
+        let held = File::create(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
         held.lock().unwrap();
         let bare = bare_dir(&home, "o/r");
-        let in_flight = |home: &Path| {
-            let out = reconcile_one(home, "o/r").unwrap();
+        let in_flight = |held_home: &Path| {
+            let out = reconcile_one(held_home, "o/r").unwrap();
             assert_eq!(out.status, ReconcileStatus::Failed);
             assert!(out.error.unwrap().contains("in flight"));
         };
 
         in_flight(&home);
         assert!(!bare.exists(), "no second clone started");
-        crate::testfix::git(&home, &["init", "--bare", "-q", bare.to_str().unwrap()]);
-        crate::testfix::git(&bare, &["remote", "add", "origin", src.to_str().unwrap()]);
-        std::fs::write(bare.join("IN_FLIGHT"), "the holder's pack").unwrap();
+        testfix::git(&home, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        testfix::git(&bare, &["remote", "add", "origin", src.to_str().unwrap()]);
+        fs::write(bare.join("IN_FLIGHT"), "the holder's pack").unwrap();
         in_flight(&home);
         // A realizer that looked before the clone claimed its marker meets it at the bare.
         let (raced, _) = realize(&home, &declared(&home, "o/r").unwrap(), None);
@@ -2494,8 +2604,8 @@ mod tests {
         assert_eq!(applied.status, ReconcileStatus::Cloned, "{applied:?}");
         assert!(claim.is_some());
         assert!(matches!(
-            std::fs::File::open(&marker).unwrap().try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
+            File::open(&marker).unwrap().try_lock(),
+            Err(TryLockError::WouldBlock)
         ));
         // A realizer that passed `reconcile_one`'s check just before the claim was
         // taken still meets it at the clone.
@@ -2510,8 +2620,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = declared_unrealized(&tmp);
         let marker = root_dir(&home, "o/r").join(CLONING_MARKER);
-        std::fs::create_dir_all(root_dir(&home, "o/r")).unwrap();
-        std::fs::write(&marker, "").unwrap();
+        fs::create_dir_all(root_dir(&home, "o/r")).unwrap();
+        fs::write(&marker, "").unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
 
@@ -2528,14 +2638,14 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         manifest::add_share(&manifest_path(&home), "o/r", "symlink", &[".env"]).unwrap();
         let marker = root_dir(&home, "o/r").join(CLONING_MARKER);
-        let held = std::fs::File::create(&marker).unwrap();
+        let held = File::create(&marker).unwrap();
         held.lock().unwrap();
 
-        let out = reconcile_one(&home, "o/r").unwrap();
-        assert_eq!(out.error.as_deref(), Some(IN_FLIGHT), "{out:?}");
+        let refused = reconcile_one(&home, "o/r").unwrap();
+        assert_eq!(refused.error.as_deref(), Some(IN_FLIGHT), "{refused:?}");
         assert!(
             !trunk_dir(&home, "o/r").join(".env").exists(),
             "no share pass"
@@ -2550,9 +2660,8 @@ mod tests {
         assert!(!marker.exists(), "a free marker on a whole root is shed");
 
         // A marker grove cannot open is no clone in flight: the refusal names the file.
-        std::fs::write(&marker, "").unwrap();
-        let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o444);
-        std::fs::set_permissions(&marker, read_only).unwrap();
+        fs::write(&marker, "").unwrap();
+        fs::set_permissions(&marker, Permissions::from_mode(0o444)).unwrap();
         let out = reconcile_one(&home, "o/r").unwrap();
         assert!(out.error.unwrap().contains(&marker.display().to_string()));
     }
@@ -2563,15 +2672,15 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         // A warm slot registers outside the code dir entirely, under `roots/o/r/pool`,
         // and its basename (`slot-0`) names no checkout. A basename-only exclusion read
         // grove's own disposable checkout as a user checkout and wedged recovery for
         // good — every pooled root permanently unrecoverable through grove's commands.
-        crate::pool::fill(&home, "o/r").unwrap();
+        assert!(pool::fill(&home, "o/r").unwrap() >= 1, "a fill adds a slot");
         assert!(home.join("roots/o/r/pool/slot-0/README.md").exists());
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
 
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
@@ -2592,13 +2701,13 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         let code = home.join("code/o/r");
-        std::fs::write(code.join("NOTES.md"), "my notes").unwrap();
-        std::fs::create_dir_all(code.join("sideproject")).unwrap();
-        std::fs::write(code.join("sideproject/only-copy.txt"), "irreplaceable").unwrap();
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        fs::write(code.join("NOTES.md"), "my notes").unwrap();
+        fs::create_dir_all(code.join("sideproject")).unwrap();
+        fs::write(code.join("sideproject/only-copy.txt"), "irreplaceable").unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
 
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
@@ -2621,20 +2730,20 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         let code = home.join("code/o/r");
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
         // A bare git still answers `worktree list` from, but carrying no refs at all —
         // so no branch resolves and the trunk cannot be re-added from it.
-        let _ = std::fs::remove_file(bare_dir(&home, "o/r").join("packed-refs"));
-        for entry in std::fs::read_dir(bare_dir(&home, "o/r").join("refs/heads"))
+        drop(fs::remove_file(bare_dir(&home, "o/r").join("packed-refs")));
+        for entry in fs::read_dir(bare_dir(&home, "o/r").join("refs/heads"))
             .unwrap()
             .flatten()
         {
-            let _ = std::fs::remove_file(entry.path());
+            drop(fs::remove_file(entry.path()));
         }
-        std::fs::write(code.join("scratch-notes.md"), "unsaved thinking").unwrap();
+        fs::write(code.join("scratch-notes.md"), "unsaved thinking").unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
         assert_eq!(applied.status, ReconcileStatus::Failed);
@@ -2653,7 +2762,7 @@ mod tests {
         );
 
         // An empty code dir: the re-clone proceeds.
-        std::fs::remove_file(code.join("scratch-notes.md")).unwrap();
+        fs::remove_file(code.join("scratch-notes.md")).unwrap();
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
             ReconcileStatus::Cloned
@@ -2670,10 +2779,10 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         let (bare, trunk) = (bare_dir(&home, "o/r"), trunk_dir(&home, "o/r"));
         let git = |args: &[&str]| {
-            crate::testfix::git(
+            testfix::git(
                 &trunk,
                 &[
                     ["-c", "user.name=t", "-c", "user.email=t@t"].as_slice(),
@@ -2685,10 +2794,10 @@ mod tests {
         git(&["switch", "-qc", "wip"]);
         git(&["commit", "--allow-empty", "-qm", "w"]);
         git(&["switch", "-q", "main"]);
-        std::fs::write(trunk.join("README.md"), "stashed").unwrap();
+        fs::write(trunk.join("README.md"), "stashed").unwrap();
         git(&["stash", "-q"]);
         git(&["worktree", "lock", "."]);
-        std::fs::remove_dir_all(&trunk).unwrap();
+        fs::remove_dir_all(&trunk).unwrap();
 
         let applied = reconcile_one(&home, "o/r").unwrap();
         assert_eq!(applied.status, ReconcileStatus::Failed);
@@ -2717,13 +2826,13 @@ mod tests {
         let src = tmp.path().join("src");
         fixture_repo(&src);
         plant_bare(&home, "o/r", &src);
-        std::fs::write(root_dir(&home, "o/r").join(CLONING_MARKER), "").unwrap();
+        fs::write(root_dir(&home, "o/r").join(CLONING_MARKER), "").unwrap();
 
         assert!(
             adopt(&home).unwrap().is_empty(),
             "a clone in flight is not a discovery"
         );
-        std::fs::remove_file(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
+        fs::remove_file(root_dir(&home, "o/r").join(CLONING_MARKER)).unwrap();
         assert_eq!(
             adopt(&home).unwrap().len(),
             1,
@@ -2737,11 +2846,11 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
-        crate::worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
-        std::fs::write(home.join("code/o/r/feat/UNCOMMITTED"), "work").unwrap();
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        worktrees::create(&home, "o/r", "feat", "feature/x", Some("main")).unwrap();
+        fs::write(home.join("code/o/r/feat/UNCOMMITTED"), "work").unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
 
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
@@ -2762,19 +2871,19 @@ mod tests {
     #[test]
     fn reconcile_one_never_wipes_a_bare_git_cannot_read() {
         let tmp = TempDir::new().unwrap();
-        let home = crate::testfix::home_with_root(&tmp);
+        let home = testfix::home_with_root(&tmp);
         let config = bare_dir(&home, "o/r").join("config");
-        std::fs::write(&config, "[broken").unwrap();
+        fs::write(&config, "[broken").unwrap();
         assert_eq!(
             reconcile_one(&home, "o/r").unwrap().status,
             ReconcileStatus::Present
         );
 
-        std::fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
+        fs::remove_dir_all(trunk_dir(&home, "o/r")).unwrap();
         let applied = reconcile_one(&home, "o/r").unwrap();
         assert_eq!(applied.status, ReconcileStatus::Failed);
         assert!(applied.error.unwrap().contains("live worktrees"));
-        assert_eq!(std::fs::read_to_string(config).unwrap(), "[broken");
+        assert_eq!(fs::read_to_string(config).unwrap(), "[broken");
     }
 
     /// Declarations colliding with the trunk: one naming its own directory and branch
@@ -2783,7 +2892,7 @@ mod tests {
     #[test]
     fn reconcile_one_settles_worktrees_declared_over_the_trunk() {
         let tmp = TempDir::new().unwrap();
-        let home = crate::testfix::home_with_root(&tmp);
+        let home = testfix::home_with_root(&tmp);
         for name in ["main", "dup"] {
             manifest::add_worktree(&manifest_path(&home), "o/r", name, "main", None).unwrap();
         }
@@ -2819,7 +2928,7 @@ mod tests {
         fixture_repo(&src);
         // A declared root first (its `add` runs adopt over an empty `code/`), then
         // plant an out-of-band bare beside it — only the planted one is undeclared.
-        add(&home, "o/already", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/already", src.to_str().unwrap()).unwrap());
         plant_bare(&home, "o/r", &src);
 
         let adopted = adopt(&home).unwrap();
@@ -2827,8 +2936,11 @@ mod tests {
         assert_eq!(adopted[0].slug, "o/r");
         assert_eq!(adopted[0].status, AdoptStatus::Adopted);
 
-        let declared: std::collections::HashSet<_> =
-            list(&home).unwrap().into_iter().map(|r| r.slug).collect();
+        let declared: HashSet<_> = list(&home)
+            .unwrap()
+            .into_iter()
+            .map(|root| root.slug)
+            .collect();
         assert!(declared.contains("o/r") && declared.contains("o/already"));
 
         // Re-adopt is a no-op (already declared).
@@ -2844,14 +2956,14 @@ mod tests {
         // A test-local source (never the shared testfix template — sync commits to it).
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         // Warm a slot at the current tip, then move the remote ahead.
-        crate::pool::fill(&home, "o/r").unwrap();
-        std::fs::write(src.join("NEW.md"), "ahead").unwrap();
+        assert!(pool::fill(&home, "o/r").unwrap() >= 1, "a fill adds a slot");
+        fs::write(src.join("NEW.md"), "ahead").unwrap();
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        crate::testfix::git(&src, &[&id[..], &["add", "."]].concat());
-        crate::testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
+        testfix::git(&src, &[&id[..], &["add", "."]].concat());
+        testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
 
         let report = sync(&home, "o/r").unwrap();
         assert!(report.fetched);
@@ -2864,21 +2976,21 @@ mod tests {
         );
         assert!(trunk_dir(&home, "o/r").join("NEW.md").exists());
         assert_eq!(
-            crate::worktrees::pool_count(&home, "o/r").unwrap(),
+            worktrees::pool_count(&home, "o/r").unwrap(),
             0,
             "pool emptied for the engine's refill"
         );
 
         // A refill now warms slots at the new tip; a re-sync prunes nothing.
-        crate::pool::fill(&home, "o/r").unwrap();
+        assert!(pool::fill(&home, "o/r").unwrap() >= 1, "a fill adds a slot");
         let again = sync(&home, "o/r").unwrap();
         assert_eq!(again.trunk, git::FastForward::AlreadyCurrent);
         assert_eq!(again.stale_slots_pruned, 0, "current slots kept");
-        assert_eq!(crate::worktrees::pool_count(&home, "o/r").unwrap(), 1);
+        assert_eq!(worktrees::pool_count(&home, "o/r").unwrap(), 1);
 
         // A slot git cannot read (its `.git` pointing nowhere) is skipped, not fatal.
-        let slot = crate::pool::slots(&home, "o/r").unwrap().remove(0);
-        std::fs::write(slot.join(".git"), "gitdir: /nonexistent").unwrap();
+        let slot = pool::slots(&home, "o/r").unwrap().remove(0);
+        fs::write(slot.join(".git"), "gitdir: /nonexistent").unwrap();
         assert_eq!(sync(&home, "o/r").unwrap().stale_slots_pruned, 0);
         assert!(slot.exists(), "and left where it is");
     }
@@ -2891,20 +3003,20 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
-        crate::pool::fill(&home, "o/r").unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
+        assert!(pool::fill(&home, "o/r").unwrap() >= 1, "a fill adds a slot");
 
         let trunk = trunk_dir(&home, "o/r");
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        std::fs::write(trunk.join("LOCAL.md"), "local").unwrap();
-        crate::testfix::git(&trunk, &[&id[..], &["add", "."]].concat());
-        crate::testfix::git(
+        fs::write(trunk.join("LOCAL.md"), "local").unwrap();
+        testfix::git(&trunk, &[&id[..], &["add", "."]].concat());
+        testfix::git(
             &trunk,
             &[&id[..], &["commit", "-q", "-m", "local"]].concat(),
         );
-        std::fs::write(src.join("REMOTE.md"), "remote").unwrap();
-        crate::testfix::git(&src, &[&id[..], &["add", "."]].concat());
-        crate::testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "remote"]].concat());
+        fs::write(src.join("REMOTE.md"), "remote").unwrap();
+        testfix::git(&src, &[&id[..], &["add", "."]].concat());
+        testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "remote"]].concat());
 
         let report = sync(&home, "o/r").unwrap();
         assert_eq!(report.trunk, git::FastForward::Diverged);
@@ -2930,17 +3042,17 @@ mod tests {
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo_with_canary(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         declare_trunk(&home, "o/r", "canary");
-        reconcile_one(&home, "o/r").unwrap();
+        drop(reconcile_one(&home, "o/r").unwrap());
 
         // Move `canary` ahead in the source and leave `main` behind it.
         let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        crate::testfix::git(&src, &["checkout", "-q", "canary"]);
-        std::fs::write(src.join("AHEAD.md"), "canary only").unwrap();
-        crate::testfix::git(&src, &[&id[..], &["add", "."]].concat());
-        crate::testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
-        crate::testfix::git(&src, &["checkout", "-q", "main"]);
+        testfix::git(&src, &["checkout", "-q", "canary"]);
+        fs::write(src.join("AHEAD.md"), "canary only").unwrap();
+        testfix::git(&src, &[&id[..], &["add", "."]].concat());
+        testfix::git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
+        testfix::git(&src, &["checkout", "-q", "main"]);
 
         let report = sync(&home, "o/r").unwrap();
         assert_eq!(report.trunk, git::FastForward::Updated);
@@ -2968,12 +3080,12 @@ mod tests {
         assert!(sync(&home, "../etc").is_err(), "traversal slug rejected");
 
         // A bare without its trunk checkout names the checkout as what is missing.
-        let home = crate::testfix::home_with_root(&tmp);
-        let trunk = trunk_dir(&home, "o/r");
-        std::fs::remove_dir_all(&trunk).unwrap();
-        let err = sync(&home, "o/r").unwrap_err();
+        let rooted = testfix::home_with_root(&tmp);
+        let trunk = trunk_dir(&rooted, "o/r");
+        fs::remove_dir_all(&trunk).unwrap();
+        let err = sync(&rooted, "o/r").unwrap_err();
         assert!(
-            matches!(&err, Error::NotReady(m) if m.contains(&*trunk.to_string_lossy())),
+            matches!(&err, Error::NotReady(msg) if msg.contains(&*trunk.to_string_lossy())),
             "{err}"
         );
     }
@@ -2985,7 +3097,7 @@ mod tests {
         let src = tmp.path().join("src");
         fixture_repo(&src);
 
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         remove(&home, "o/r", Removal::Guarded).unwrap();
 
         assert_eq!(list(&home).unwrap(), vec![]);
@@ -3007,7 +3119,7 @@ mod tests {
         let src = tmp.path().join("src");
         fixture_repo(&src);
 
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
         remove(&home, "o/r", Removal::Guarded).unwrap();
 
         assert!(
@@ -3053,16 +3165,15 @@ mod tests {
     /// yield nothing. Tests the surfaced *content* (the emission is a trivial loop).
     #[test]
     fn reconcile_warnings_surface_only_failed_outcomes() {
-        use crate::worktrees::WorktreeOutcome;
         let report = vec![
-            WorktreeOutcome {
+            worktrees::WorktreeOutcome {
                 name: "ok".into(),
-                status: crate::wire::WorktreeOutcomeStatus::Recreated,
+                status: WorktreeOutcomeStatus::Recreated,
                 error: None,
             },
-            WorktreeOutcome {
+            worktrees::WorktreeOutcome {
                 name: "wedged".into(),
-                status: crate::wire::WorktreeOutcomeStatus::Failed,
+                status: WorktreeOutcomeStatus::Failed,
                 error: Some("'x' is already checked out".into()),
             },
         ];
@@ -3086,24 +3197,23 @@ mod tests {
     /// resurrected by adopt (which the old undeclare-first ordering would allow).
     #[test]
     fn remove_keeps_the_root_declared_on_a_partial_delete() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        add(&home, "o/r", src.to_str().unwrap()).unwrap();
+        drop(add(&home, "o/r", src.to_str().unwrap()).unwrap());
 
         // Strip write on the root dir so its children can't be unlinked — a
         // remove_dir_all that fails partway, mid-delete.
         let dir = home.join("code/o/r");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
         let err = remove(&home, "o/r", Removal::Guarded);
         // Restore perms unconditionally so TempDir can clean up.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
 
         assert!(err.is_err(), "the partial delete surfaces an error");
         assert!(
-            list(&home).unwrap().iter().any(|r| r.slug == "o/r"),
+            list(&home).unwrap().iter().any(|root| root.slug == "o/r"),
             "slug stays declared (undeclare never ran) — broken, not resurrected"
         );
     }

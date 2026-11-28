@@ -1,18 +1,29 @@
 //! Git operations: bare clone (gix) and worktree creation (git CLI).
 
 use std::collections::{BTreeSet, HashSet};
+use std::env;
+use std::io::Read;
+use std::mem::take;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::str::from_utf8;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context as _, Result, bail};
+use gix::progress::Discard;
 use gix::refs::transaction::PreviousValue;
-use gix::refspec::parse::Operation;
+use gix::refspec::{self, parse::Operation};
+use gix::remote::{Direction, ref_map};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::clock::{Clock, Deadline, SystemClock};
+
+/// Set once [`kill_children`] ran: a git spawned after it would outlive the daemon.
+static CLOSED: AtomicBool = AtomicBool::new(false);
 
 /// Default hard cap for a single clone. Generous — it bounds a wedged clone, not
 /// a slow-but-progressing one. Override with `GROVE_CLONE_TIMEOUT_SECS` (`0` off).
@@ -23,175 +34,10 @@ const DEFAULT_CLONE_TIMEOUT_SECS: u64 = 3600;
 /// `GROVE_FETCH_TIMEOUT_SECS` (`0` off).
 const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 600;
 
-/// Clone `url` into `dest` as a bare repository; returns the detected default
-/// branch (falls back to `main`).
-///
-/// Timeout posture: gix's reqwest transport already bounds *connect* at 20s, so
-/// an unreachable host fails fast. On top of that, a watchdog trips the `gix`
-/// interrupt flag after [`clone_timeout`], aborting wherever gix polls it (the
-/// receive / index / delta-resolution phases). The one case neither covers is a
-/// connection that opens then goes silent mid-transfer (a blocking `recv` with no
-/// bytes) — the reqwest backend exposes no read/stall timeout, so a hard bound
-/// there would need the curl backend (libcurl/OpenSSL) or the async-clone-with-
-/// progress phase. We accept that gap rather than regress to a blunt cap.
-pub fn clone_bare(url: &str, dest: &Path) -> Result<String> {
-    // gix 0.90 clones bare the way `git clone --bare` does — remote heads mirrored to
-    // local heads, no fetch refspec. grove wants the non-bare layout (see
-    // `clone_bare_writes_remote_tracking_layout`): tracking refs under a persisted
-    // refspec here, the default branch's head and upstream after the fetch. Any
-    // `configure_remote` drops gix's clone-only all-tags fetch, so every tag rides
-    // along as a one-off refspec, never persisted (a `tagOpt` would change each later
-    // `git fetch`).
-    let tags = gix::refspec::parse("+refs/tags/*:refs/tags/*".into(), Operation::Fetch)?;
-    let mut prepare = gix::prepare_clone_bare(url, dest)
-        .with_context(|| format!("prepare clone of {url}"))?
-        .configure_remote(|remote| {
-            remote.with_refspecs(
-                Some("+refs/heads/*:refs/remotes/origin/*"),
-                gix::remote::Direction::Fetch,
-            )
-        })
-        .with_fetch_options(gix::remote::ref_map::Options {
-            extra_refspecs: vec![tags.to_owned()],
-            ..Default::default()
-        });
-
-    let interrupt = Arc::new(AtomicBool::new(false));
-    // The clone's budget is read off the clock seam, not `Instant::now()`: production
-    // wires the real clock here, and the watchdog's own test drives a `TestClock`.
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let _watchdog = clone_timeout()
-        .map(|d| Watchdog::spawn(interrupt.clone(), clock.deadline(d), Arc::clone(&clock)));
-
-    let (repo, _outcome) = prepare
-        .fetch_only(gix::progress::Discard, &interrupt)
-        .map_err(|e| {
-            if interrupt.load(Ordering::Relaxed) {
-                anyhow::anyhow!("clone of {url} aborted: exceeded the clone timeout")
-            } else {
-                anyhow::Error::new(e).context(format!("fetch from {url}"))
-            }
-        })?;
-
-    let branch = repo
-        .head_name()
-        .ok()
-        .flatten()
-        .map_or_else(|| "main".to_string(), |name| name.shorten().to_string());
-
-    // An empty remote has no tip: HEAD stays unborn, exactly as `git clone` leaves it.
-    let tracking = format!("refs/remotes/origin/{branch}");
-    if let Some(mut tip) = repo.try_find_reference(tracking.as_str())? {
-        let id = tip.peel_to_id()?.detach();
-        for name in [
-            format!("refs/heads/{branch}"),
-            "refs/remotes/origin/HEAD".into(),
-        ] {
-            repo.reference(name, id, PreviousValue::Any, format!("clone: from {url}"))?;
-        }
-        let mut cmd = git_in(dest);
-        cmd.args([
-            "branch",
-            "--quiet",
-            "--set-upstream-to",
-            &tracking,
-            "--",
-            &branch,
-        ]);
-        check_status(&run_git(cmd, None, "git branch -u")?, "git branch -u")?;
-    }
-
-    Ok(branch)
-}
-
-/// The configured clone hard cap, or `None` when disabled (`0`).
-fn clone_timeout() -> Option<Duration> {
-    parse_timeout(
-        std::env::var("GROVE_CLONE_TIMEOUT_SECS").ok(),
-        DEFAULT_CLONE_TIMEOUT_SECS,
-    )
-}
-
-/// The configured fetch hard cap, or `None` when disabled (`0`).
-fn fetch_timeout() -> Option<Duration> {
-    parse_timeout(
-        std::env::var("GROVE_FETCH_TIMEOUT_SECS").ok(),
-        DEFAULT_FETCH_TIMEOUT_SECS,
-    )
-}
-
-fn parse_timeout(value: Option<String>, default_secs: u64) -> Option<Duration> {
-    let secs = value
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(default_secs);
-    (secs > 0).then(|| Duration::from_secs(secs))
-}
-
-/// Flips `interrupt` once `deadline` passes on `clock`, unless dropped first (clone
-/// finished). gix checks the flag through the receive/index phases and aborts.
-struct Watchdog {
-    done: Arc<AtomicBool>,
-}
-
-impl Watchdog {
-    fn spawn(interrupt: Arc<AtomicBool>, deadline: Deadline, clock: Arc<dyn Clock>) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let done_for_thread = done.clone();
-        thread::spawn(move || {
-            while !done_for_thread.load(Ordering::Relaxed) {
-                if deadline.expired(&*clock) {
-                    interrupt.store(true, Ordering::Relaxed);
-                    return;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-        });
-        Self { done }
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed); // let the watchdog thread exit
-    }
-}
-
-/// A `git` invocation with the **C locale pinned** (`LC_ALL=C`, `LANG=C`). grove-ops
-/// parses git's **stderr** by English substring ("invalid reference", "already
-/// checked out", "missing but already registered", …); a localized git — Linux ships
-/// translations and honors `LANG`/`LC_*` — would break those matches, e.g. routing a
-/// genuine unknown-revision into a `bail!` (a legit `tree add` hard-fails) or a
-/// transient error into a silent new branch. Every git spawn in this module goes
-/// through here so all stderr parsing is locale-robust, not just one call site.
-#[must_use]
-pub fn git_command() -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env("LC_ALL", "C").env("LANG", "C");
-    for var in LOCAL_REPO_ENV {
-        cmd.env_remove(var);
-    }
-    cmd
-}
-
-/// [`git_command`] at `dir`, which must itself be the repository — a bare, or a
-/// checkout holding its own `.git` — named explicitly (`--git-dir`, or `--bare`, which
-/// also keeps a bare lacking `core.bare` from passing as a work tree), so git never
-/// discovers one. Discovering, a `dir` that exists but is no repository — an emptied
-/// or half-deleted bare, a checkout that lost its `.git` — resolves to whatever repo
-/// encloses the grove home, and `~` is one on a dotfiles machine: adopt would declare
-/// its origin, a fetch or `worktree add` would write into it. Every spawn here
-/// addresses its repo through this. Not `GIT_CEILING_DIRECTORIES`: it is a
-/// `:`-separated list with no escape, so a slug or home holding `:` fenced nothing.
-fn git_in(dir: &Path) -> Command {
-    let mut cmd = git_command();
-    cmd.arg("-C").arg(dir);
-    if dir.join(".git").exists() {
-        cmd.args(["--git-dir=.git", "--work-tree=."]);
-    } else {
-        cmd.arg("--bare");
-    }
-    cmd
-}
+/// The process groups of running git children while this process supervises them
+/// (`grove serve`), `None` in the CLI: there git stays in the terminal's foreground group,
+/// so Ctrl-C reaches it and an ssh passphrase prompt is not stopped by `SIGTTIN`.
+static GROUPS: Mutex<Option<BTreeSet<u32>>> = Mutex::new(None);
 
 /// git's local-repository environment (`git rev-parse --local-env-vars`): the
 /// variables that pin a git invocation to a specific repo/index/worktree. A
@@ -219,43 +65,322 @@ const LOCAL_REPO_ENV: &[&str] = &[
     "GIT_WORK_TREE",
 ];
 
+/// The trunk half of a `root.sync`: what happened to the checkout when asked to
+/// fast-forward onto `upstream`.
+///
+/// `Diverged`/`Dirty` are *reported*, never forced — sync must not reset a trunk
+/// someone has touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "grove-api matches every outcome with no wildcard, so a new one must break its build"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FastForward {
+    /// Already at the upstream tip — nothing to do.
+    AlreadyCurrent,
+    /// An incoming commit would overwrite an uncommitted edit (tracked or staged) or
+    /// an untracked file. Left untouched (never risk a clobber); edits the incoming
+    /// commits do not touch are carried across the ff, not reported.
+    Dirty,
+    /// Local commits not on the upstream: an ff is impossible. Left untouched.
+    Diverged,
+    /// The checkout moved to the upstream tip.
+    Updated,
+}
+
+/// A worktree as git sees it (the actual state).
+#[derive(Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record of git's porcelain entry; a new field is a deliberate breaking change"
+)]
+pub struct GitWorktree {
+    /// The checked-out branch, or `None` if detached.
+    pub branch: Option<String>,
+    /// Where the worktree sits on disk.
+    pub path: PathBuf,
+}
+
+/// A checkout's drift, as the dashboard draws it: where `HEAD` sits, how far it
+/// has moved from its upstream, and how much is uncommitted.
+///
+/// `ahead`/`behind` are `0` when the branch has no upstream (git omits
+/// `# branch.ab` entirely) — indistinguishable from "in sync" by count alone, so
+/// `upstream: None` is what callers test to tell the two apart.
+///
+/// `untracked` is reported but deliberately **not** part of the dirty signal a
+/// trunk renders: grove materializes declared shares as untracked files inside
+/// the trunk, so a healthy trunk carries a permanent nonzero untracked count. Same
+/// reasoning as [`fast_forward`], which never lets an untracked share block the ff.
+// `Clone`/`Deserialize` for the read surface the daemon publishes: a status is
+// folded into `GET /api/roots`' per-worktree view and decoded back by its tests.
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "grove-api's wire test builds it with a struct literal"
+)]
+pub struct Status {
+    /// Commits the branch has that its upstream lacks.
+    pub ahead: u32,
+    /// Commits the upstream has that the branch lacks.
+    pub behind: u32,
+    /// The checked-out branch, or `None` when detached.
+    pub branch: Option<String>,
+    /// Paths with an unresolved merge conflict. Counted here *instead of* in
+    /// `staged`/`unstaged`: a conflict sets both porcelain columns, so folding it
+    /// into those would double-count one path as two pending edits.
+    pub conflicted: u32,
+    /// Full object id of `HEAD`, or `None` on an unborn branch (no commits yet).
+    pub head: Option<String>,
+    /// Paths whose index differs from `HEAD`.
+    pub staged: u32,
+    /// Paths whose worktree differs from the index.
+    pub unstaged: u32,
+    /// Paths git does not track.
+    pub untracked: u32,
+    /// The upstream ref (`origin/main`), or `None` when the branch doesn't track one.
+    pub upstream: Option<String>,
+}
+
+/// Flips `interrupt` once `deadline` passes on `clock`, unless dropped first (clone
+/// finished). gix checks the flag through the receive/index phases and aborts.
+struct Watchdog {
+    done: Arc<AtomicBool>,
+}
+
+impl Watchdog {
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the watchdog's own test spawns it against a TestClock; production reaches it only from clone_bare"
+        )
+    )]
+    fn spawn(interrupt: Arc<AtomicBool>, deadline: Deadline, clock: Arc<dyn Clock>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_for_thread = Arc::clone(&done);
+        drop(thread::spawn(move || {
+            while !done_for_thread.load(Ordering::Relaxed) {
+                if deadline.expired(&*clock) {
+                    interrupt.store(true, Ordering::Relaxed);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }));
+        Self { done }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed); // let the watchdog thread exit
+    }
+}
+
+/// One porcelain entry accumulated across its attribute lines.
+#[derive(Default)]
+struct WorktreeEntry {
+    branch: Option<String>,
+    is_bare: bool,
+    path: Option<PathBuf>,
+    /// The `worktree` line's path was not valid UTF-8 — drop the whole entry.
+    skip: bool,
+}
+
+impl WorktreeEntry {
+    fn finish(self, out: &mut Vec<GitWorktree>) {
+        if let (Some(path), false, false) = (self.path, self.is_bare, self.skip) {
+            out.push(GitWorktree {
+                branch: self.branch,
+                path,
+            });
+        }
+    }
+}
+
+/// Clone `url` into `dest` as a bare repository; returns the detected default
+/// branch (falls back to `main`).
+///
+/// Timeout posture: gix's reqwest transport already bounds *connect* at 20s, so
+/// an unreachable host fails fast. On top of that, a watchdog trips the `gix`
+/// interrupt flag after the clone timeout, aborting wherever gix polls it (the
+/// receive / index / delta-resolution phases). The one case neither covers is a
+/// connection that opens then goes silent mid-transfer (a blocking `recv` with no
+/// bytes) — the reqwest backend exposes no read/stall timeout, so a hard bound
+/// there would need the curl backend (libcurl/OpenSSL) or the async-clone-with-
+/// progress phase. We accept that gap rather than regress to a blunt cap.
+#[inline]
+pub fn clone_bare(url: &str, dest: &Path) -> Result<String> {
+    // gix 0.90 clones bare the way `git clone --bare` does — remote heads mirrored to
+    // local heads, no fetch refspec. grove wants the non-bare layout (see
+    // `clone_bare_writes_remote_tracking_layout`): tracking refs under a persisted
+    // refspec here, the default branch's head and upstream after the fetch. Any
+    // `configure_remote` drops gix's clone-only all-tags fetch, so every tag rides
+    // along as a one-off refspec, never persisted (a `tagOpt` would change each later
+    // `git fetch`).
+    let tags = refspec::parse("+refs/tags/*:refs/tags/*".into(), Operation::Fetch)?;
+    let mut prepare = gix::prepare_clone_bare(url, dest)
+        .with_context(|| format!("prepare clone of {url}"))?
+        .configure_remote(|remote| {
+            remote.with_refspecs(
+                Some("+refs/heads/*:refs/remotes/origin/*"),
+                Direction::Fetch,
+            )
+        })
+        .with_fetch_options(ref_map::Options {
+            extra_refspecs: vec![tags.to_owned()],
+            ..Default::default()
+        });
+
+    let interrupt = Arc::new(AtomicBool::new(false));
+    // The clone's budget is read off the clock seam, not `Instant::now()`: production
+    // wires the real clock here, and the watchdog's own test drives a `TestClock`.
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let _watchdog = parse_timeout(
+        env::var("GROVE_CLONE_TIMEOUT_SECS").ok(),
+        DEFAULT_CLONE_TIMEOUT_SECS,
+    )
+    .map(|timeout| {
+        Watchdog::spawn(
+            Arc::clone(&interrupt),
+            clock.deadline(timeout),
+            Arc::clone(&clock),
+        )
+    });
+
+    let (repo, _outcome) = prepare.fetch_only(Discard, &interrupt).map_err(|error| {
+        if interrupt.load(Ordering::Relaxed) {
+            anyhow::anyhow!("clone of {url} aborted: exceeded the clone timeout")
+        } else {
+            anyhow::Error::new(error).context(format!("fetch from {url}"))
+        }
+    })?;
+
+    let branch = repo
+        .head_name()
+        .ok()
+        .flatten()
+        .map_or_else(|| "main".to_owned(), |name| name.shorten().to_string());
+
+    // An empty remote has no tip: HEAD stays unborn, exactly as `git clone` leaves it.
+    let tracking = format!("refs/remotes/origin/{branch}");
+    if let Some(mut tip) = repo.try_find_reference(tracking.as_str())? {
+        let id = tip.peel_to_id()?.detach();
+        for name in [
+            format!("refs/heads/{branch}"),
+            "refs/remotes/origin/HEAD".into(),
+        ] {
+            repo.reference(name, id, PreviousValue::Any, format!("clone: from {url}"))
+                .map(drop)?;
+        }
+        run_checked(
+            git_in(dest).args([
+                "branch",
+                "--quiet",
+                "--set-upstream-to",
+                &tracking,
+                "--",
+                &branch,
+            ]),
+            None,
+            "git branch -u",
+        )
+        .map(drop)?;
+    }
+
+    Ok(branch)
+}
+
+fn parse_timeout(value: Option<String>, default_secs: u64) -> Option<Duration> {
+    let secs = value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(default_secs);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// A `git` invocation with the **C locale pinned** (`LC_ALL=C`, `LANG=C`).
+///
+/// grove-ops parses git's **stderr** by English substring ("invalid reference",
+/// "already checked out", "missing but already registered", …); a localized git —
+/// Linux ships translations and honors `LANG`/`LC_*` — would break those matches,
+/// e.g. routing a genuine unknown-revision into a `bail!` (a legit `tree add`
+/// hard-fails) or a transient error into a silent new branch. Every git spawn in
+/// this module goes through here so all stderr parsing is locale-robust, not just
+/// one call site.
+#[expect(
+    unused_results,
+    reason = "Command's builder methods return &mut Self; the chain is the point"
+)]
+#[inline]
+#[must_use]
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("LC_ALL", "C").env("LANG", "C");
+    for var in LOCAL_REPO_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// [`git_command`] at `dir`, which must itself be the repository — a bare, or a
+/// checkout holding its own `.git` — named explicitly (`--git-dir`, or `--bare`, which
+/// also keeps a bare lacking `core.bare` from passing as a work tree), so git never
+/// discovers one. Discovering, a `dir` that exists but is no repository — an emptied
+/// or half-deleted bare, a checkout that lost its `.git` — resolves to whatever repo
+/// encloses the grove home, and `~` is one on a dotfiles machine: adopt would declare
+/// its origin, a fetch or `worktree add` would write into it. Every spawn here
+/// addresses its repo through this. Not `GIT_CEILING_DIRECTORIES`: it is a
+/// `:`-separated list with no escape, so a slug or home holding `:` fenced nothing.
+#[expect(
+    unused_results,
+    reason = "Command's builder methods return &mut Self; the chain is the point"
+)]
+fn git_in(dir: &Path) -> Command {
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(dir);
+    if dir.join(".git").exists() {
+        cmd.args(["--git-dir=.git", "--work-tree=."]);
+    } else {
+        cmd.arg("--bare");
+    }
+    cmd
+}
+
 /// Drain a child pipe to completion on its own thread — see [`run_git`].
-fn drain<R: std::io::Read + Send + 'static>(r: R) -> thread::JoinHandle<Vec<u8>> {
+fn drain<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
-        let mut r = r;
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
+        drop(reader.read_to_end(&mut buf));
         buf
     })
 }
 
-/// The process groups of running git children while this process supervises them
-/// (`grove serve`), `None` in the CLI: there git stays in the terminal's foreground group,
-/// so Ctrl-C reaches it and an ssh passphrase prompt is not stopped by `SIGTTIN`.
-static GROUPS: Mutex<Option<BTreeSet<u32>>> = Mutex::new(None);
-
-/// Set once [`kill_children`] ran: a git spawned after it would outlive the daemon.
-static CLOSED: AtomicBool = AtomicBool::new(false);
-
 /// Run every later git child in its own process group, so a kill reaches what it
 /// spawned too (ssh, credential helpers, hooks).
+#[inline]
 pub fn supervise() {
     *groups() = Some(BTreeSet::new());
 }
 
 /// Kill every supervised git child by group and refuse any further spawn — the
 /// daemon's last act, so no git work outlives it.
+#[inline]
 pub fn kill_children() {
-    let mut groups = groups();
+    let mut live = groups();
     CLOSED.store(true, Ordering::Relaxed);
-    for group in groups.iter().flatten() {
-        let _ = rustix::process::Pid::from_raw(group.cast_signed())
-            .map(|pid| rustix::process::kill_process_group(pid, rustix::process::Signal::KILL));
+    for pid in live
+        .iter()
+        .flatten()
+        .filter_map(|group| Pid::from_raw(group.cast_signed()))
+    {
+        kill_process_group(pid, Signal::KILL).unwrap_or_default();
     }
-    *groups = None;
+    *live = None;
 }
 
-fn groups() -> std::sync::MutexGuard<'static, Option<BTreeSet<u32>>> {
+fn groups() -> MutexGuard<'static, Option<BTreeSet<u32>>> {
     GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -266,11 +391,11 @@ fn groups() -> std::sync::MutexGuard<'static, Option<BTreeSet<u32>>> {
 /// on threads so a chatty child can't deadlock against a full pipe buffer while the
 /// deadline loop polls `try_wait`. `Err` is reserved for real faults — a failed
 /// spawn/wait or the timeout; a **nonzero exit is not an error here**, because
-/// callers interpret it differently (a hard `bail`, a default-branch guess). Use [`check_status`]/[`fail_with_stderr`] at the call
+/// callers interpret it differently (a hard `bail`, a default-branch guess). Use [`run_checked`]/[`fail_with_stderr`] at the call
 /// site to turn a nonzero exit into an error, and [`stdout_trimmed`] to read output.
-fn run_git(cmd: Command, timeout: Option<Duration>, what: &str) -> Result<std::process::Output> {
+fn run_git(cmd: &mut Command, timeout: Option<Duration>, what: &str) -> Result<Output> {
     let clock = SystemClock;
-    let deadline = timeout.map(|t| clock.deadline(t));
+    let deadline = timeout.map(|limit| clock.deadline(limit));
     run_until(cmd, deadline, &clock, what)
 }
 
@@ -278,16 +403,25 @@ fn run_git(cmd: Command, timeout: Option<Duration>, what: &str) -> Result<std::p
 /// absolute, so a caller that already spent part of its budget passes what is left
 /// rather than re-basing a `Duration` (the v1 bug [`Deadline`] exists to prevent), and
 /// a test drives the whole bounded loop off a `TestClock` without waiting on wall time.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests drive it with a TestClock; production reaches it only through run_git"
+    )
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "stdout and stderr are set piped just above, so take() cannot be None"
+)]
 fn run_until(
-    mut cmd: Command,
+    cmd: &mut Command,
     deadline: Option<Deadline>,
     clock: &dyn Clock,
     what: &str,
-) -> Result<std::process::Output> {
-    use std::os::unix::process::CommandExt as _;
-    use std::process::Stdio;
-
-    cmd.stdin(Stdio::null())
+) -> Result<Output> {
+    let cmd = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // held across the spawn, so `kill_children` cannot miss a child mid-registration
@@ -296,14 +430,10 @@ fn run_until(
         bail!("{what} refused: the daemon is stopping");
     }
     let grouped = live.is_some();
-    if grouped {
-        cmd.process_group(0);
-    }
+    let cmd = if grouped { cmd.process_group(0) } else { cmd };
     let mut child = cmd.spawn().with_context(|| format!("spawn {what}"))?;
     let id = child.id();
-    if let Some(g) = live.as_mut() {
-        g.insert(id);
-    }
+    live.iter_mut().for_each(|pgids| pgids.extend([id]));
     drop(live);
 
     let out = (|| {
@@ -320,39 +450,36 @@ fn run_until(
             }
             if deadline.expired(clock) {
                 if grouped {
-                    let _ = rustix::process::kill_process_group(
-                        rustix::process::Pid::from_child(&child),
-                        rustix::process::Signal::KILL,
-                    );
+                    kill_process_group(Pid::from_child(&child), Signal::KILL).unwrap_or_default();
                 }
-                let _ = child.kill();
-                let _ = child.wait(); // reap; never leave a zombie
+                child.kill().unwrap_or_default();
+                drop(child.wait()); // reap; never leave a zombie
                 bail!("{what} aborted: exceeded its timeout");
             }
             thread::sleep(Duration::from_millis(100));
         };
-        Ok(std::process::Output {
+        Ok(Output {
             status,
             stdout: stdout.join().unwrap_or_default(),
             stderr: stderr.join().unwrap_or_default(),
         })
     })();
-    if let Some(g) = groups().as_mut() {
-        g.remove(&id);
-    }
+    groups()
+        .iter_mut()
+        .for_each(|pgids| pgids.retain(|&pgid| pgid != id));
     out
 }
 
 /// `out`'s stdout, decoded lossily and trimmed — the "read a line of git output"
 /// tail shared by `rev_parse`/`default_branch`/`remote_url`/…
-fn stdout_trimmed(out: &std::process::Output) -> String {
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+fn stdout_trimmed(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 /// The `<what> failed: <stderr>` error every status-check block bails with, stderr
 /// decoded lossily and trimmed. Split out so a caller that interprets a nonzero exit
 /// itself (the `--ff-only` merge) can still build the terminal error identically.
-fn fail_with_stderr(out: &std::process::Output, what: &str) -> anyhow::Error {
+fn fail_with_stderr(out: &Output, what: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{what} failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
@@ -362,7 +489,7 @@ fn fail_with_stderr(out: &std::process::Output, what: &str) -> anyhow::Error {
 /// Bail with `<what> failed: <stderr>` unless `out` exited zero — the plain status
 /// gate. The paths that read a nonzero exit as something other than a hard error
 /// (the default-branch guess) don't use this.
-fn check_status(out: &std::process::Output, what: &str) -> Result<()> {
+fn check_status(out: &Output, what: &str) -> Result<()> {
     if out.status.success() {
         Ok(())
     } else {
@@ -370,40 +497,40 @@ fn check_status(out: &std::process::Output, what: &str) -> Result<()> {
     }
 }
 
+/// [`run_git`] then [`check_status`], handing the output back: the shape of every
+/// git spawn that treats a nonzero exit as a failure.
+fn run_checked(cmd: &mut Command, timeout: Option<Duration>, what: &str) -> Result<Output> {
+    let out = run_git(cmd, timeout, what)?;
+    check_status(&out, what)?;
+    Ok(out)
+}
+
 /// Fetch `branch` from `remote` into `bare`, updating only the remote-tracking ref
-/// (`refs/remotes/<remote>/<branch>`). Single-branch refspec — bounded work; nothing
-/// downstream reads other refs (the trunk ffs from the tracking ref, pool slots detach
-/// at the local branch tip). Wall time capped by [`fetch_timeout`] via a child kill.
+/// (`refs/remotes/<remote>/<branch>`).
+///
+/// Single-branch refspec — bounded work; nothing downstream reads other refs (the
+/// trunk ffs from the tracking ref, pool slots detach at the local branch tip). Wall
+/// time capped by the fetch timeout via a child kill.
+#[inline]
 pub fn fetch(bare: &Path, remote: &str, branch: &str) -> Result<()> {
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let mut cmd = git_in(bare);
-    cmd.args(["fetch", "--quiet", "--", remote, &refspec]);
-    let out = run_git(cmd, fetch_timeout(), "git fetch")?;
-    check_status(&out, "git fetch")?;
-    Ok(())
+    run_checked(
+        git_in(bare).args(["fetch", "--quiet", "--", remote, &refspec]),
+        parse_timeout(
+            env::var("GROVE_FETCH_TIMEOUT_SECS").ok(),
+            DEFAULT_FETCH_TIMEOUT_SECS,
+        ),
+        "git fetch",
+    )
+    .map(drop)
 }
 
-/// The trunk half of a `root.sync`: what happened to the checkout when asked to
-/// fast-forward onto `upstream`. `Diverged`/`Dirty` are *reported*, never forced —
-/// sync must not reset a trunk someone has touched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FastForward {
-    /// The checkout moved to the upstream tip.
-    Updated,
-    /// Already at the upstream tip — nothing to do.
-    AlreadyCurrent,
-    /// Local commits not on the upstream: an ff is impossible. Left untouched.
-    Diverged,
-    /// An incoming commit would overwrite an uncommitted edit (tracked or staged) or
-    /// an untracked file. Left untouched (never risk a clobber); edits the incoming
-    /// commits do not touch are carried across the ff, not reported.
-    Dirty,
-}
-
-/// Fast-forward the worktree at `wt` onto `upstream` (`merge --ff-only`), refusing
-/// dirty/diverged states as structured outcomes rather than errors — see
-/// [`FastForward`]. `Err` is reserved for real faults (a broken repo, git missing).
+/// Fast-forward the worktree at `wt` onto `upstream` (`merge --ff-only`).
+///
+/// Dirty and diverged states come back as structured outcomes rather than errors —
+/// see [`FastForward`]. `Err` is reserved for real faults (a broken repo, git
+/// missing).
+#[inline]
 pub fn fast_forward(wt: &Path, upstream: &str) -> Result<FastForward> {
     // No dirty pre-gate: git carries edits the incoming commits do not touch across
     // an ff and refuses, touching nothing, when one would be overwritten, so a trunk
@@ -412,9 +539,11 @@ pub fn fast_forward(wt: &Path, upstream: &str) -> Result<FastForward> {
     // ff: grove materializes share sources as untracked files in the trunk (see
     // `env::source_op`).
     let before = rev_parse(wt, "HEAD")?;
-    let mut cmd = git_in(wt);
-    cmd.args(["merge", "--ff-only", "--quiet", "--", upstream]);
-    let merge = run_git(cmd, None, "git merge --ff-only")?;
+    let merge = run_git(
+        git_in(wt).args(["merge", "--ff-only", "--quiet", "--", upstream]),
+        None,
+        "git merge --ff-only",
+    )?;
     if !merge.status.success() {
         let err = String::from_utf8_lossy(&merge.stderr);
         let lower = err.to_ascii_lowercase();
@@ -446,40 +575,54 @@ pub fn fast_forward(wt: &Path, upstream: &str) -> Result<FastForward> {
 }
 
 /// Resolve `rev` in the repo/worktree at `repo` to a full object id.
+#[inline]
 pub fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
-    let mut cmd = git_in(repo);
-    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options", rev]);
-    let out = run_git(cmd, None, "git rev-parse")?;
+    let out = run_git(
+        git_in(repo).args(["rev-parse", "--verify", "--quiet", "--end-of-options", rev]),
+        None,
+        "git rev-parse",
+    )?;
     check_status(&out, &format!("git rev-parse {rev}"))?;
     Ok(stdout_trimmed(&out))
 }
 
-/// How many commits reachable from `HEAD` are on no remote-tracking ref — the
-/// "would this delete work nobody else has?" question, answered for a branch with an
-/// upstream and one that has never been pushed alike.
+/// How many commits reachable from `HEAD` are on no remote-tracking ref.
+///
+/// The "would this delete work nobody else has?" question, answered for a branch with
+/// an upstream and one that has never been pushed alike.
 ///
 /// [`Status`]'s `ahead` cannot answer it: git omits `# branch.ab` for a branch with
 /// no upstream, so a brand-new branch carrying a day's commits reports `ahead: 0`.
+#[inline]
 pub fn unpushed_count(repo: &Path) -> Result<u32> {
-    let mut cmd = git_in(repo);
-    cmd.arg("--no-optional-locks")
-        .args(["rev-list", "--count", "HEAD", "--not", "--remotes"]);
-    let out = run_git(cmd, None, "git rev-list")?;
-    check_status(&out, "git rev-list")?;
+    let out = run_checked(
+        git_in(repo).arg("--no-optional-locks").args([
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--not",
+            "--remotes",
+        ]),
+        None,
+        "git rev-list",
+    )?;
     Ok(stdout_trimmed(&out).parse().unwrap_or(0))
 }
 
-/// The local branches of `repo` carrying commits on no remote-tracking ref —
+/// The local branches of `repo` carrying commits on no remote-tracking ref.
+///
 /// [`unpushed_count`]'s question asked of every `refs/heads` tip, checked out or not.
 /// A branch carries such a commit exactly when its tip is one, so two spawns answer it
 /// for any number of branches.
+#[inline]
 pub fn unpushed_branches(repo: &Path) -> Result<Vec<String>> {
     let read = |args: &[&str]| {
-        let mut cmd = git_in(repo);
-        cmd.arg("--no-optional-locks").args(args);
-        let out = run_git(cmd, None, "git unpushed branches")?;
-        check_status(&out, "git unpushed branches")?;
-        Ok::<_, anyhow::Error>(stdout_trimmed(&out))
+        run_checked(
+            git_in(repo).arg("--no-optional-locks").args(args),
+            None,
+            "git unpushed branches",
+        )
+        .map(|out| stdout_trimmed(&out))
     };
     let unpushed = read(&["rev-list", "--branches", "--not", "--remotes"])?;
     let heads = read(&[
@@ -489,42 +632,10 @@ pub fn unpushed_branches(repo: &Path) -> Result<Vec<String>> {
     ])?;
     Ok(heads
         .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(tip, _)| unpushed.lines().any(|c| c == *tip))
+        .filter_map(|line| line.split_once(' '))
+        .filter(|pair| unpushed.lines().any(|commit| commit == pair.0))
         .map(|(_, branch)| branch.to_owned())
         .collect())
-}
-
-/// A checkout's drift, as the dashboard draws it: where `HEAD` sits, how far it
-/// has moved from its upstream, and how much is uncommitted.
-///
-/// `ahead`/`behind` are `0` when the branch has no upstream (git omits
-/// `# branch.ab` entirely) — indistinguishable from "in sync" by count alone, so
-/// `upstream: None` is what callers test to tell the two apart.
-///
-/// `untracked` is reported but deliberately **not** part of the dirty signal a
-/// trunk renders: grove materializes declared shares as untracked files inside
-/// the trunk, so a healthy trunk carries a permanent nonzero untracked count. Same
-/// reasoning as [`fast_forward`], which never lets an untracked share block the ff.
-// `Clone`/`Deserialize` for the read surface the daemon publishes: a status is
-// folded into `GET /api/roots`' per-worktree view and decoded back by its tests.
-#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
-pub struct Status {
-    pub ahead: u32,
-    pub behind: u32,
-    /// The checked-out branch, or `None` when detached.
-    pub branch: Option<String>,
-    /// Paths with an unresolved merge conflict. Counted here *instead of* in
-    /// `staged`/`unstaged`: a conflict sets both porcelain columns, so folding it
-    /// into those would double-count one path as two pending edits.
-    pub conflicted: u32,
-    /// Full object id of `HEAD`, or `None` on an unborn branch (no commits yet).
-    pub head: Option<String>,
-    pub staged: u32,
-    pub unstaged: u32,
-    pub untracked: u32,
-    /// The upstream ref (`origin/main`), or `None` when the branch doesn't track one.
-    pub upstream: Option<String>,
 }
 
 /// Read the git status of the checkout at `repo`.
@@ -541,12 +652,15 @@ pub struct Status {
 /// (`env::tests::diagnose_mutates_nothing`) is the pin: it fails without this flag.
 /// Whether the rewrite happens depends on the checkout's stat state, so the flag is
 /// not optional just because a given repo doesn't provoke it.
+#[inline]
 pub fn status(repo: &Path) -> Result<Status> {
-    let mut cmd = git_in(repo);
-    cmd.arg("--no-optional-locks")
-        .args(["status", "--porcelain=v2", "--branch"]);
-    let out = run_git(cmd, None, "git status")?;
-    check_status(&out, "git status")?;
+    let out = run_checked(
+        git_in(repo)
+            .arg("--no-optional-locks")
+            .args(["status", "--porcelain=v2", "--branch"]),
+        None,
+        "git status",
+    )?;
     Ok(parse_status(&out.stdout))
 }
 
@@ -560,6 +674,13 @@ pub fn status(repo: &Path) -> Result<Status> {
 ///
 /// Lossy UTF-8 decoding is safe here where [`parse_worktree_list`] needed bytes:
 /// nothing downstream addresses a path from this output, it only counts lines.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests parse fixture bytes directly; production reaches it only from status"
+    )
+)]
 fn parse_status(stdout: &[u8]) -> Status {
     let mut status = Status::default();
 
@@ -570,12 +691,12 @@ fn parse_status(stdout: &[u8]) -> Status {
                 // `(initial)` on an unborn branch, `(detached)` with no branch —
                 // both are git's "no value" sentinels, left as `None`.
                 (Some("branch.oid"), Some(oid)) if oid != "(initial)" => {
-                    status.head = Some(oid.to_string());
+                    status.head = Some(oid.to_owned());
                 }
                 (Some("branch.head"), Some(head)) if head != "(detached)" => {
-                    status.branch = Some(head.to_string());
+                    status.branch = Some(head.to_owned());
                 }
-                (Some("branch.upstream"), Some(up)) => status.upstream = Some(up.to_string()),
+                (Some("branch.upstream"), Some(up)) => status.upstream = Some(up.to_owned()),
                 // `+N -M`, signs included; a malformed count reads as 0 rather
                 // than failing the whole status.
                 (Some("branch.ab"), Some(ahead)) => {
@@ -594,26 +715,18 @@ fn parse_status(stdout: &[u8]) -> Status {
             Some("1" | "2") => {
                 let mut xy = fields.next().unwrap_or("..").chars();
                 if xy.next().is_some_and(|x| x != '.') {
-                    status.staged += 1;
+                    status.staged = status.staged.saturating_add(1);
                 }
                 if xy.next().is_some_and(|y| y != '.') {
-                    status.unstaged += 1;
+                    status.unstaged = status.unstaged.saturating_add(1);
                 }
             }
-            Some("u") => status.conflicted += 1,
-            Some("?") => status.untracked += 1,
+            Some("u") => status.conflicted = status.conflicted.saturating_add(1),
+            Some("?") => status.untracked = status.untracked.saturating_add(1),
             _ => {}
         }
     }
     status
-}
-
-/// A worktree as git sees it (the actual state).
-#[derive(Debug, PartialEq, Eq)]
-pub struct GitWorktree {
-    pub path: PathBuf,
-    /// The checked-out branch, or `None` if detached.
-    pub branch: Option<String>,
 }
 
 /// Add a worktree at `path` for `branch`.
@@ -629,6 +742,7 @@ pub struct GitWorktree {
 /// [`branch_target`] picks the form, never a failed DWIM. Any failure of the chosen
 /// form surfaces as-is — a stray `index.lock` or a branch checked out elsewhere is
 /// never papered over with a fresh branch.
+#[inline]
 pub fn worktree_add(bare: &Path, path: &Path, branch: &str, start: Option<&str>) -> Result<()> {
     // Codify the contract: every caller composes paths under `GROVE_HOME`, which
     // is absolute by construction. A relative path here would be silently
@@ -655,19 +769,25 @@ pub fn worktree_add(bare: &Path, path: &Path, branch: &str, start: Option<&str>)
     // hand-edited manifest is declared input — so this is the backstop that has to
     // hold, and the `--` alone did not.
     for (kind, value) in [("branch", Some(branch)), ("base", start)] {
-        if value.is_some_and(|v| v.is_empty() || v.starts_with('-')) {
+        if value.is_some_and(|name| name.is_empty() || name.starts_with('-')) {
             bail!("refusing git worktree add: {kind} must not be empty or begin with '-'");
         }
     }
 
     // `--` ends git's option parsing for everything after it, so a path or
     // start-point can never be read as a flag either.
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "add"]);
-    let target = branch_target(&mut cmd, bare, "-b", branch, start);
-    cmd.arg("--").arg(path).arg(target);
-    let out = run_git(cmd, None, "git worktree add")?;
-    check_status(&out, "git worktree add")
+    let (mint, target) = branch_target(bare, "-b", branch, start);
+    run_checked(
+        git_in(bare)
+            .args(["worktree", "add"])
+            .args(mint)
+            .arg("--")
+            .arg(path)
+            .arg(target),
+        None,
+        "git worktree add",
+    )
+    .map(drop)
 }
 
 /// Does `branch` already exist in `bare` — as a local head, or as the
@@ -677,6 +797,7 @@ pub fn worktree_add(bare: &Path, path: &Path, branch: &str, start: Option<&str>)
 /// that call's `-b` fallback mints a missing branch off `HEAD`, which is right for
 /// `tree add` (a new branch is the point) and wrong for a trunk the operator named —
 /// a typo would otherwise become a real branch and grove would integrate on it.
+#[inline]
 #[must_use]
 pub fn branch_exists(bare: &Path, branch: &str) -> bool {
     ["refs/heads/", "refs/remotes/origin/"]
@@ -684,42 +805,44 @@ pub fn branch_exists(bare: &Path, branch: &str) -> bool {
         .any(|prefix| rev_parse(bare, &format!("{prefix}{branch}")).is_ok())
 }
 
-/// How a checkout gets `branch`: pushes the mint flag (`mint` = `-b`/`-c`) onto `cmd`
-/// when the branch needs creating and returns the revision to name. A local head is
-/// named as-is (git prefers it over a same-named tag); a branch living only as
-/// `origin/<branch>` is minted tracking that ref spelled in full; anything else is
-/// minted off `start` or `HEAD`. Only a local head is ever named bare: git resolves a
-/// tag, a sha or `origin/x` before a remote branch, so a DWIM of any other name lands a
-/// detached checkout and the branch is never made.
-fn branch_target(
-    cmd: &mut Command,
+/// How a checkout gets `branch`: the mint flags to put on the command (`mint` =
+/// `-b`/`-c`, empty when the branch needs no creating) and the revision to name. A
+/// local head is named as-is (git prefers it over a same-named tag); a branch living
+/// only as `origin/<branch>` is minted tracking that ref spelled in full; anything
+/// else is minted off `start` or `HEAD`. Only a local head is ever named bare: git
+/// resolves a tag, a sha or `origin/x` before a remote branch, so a DWIM of any other
+/// name lands a detached checkout and the branch is never made.
+fn branch_target<'arg>(
     repo: &Path,
-    mint: &str,
-    branch: &str,
+    mint: &'arg str,
+    branch: &'arg str,
     start: Option<&str>,
-) -> String {
+) -> (Vec<&'arg str>, String) {
     if rev_parse(repo, &format!("refs/heads/{branch}")).is_ok() {
-        return branch.to_owned();
+        return (Vec::new(), branch.to_owned());
     }
-    cmd.args([mint, branch]);
     let remote = format!("refs/remotes/origin/{branch}");
     if rev_parse(repo, &remote).is_ok() {
-        cmd.arg("--track");
-        return remote;
+        return (vec![mint, branch, "--track"], remote);
     }
-    start.unwrap_or("HEAD").to_owned()
+    (vec![mint, branch], start.unwrap_or("HEAD").to_owned())
 }
 
 /// The bare's default branch — its `HEAD` symbolic-ref shortened (`refs/heads/main`
-/// → `main`). The warm-pool checkout target: a detached slot sits at this branch's
-/// tip. Falls back to `main` when `HEAD` is detached/unreadable (a fresh bare clone
-/// always has a symbolic `HEAD`, so the fallback is the pathological case).
+/// → `main`).
+///
+/// The warm-pool checkout target: a detached slot sits at this branch's tip. Falls
+/// back to `main` when `HEAD` is detached/unreadable (a fresh bare clone always has a
+/// symbolic `HEAD`, so the fallback is the pathological case).
+#[inline]
 pub fn default_branch(bare: &Path) -> Result<String> {
-    let mut cmd = git_in(bare);
-    cmd.args(["symbolic-ref", "HEAD"]);
-    let out = run_git(cmd, None, "git symbolic-ref HEAD")?;
+    let out = run_git(
+        git_in(bare).args(["symbolic-ref", "HEAD"]),
+        None,
+        "git symbolic-ref HEAD",
+    )?;
     if !out.status.success() {
-        return Ok("main".to_string());
+        return Ok("main".to_owned());
     }
     // Stripped, never `--short`: a tag `main` makes the short form `heads/main`.
     let head = stdout_trimmed(&out);
@@ -733,19 +856,24 @@ pub fn default_branch(bare: &Path) -> Result<String> {
 /// move, and the ref need not resolve yet — a root declaring a trunk the remote has
 /// not published still records the intent, and the checkout that follows is what
 /// fails loudly if the branch really is not there.
+#[inline]
 pub fn set_head(bare: &Path, branch: &str) -> Result<()> {
-    let mut cmd = git_in(bare);
-    cmd.args(["symbolic-ref", "HEAD"])
-        .arg(format!("refs/heads/{branch}"));
-    let out = run_git(cmd, None, "git symbolic-ref HEAD")?;
-    check_status(&out, "git symbolic-ref HEAD")?;
-    Ok(())
+    run_checked(
+        git_in(bare)
+            .args(["symbolic-ref", "HEAD"])
+            .arg(format!("refs/heads/{branch}")),
+        None,
+        "git symbolic-ref HEAD",
+    )
+    .map(drop)
 }
 
 /// Add a **detached** worktree at `path`, checked out at `commitish` (no branch).
+///
 /// The warm-pool primitive: a slot is a ready checkout with no ref attached, so it
 /// stays out of the branch namespace until `worktree_move` + `attach_branch` claim
 /// it. `--` stops a flag-shaped `commitish` being parsed as an option.
+#[inline]
 pub fn worktree_add_detached(bare: &Path, path: &Path, commitish: &str) -> Result<()> {
     debug_assert!(
         bare.is_absolute(),
@@ -757,19 +885,24 @@ pub fn worktree_add_detached(bare: &Path, path: &Path, commitish: &str) -> Resul
         "path must be absolute; got {}",
         path.display()
     );
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "add", "--detach", "--"])
-        .arg(path)
-        .arg(commitish);
-    let out = run_git(cmd, None, "git worktree add --detach")?;
-    check_status(&out, "git worktree add --detach")?;
-    Ok(())
+    run_checked(
+        git_in(bare)
+            .args(["worktree", "add", "--detach", "--"])
+            .arg(path)
+            .arg(commitish),
+        None,
+        "git worktree add --detach",
+    )
+    .map(drop)
 }
 
 /// Move a registered worktree from `from` to `to`, rewriting git's `gitdir`/gitlink
-/// pointers (a plain `rename(2)` would leave them dangling). The pool-promote
-/// primitive: claim a warm slot by relocating it to the user's canonical worktree
-/// path. `--` ends option parsing for safety, though both args are grove-composed.
+/// pointers (a plain `rename(2)` would leave them dangling).
+///
+/// The pool-promote primitive: claim a warm slot by relocating it to the user's
+/// canonical worktree path. `--` ends option parsing for safety, though both args are
+/// grove-composed.
+#[inline]
 pub fn worktree_move(bare: &Path, from: &Path, to: &Path) -> Result<()> {
     debug_assert!(
         from.is_absolute(),
@@ -781,18 +914,24 @@ pub fn worktree_move(bare: &Path, from: &Path, to: &Path) -> Result<()> {
         "to must be absolute; got {}",
         to.display()
     );
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "move", "--"]).arg(from).arg(to);
-    let out = run_git(cmd, None, "git worktree move")?;
-    check_status(&out, "git worktree move")?;
-    Ok(())
+    run_checked(
+        git_in(bare)
+            .args(["worktree", "move", "--"])
+            .arg(from)
+            .arg(to),
+        None,
+        "git worktree move",
+    )
+    .map(drop)
 }
 
 /// Re-derive git's worktree pointers after a directory was moved by `rename(2)`
-/// rather than by [`worktree_move`]: the gitlink each linked worktree holds at its
-/// own `.git`, and — for each path in `moved` — the admin `gitdir` that points back
-/// at it. Both are absolute paths git recorded, so a rename of the bare or of a
-/// checkout leaves them dangling until this runs.
+/// rather than by [`worktree_move`].
+///
+/// That is the gitlink each linked worktree holds at its own `.git` and, for each
+/// path in `moved`, the admin `gitdir` that points back at it. Both are absolute
+/// paths git recorded, so a rename of the bare or of a checkout leaves them dangling
+/// until this runs.
 ///
 /// Git's own repair rather than a hand-written rewrite of those files: it owns their
 /// format, it is idempotent (a pointer already correct is left alone, so a migration
@@ -800,17 +939,19 @@ pub fn worktree_move(bare: &Path, from: &Path, to: &Path) -> Result<()> {
 /// move. A pointer it cannot repair is reported on stderr and is **not** an error —
 /// the caller's own verification of the resulting checkout is what decides whether
 /// the tree came out sound.
+#[inline]
 pub fn worktree_repair(bare: &Path, moved: &[&Path]) -> Result<()> {
     debug_assert!(
         bare.is_absolute(),
         "bare must be absolute; got {}",
         bare.display()
     );
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "repair", "--"]).args(moved);
-    let out = run_git(cmd, None, "git worktree repair")?;
-    check_status(&out, "git worktree repair")?;
-    Ok(())
+    run_checked(
+        git_in(bare).args(["worktree", "repair", "--"]).args(moved),
+        None,
+        "git worktree repair",
+    )
+    .map(drop)
 }
 
 /// Attach `branch` into the **already-checked-out** worktree at `wt` (a detached
@@ -823,49 +964,32 @@ pub fn worktree_repair(bare: &Path, moved: &[&Path]) -> Result<()> {
 ///   remote-only branch from its upstream.
 /// - **A new branch is minted** (`git -C <wt> switch -c <branch> <start>`) off `start`
 ///   (the requested base) or the detached HEAD (the slot's default-branch tip).
+#[inline]
 pub fn attach_branch(wt: &Path, branch: &str, start: Option<&str>) -> Result<()> {
     debug_assert!(
         wt.is_absolute(),
         "worktree must be absolute; got {}",
         wt.display()
     );
-    let mut cmd = git_in(wt);
-    cmd.arg("switch");
-    let target = branch_target(&mut cmd, wt, "-c", branch, start);
-    cmd.arg("--").arg(target);
-    let out = run_git(cmd, None, "git switch")?;
-    check_status(&out, "git switch")
+    let (mint, target) = branch_target(wt, "-c", branch, start);
+    run_checked(
+        git_in(wt).arg("switch").args(mint).arg("--").arg(target),
+        None,
+        "git switch",
+    )
+    .map(drop)
 }
 
 /// The linked worktrees of `bare`, parsed from `git worktree list --porcelain`.
 /// The bare entry itself is omitted; callers filter grove's own dirs by path.
+#[inline]
 pub fn worktree_list(bare: &Path) -> Result<Vec<GitWorktree>> {
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "list", "--porcelain"]);
-    let out = run_git(cmd, None, "git worktree list")?;
-    check_status(&out, "git worktree list")?;
+    let out = run_checked(
+        git_in(bare).args(["worktree", "list", "--porcelain"]),
+        None,
+        "git worktree list",
+    )?;
     Ok(parse_worktree_list(&out.stdout))
-}
-
-/// One porcelain entry accumulated across its attribute lines.
-#[derive(Default)]
-struct WorktreeEntry {
-    path: Option<PathBuf>,
-    branch: Option<String>,
-    is_bare: bool,
-    /// The `worktree` line's path was not valid UTF-8 — drop the whole entry.
-    skip: bool,
-}
-
-impl WorktreeEntry {
-    fn finish(self, out: &mut Vec<GitWorktree>) {
-        if let (Some(path), false, false) = (self.path, self.is_bare, self.skip) {
-            out.push(GitWorktree {
-                path,
-                branch: self.branch,
-            });
-        }
-    }
 }
 
 /// Parse `git worktree list --porcelain` output. Byte-level on purpose: a worktree
@@ -879,19 +1003,26 @@ impl WorktreeEntry {
 ///
 /// Porcelain: one `worktree <path>` line per entry, then `bare` / `branch
 /// refs/heads/<n>` / `detached`, entries separated by a blank line.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests parse crafted bytes directly; production reaches it only from worktree_list"
+    )
+)]
 fn parse_worktree_list(stdout: &[u8]) -> Vec<GitWorktree> {
     let mut worktrees = Vec::new();
     let mut cur = WorktreeEntry::default();
 
-    for line in stdout.split(|&b| b == b'\n') {
+    for line in stdout.split(|&byte| byte == b'\n') {
         if let Some(raw) = line.strip_prefix(b"worktree ".as_slice()) {
-            std::mem::take(&mut cur).finish(&mut worktrees);
-            if let Ok(p) = std::str::from_utf8(raw) {
-                cur.path = Some(PathBuf::from(p));
+            take(&mut cur).finish(&mut worktrees);
+            if let Ok(text) = from_utf8(raw) {
+                cur.path = Some(PathBuf::from(text));
             } else {
                 eprintln!(
-                    "grove-ops WARN worktree_list: skipping worktree with non-UTF-8 path {:?}",
-                    String::from_utf8_lossy(raw)
+                    "grove-ops WARN worktree_list: skipping worktree with non-UTF-8 path \"{}\"",
+                    String::from_utf8_lossy(raw).escape_debug()
                 );
                 cur.skip = true;
             }
@@ -899,8 +1030,8 @@ fn parse_worktree_list(stdout: &[u8]) -> Vec<GitWorktree> {
             cur.is_bare = true;
         } else if let Some(raw) = line.strip_prefix(b"branch ".as_slice()) {
             let name = String::from_utf8_lossy(raw);
-            let name = name.strip_prefix("refs/heads/").unwrap_or(name.as_ref());
-            cur.branch = Some(name.to_string());
+            let name = name.strip_prefix("refs/heads/").unwrap_or(&name);
+            cur.branch = Some(name.to_owned());
         }
     }
     cur.finish(&mut worktrees);
@@ -910,10 +1041,13 @@ fn parse_worktree_list(stdout: &[u8]) -> Vec<GitWorktree> {
 /// The URL of a remote in `bare`, or an error when the remote isn't configured.
 /// Used by root adoption to recover a `url` for a bare repo found on disk that
 /// isn't declared in the manifest.
+#[inline]
 pub fn remote_url(bare: &Path, remote: &str) -> Result<String> {
-    let mut cmd = git_in(bare);
-    cmd.args(["remote", "get-url", remote]);
-    let out = run_git(cmd, None, "git remote get-url")?;
+    let out = run_git(
+        git_in(bare).args(["remote", "get-url", remote]),
+        None,
+        "git remote get-url",
+    )?;
     if !out.status.success() {
         bail!(
             "no remote {remote} in {}: {}",
@@ -924,29 +1058,36 @@ pub fn remote_url(bare: &Path, remote: &str) -> Result<String> {
     Ok(stdout_trimmed(&out))
 }
 
-/// Prune stale worktree administrative entries under the bare's `worktrees/` whose working
-/// tree is gone (`git worktree prune`). Clears the registration git keeps after a
-/// worktree directory is removed out-of-band (a stray `rm -rf`): without it, that
-/// registration survives so a re-`add` at the path is refused *and* reconcile would
-/// re-adopt the deleted worktree. Only genuinely-missing trees are pruned — a live
-/// worktree at any path is untouched, so this is safe to call broadly.
+/// Prune stale worktree administrative entries under the bare's `worktrees/` whose
+/// working tree is gone (`git worktree prune`).
+///
+/// Clears the registration git keeps after a worktree directory is removed
+/// out-of-band (a stray `rm -rf`): without it, that registration survives so a
+/// re-`add` at the path is refused *and* reconcile would re-adopt the deleted
+/// worktree. Only genuinely-missing trees are pruned — a live worktree at any path is
+/// untouched, so this is safe to call broadly.
+#[inline]
 pub fn worktree_prune(bare: &Path) -> Result<()> {
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "prune"]);
-    let out = run_git(cmd, None, "git worktree prune")?;
-    check_status(&out, "git worktree prune")?;
-    Ok(())
+    run_checked(
+        git_in(bare).args(["worktree", "prune"]),
+        None,
+        "git worktree prune",
+    )
+    .map(drop)
 }
 
 /// Which of `paths` (worktree-relative, taken literally) git tracks in `wt` — one
 /// spawn for any number of them.
+#[inline]
 pub fn tracked(wt: &Path, paths: &[&str]) -> Result<HashSet<String>> {
-    let mut cmd = git_in(wt);
-    cmd.arg("--literal-pathspecs")
-        .args(["ls-files", "-z", "--"])
-        .args(paths);
-    let out = run_git(cmd, None, "git ls-files")?;
-    check_status(&out, "git ls-files")?;
+    let out = run_checked(
+        git_in(wt)
+            .arg("--literal-pathspecs")
+            .args(["ls-files", "-z", "--"])
+            .args(paths),
+        None,
+        "git ls-files",
+    )?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .split_terminator('\0')
         .map(str::to_owned)
@@ -954,32 +1095,56 @@ pub fn tracked(wt: &Path, paths: &[&str]) -> Result<HashSet<String>> {
 }
 
 /// Remove the worktree at `path` from `bare` (refuses if it has changes).
+#[inline]
 pub fn worktree_remove(bare: &Path, path: &Path) -> Result<()> {
-    let mut cmd = git_in(bare);
-    cmd.args(["worktree", "remove"]).arg(path);
-    let out = run_git(cmd, None, "git worktree remove")?;
-    check_status(&out, "git worktree remove")?;
-    Ok(())
+    run_checked(
+        git_in(bare).args(["worktree", "remove"]).arg(path),
+        None,
+        "git worktree remove",
+    )
+    .map(drop)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
+
+    use rustix::process::test_kill_process;
     use tempfile::TempDir;
 
-    fn git(cwd: &Path, args: &[&str]) {
-        let ok = git_command()
-            .args(args)
-            .current_dir(cwd)
-            .status()
-            .expect("git runs")
-            .success();
-        assert!(ok, "git {args:?} failed");
+    use super::*;
+    use crate::clock::TestClock;
+    use crate::testfix::{fixture_repo, git};
+
+    const ID: [&str; 4] = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
+
+    /// A fixture source repo and its bare clone, both under `tmp`.
+    fn src_and_bare(tmp: &TempDir) -> (PathBuf, PathBuf) {
+        let src = tmp.path().join("src");
+        fixture_repo(&src);
+        let bare = tmp.path().join("repo.git");
+        drop(clone_bare(src.to_str().unwrap(), &bare).unwrap());
+        (src, bare)
     }
 
-    /// A local source repo with one commit on `main`, to clone in tests.
-    fn fixture_repo(dir: &Path) {
-        crate::testfix::fixture_repo(dir);
+    /// Stage everything in `repo` and commit it as `message`.
+    fn commit_all(repo: &Path, message: &str) {
+        git(repo, &[&ID[..], &["add", "."]].concat());
+        git(repo, &[&ID[..], &["commit", "-q", "-m", message]].concat());
+    }
+
+    /// The upstream the checkout at `wt` records for its `remote-only` branch.
+    fn remote_only_upstream(wt: &Path) -> String {
+        String::from_utf8(
+            git_command()
+                .arg("-C")
+                .arg(wt)
+                .args(["rev-parse", "--abbrev-ref", "remote-only@{upstream}"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1012,13 +1177,17 @@ mod tests {
     /// assertion, it wedges the test on the child's own 30 s sleep.
     #[test]
     fn a_wedged_child_is_killed_when_the_clock_passes_the_deadline() {
-        let clock = crate::clock::TestClock::new();
+        let clock = TestClock::new();
         let deadline = clock.deadline(Duration::from_secs(60));
         clock.advance(Duration::from_secs(61));
 
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
-        let err = run_until(cmd, Some(deadline), &clock, "sleep").unwrap_err();
+        let err = run_until(
+            Command::new("sleep").arg("30"),
+            Some(deadline),
+            &clock,
+            "sleep",
+        )
+        .unwrap_err();
 
         assert!(
             format!("{err:#}").contains("aborted: exceeded its timeout"),
@@ -1030,12 +1199,16 @@ mod tests {
     /// `try_wait` and only the seam decides when to kill.
     #[test]
     fn a_child_that_finishes_inside_its_budget_is_not_killed() {
-        let clock = crate::clock::TestClock::new();
+        let clock = TestClock::new();
         let deadline = clock.deadline(Duration::from_secs(60));
 
-        let mut cmd = Command::new("sleep");
-        cmd.arg("0");
-        let out = run_until(cmd, Some(deadline), &clock, "sleep").unwrap();
+        let out = run_until(
+            Command::new("sleep").arg("0"),
+            Some(deadline),
+            &clock,
+            "sleep",
+        )
+        .unwrap();
         assert!(out.status.success());
     }
 
@@ -1043,46 +1216,54 @@ mod tests {
     /// `kill_children` kills a running one the same way, and nothing spawns after it.
     #[test]
     fn supervised_children_die_by_group_on_timeout_and_on_shutdown() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let clock = Arc::new(crate::clock::TestClock::new());
+        let tmp = TempDir::new().unwrap();
+        let clock = Arc::new(TestClock::new());
         supervise();
-        let orphan = |n: &str, deadline: Option<Deadline>| {
-            let file = tmp.path().join(n);
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
-                .arg(&file);
+        let orphan = |name: &str, deadline: Option<Deadline>| {
+            let file = tmp.path().join(name);
+            let script_arg = file.clone();
             let clock = Arc::clone(&clock);
-            let run = thread::spawn(move || run_until(cmd, deadline, &*clock, "sh").map(drop));
-            while !std::fs::read_to_string(&file).is_ok_and(|s| s.ends_with('\n')) {
+            let run = thread::spawn(move || {
+                run_until(
+                    Command::new("sh")
+                        .args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
+                        .arg(&script_arg),
+                    deadline,
+                    &*clock,
+                    "sh",
+                )
+                .map(drop)
+            });
+            while !fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n')) {
                 thread::sleep(Duration::from_millis(10));
             }
-            let pid = std::fs::read_to_string(&file)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            (run, rustix::process::Pid::from_raw(pid).unwrap())
+            let pid = fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+            (run, Pid::from_raw(pid).unwrap())
         };
         let dead = |pid| {
             (0..200).any(|_| {
                 thread::sleep(Duration::from_millis(10));
-                rustix::process::test_kill_process(pid).is_err()
+                test_kill_process(pid).is_err()
             })
         };
 
-        let (run, pid) = orphan("timeout", Some(clock.deadline(Duration::from_secs(1))));
+        let (timed_out, timed_out_pid) =
+            orphan("timeout", Some(clock.deadline(Duration::from_secs(1))));
         clock.advance(Duration::from_secs(2));
-        assert!(run.join().unwrap().is_err(), "the deadline kills the child");
-        assert!(dead(pid), "…and its group");
+        assert!(
+            timed_out.join().unwrap().is_err(),
+            "the deadline kills the child"
+        );
+        assert!(dead(timed_out_pid), "…and its group");
 
-        let (run, pid) = orphan("shutdown", None);
+        let (stopped, stopped_pid) = orphan("shutdown", None);
         kill_children();
         assert!(
-            run.join().unwrap().is_ok(),
+            stopped.join().unwrap().is_ok(),
             "a killed child is a nonzero exit"
         );
-        assert!(dead(pid), "shutdown kills the group");
-        let refused = run_until(Command::new("true"), None, &*clock, "true").unwrap_err();
+        assert!(dead(stopped_pid), "shutdown kills the group");
+        let refused = run_until(&mut Command::new("true"), None, &*clock, "true").unwrap_err();
         assert!(
             refused.to_string().contains("daemon is stopping"),
             "{refused}"
@@ -1093,16 +1274,13 @@ mod tests {
     /// deadline flips gix's interrupt flag on the watchdog's first pass.
     #[test]
     fn the_clone_watchdog_trips_the_interrupt_on_the_clocks_deadline() {
-        let clock = Arc::new(crate::clock::TestClock::new());
+        let clock = Arc::new(TestClock::new());
         let deadline = clock.deadline(Duration::from_secs(3600));
         clock.advance(Duration::from_secs(3601));
 
         let interrupt = Arc::new(AtomicBool::new(false));
-        let _watchdog = Watchdog::spawn(
-            interrupt.clone(),
-            deadline,
-            Arc::clone(&clock) as Arc<dyn Clock>,
-        );
+        let shared: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let _watchdog = Watchdog::spawn(Arc::clone(&interrupt), deadline, shared);
 
         // Bounded spin (≈1 s) rather than a wall-clock read: `Instant::now()` lives
         // only in `clock.rs`, and the harness meta-check enforces that.
@@ -1177,7 +1355,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("src");
         fixture_repo(&repo);
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
 
         let clean = status(&repo).unwrap();
         assert_eq!((clean.staged, clean.unstaged, clean.untracked), (0, 0, 0));
@@ -1186,10 +1363,10 @@ mod tests {
         assert_eq!(clean.upstream, None, "a local fixture tracks nothing");
 
         // One staged add, one unstaged edit of a tracked file, one untracked file.
-        std::fs::write(repo.join("STAGED.md"), "new").unwrap();
-        git(&repo, &[&id[..], &["add", "STAGED.md"]].concat());
-        std::fs::write(repo.join("README.md"), "edited").unwrap();
-        std::fs::write(repo.join("UNTRACKED.md"), "loose").unwrap();
+        fs::write(repo.join("STAGED.md"), "new").unwrap();
+        git(&repo, &[&ID[..], &["add", "STAGED.md"]].concat());
+        fs::write(repo.join("README.md"), "edited").unwrap();
+        fs::write(repo.join("UNTRACKED.md"), "loose").unwrap();
 
         let dirty = status(&repo).unwrap();
         assert_eq!(
@@ -1207,7 +1384,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("src");
         fixture_repo(&src);
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
 
         let clone = tmp.path().join("clone");
         git(
@@ -1222,14 +1398,12 @@ mod tests {
 
         // The clone commits once (ahead), then the source commits twice (behind,
         // once the clone fetches those commits without merging them).
-        std::fs::write(clone.join("MINE.md"), "mine").unwrap();
-        git(&clone, &[&id[..], &["add", "."]].concat());
-        git(&clone, &[&id[..], &["commit", "-q", "-m", "mine"]].concat());
+        fs::write(clone.join("MINE.md"), "mine").unwrap();
+        commit_all(&clone, "mine");
 
         for n in ["one", "two"] {
-            std::fs::write(src.join(format!("{n}.md")), n).unwrap();
-            git(&src, &[&id[..], &["add", "."]].concat());
-            git(&src, &[&id[..], &["commit", "-q", "-m", n]].concat());
+            fs::write(src.join(format!("{n}.md")), n).unwrap();
+            commit_all(&src, n);
         }
         git(&clone, &["fetch", "-q"]);
 
@@ -1264,17 +1438,16 @@ mod tests {
         fixture_repo(&src);
         git(&src, &["branch", "feature"]);
         // a tag no branch reaches still arrives, as 0.89's clone-only Tags::All brought it
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
         git(&src, &["checkout", "-q", "--detach"]);
         git(
             &src,
-            &[&id[..], &["commit", "-q", "--allow-empty", "-m", "o"]].concat(),
+            &[&ID[..], &["commit", "-q", "--allow-empty", "-m", "o"]].concat(),
         );
         git(&src, &["tag", "orphan"]);
         git(&src, &["checkout", "-q", "-"]);
 
         let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        drop(clone_bare(src.to_str().unwrap(), &bare).unwrap());
 
         let out = |repo: &Path, args: &[&str]| {
             let out = git_command()
@@ -1351,10 +1524,7 @@ mod tests {
     #[test]
     fn worktree_add_dwims_remote_tracking_branch() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
 
         // Simulate a branch that only lives on the remote — no local head.
         git(
@@ -1389,36 +1559,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(head.trim(), "remote-only");
-        let upstream = String::from_utf8(
-            git_command()
-                .arg("-C")
-                .arg(&wt)
-                .args(["rev-parse", "--abbrev-ref", "remote-only@{upstream}"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-        assert_eq!(upstream.trim(), "origin/remote-only");
+        assert_eq!(remote_only_upstream(&wt).trim(), "origin/remote-only");
     }
 
     #[test]
     fn default_branch_reads_bare_head() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
         assert_eq!(default_branch(&bare).unwrap(), "main");
     }
 
     #[test]
     fn detach_move_attach_promote_flow() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
 
         // A warm slot: detached at the default-branch tip, no branch.
         let slot = tmp.path().join("slot");
@@ -1450,10 +1604,7 @@ mod tests {
     #[test]
     fn attach_branch_dwims_remote_tracking_branch() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
         git(
             &bare,
             &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
@@ -1463,18 +1614,8 @@ mod tests {
         worktree_add_detached(&bare, &slot, "main").unwrap();
         attach_branch(&slot, "remote-only", None).unwrap();
 
-        let upstream = String::from_utf8(
-            git_command()
-                .arg("-C")
-                .arg(&slot)
-                .args(["rev-parse", "--abbrev-ref", "remote-only@{upstream}"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
         assert_eq!(
-            upstream.trim(),
+            remote_only_upstream(&slot).trim(),
             "origin/remote-only",
             "tracks the remote ref"
         );
@@ -1486,10 +1627,7 @@ mod tests {
     #[test]
     fn a_branch_named_like_a_tag_is_a_branch() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
         for name in ["main", "v2", "v3", "r2", "r3"] {
             git(&bare, &["tag", name, "HEAD"]);
         }
@@ -1515,8 +1653,8 @@ mod tests {
             attach_branch(&slot, warm, None).unwrap();
             checkouts.push((slot, warm));
         }
-        for (wt, branch) in &checkouts {
-            assert_eq!(status(wt).unwrap().branch.as_deref(), Some(*branch));
+        for (wt, branch) in checkouts {
+            assert_eq!(status(&wt).unwrap().branch.as_deref(), Some(branch));
         }
         assert_eq!(
             rev_parse(&bare, "r3@{upstream}").unwrap(),
@@ -1537,12 +1675,9 @@ mod tests {
     #[test]
     fn worktree_add_refuses_a_dashed_branch_before_git_can_delete_one() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
         let victim = branch_names(&bare);
-        assert!(victim.contains(&"main".to_string()), "{victim:?}");
+        assert!(victim.contains(&"main".to_owned()), "{victim:?}");
 
         let wt = tmp.path().join("x");
         assert!(
@@ -1591,10 +1726,10 @@ mod tests {
         let cmd = git_command();
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
-            .map(|(k, v)| {
+            .map(|(key, value)| {
                 (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|v| v.to_string_lossy().into_owned()),
+                    key.to_string_lossy().into_owned(),
+                    value.map(|val| val.to_string_lossy().into_owned()),
                 )
             })
             .collect();
@@ -1627,10 +1762,10 @@ mod tests {
             .arg("--local-env-vars")
             .output()
             .unwrap();
-        let unscrubbed: Vec<&str> = std::str::from_utf8(&out.stdout)
+        let unscrubbed: Vec<&str> = from_utf8(&out.stdout)
             .unwrap()
             .lines()
-            .filter(|l| !l.is_empty() && !LOCAL_REPO_ENV.contains(l))
+            .filter(|line| !line.is_empty() && !LOCAL_REPO_ENV.contains(line))
             .collect();
         // Subset, not equality: an older/newer git may drop variables from its
         // list (ours scrubbing extra names is harmless), but every variable the
@@ -1644,18 +1779,13 @@ mod tests {
     #[test]
     fn fetch_then_fast_forward_updates_a_trunk_checkout() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (src, bare) = src_and_bare(&tmp);
         let trunk = tmp.path().join("trunk");
         worktree_add(&bare, &trunk, "main", None).unwrap();
 
         // The remote moves ahead.
-        std::fs::write(src.join("NEW.md"), "ahead").unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        git(&src, &[&id[..], &["add", "."]].concat());
-        git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
+        fs::write(src.join("NEW.md"), "ahead").unwrap();
+        commit_all(&src, "ahead");
 
         fetch(&bare, "origin", "main").unwrap();
         assert_eq!(
@@ -1706,19 +1836,14 @@ mod tests {
     #[test]
     fn fast_forward_reports_diverged_and_dirty_without_touching_the_tree() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (src, bare) = src_and_bare(&tmp);
         let trunk = tmp.path().join("trunk");
         worktree_add(&bare, &trunk, "main", None).unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
 
         // Dirty: the remote commit touches the file the trunk has an uncommitted edit on.
-        std::fs::write(trunk.join("README.md"), "wip").unwrap();
-        std::fs::write(src.join("README.md"), "remote").unwrap();
-        git(&src, &[&id[..], &["add", "."]].concat());
-        git(&src, &[&id[..], &["commit", "-q", "-m", "remote"]].concat());
+        fs::write(trunk.join("README.md"), "wip").unwrap();
+        fs::write(src.join("README.md"), "remote").unwrap();
+        commit_all(&src, "remote");
         fetch(&bare, "origin", "main").unwrap();
         let tip = rev_parse(&trunk, "HEAD").unwrap();
         assert_eq!(
@@ -1727,7 +1852,7 @@ mod tests {
         );
         assert_eq!(rev_parse(&trunk, "HEAD").unwrap(), tip, "HEAD not moved");
         assert_eq!(
-            std::fs::read_to_string(trunk.join("README.md")).unwrap(),
+            fs::read_to_string(trunk.join("README.md")).unwrap(),
             "wip",
             "dirty tree untouched"
         );
@@ -1742,7 +1867,7 @@ mod tests {
         // Diverged: a local commit in the trunk + the different remote commit.
         git(
             &trunk,
-            &[&id[..], &["commit", "-q", "-m", "local"]].concat(),
+            &[&ID[..], &["commit", "-q", "-m", "local"]].concat(),
         );
         let local_tip = rev_parse(&trunk, "HEAD").unwrap();
         assert_eq!(
@@ -1761,18 +1886,15 @@ mod tests {
     #[test]
     fn worktree_add_of_an_already_checked_out_branch_surfaces_not_mints() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (_, bare) = src_and_bare(&tmp);
 
-        // Create branch `shared` and check it out in worktree A.
-        let a = tmp.path().join("a");
-        worktree_add(&bare, &a, "shared", Some("main")).unwrap();
+        // Create branch `shared` and check it out in the first worktree.
+        let first = tmp.path().join("a");
+        worktree_add(&bare, &first, "shared", Some("main")).unwrap();
 
-        // A second checkout of `shared` (held by A) errors with the real cause.
-        let b = tmp.path().join("b");
-        let err = worktree_add(&bare, &b, "shared", Some("main")).unwrap_err();
+        // A second checkout of `shared` (held by the first) errors with the real cause.
+        let second = tmp.path().join("b");
+        let err = worktree_add(&bare, &second, "shared", Some("main")).unwrap_err();
         // git reworded this (older: "already checked out"; newer: "already used
         // by worktree") — accept both.
         let rendered = format!("{err:#}");
@@ -1782,7 +1904,7 @@ mod tests {
                 .any(|cause| rendered.contains(cause)),
             "surfaces the real cause, not a new-branch error: {err:#}"
         );
-        assert!(!b.exists(), "no worktree minted");
+        assert!(!second.exists(), "no worktree minted");
     }
 
     /// A tracked edit the incoming commits do not touch is carried across the ff:
@@ -1790,30 +1912,22 @@ mod tests {
     #[test]
     fn fast_forward_carries_an_unrelated_tracked_edit() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (src, bare) = src_and_bare(&tmp);
         let trunk = tmp.path().join("trunk");
         worktree_add(&bare, &trunk, "main", None).unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
 
-        std::fs::write(trunk.join("README.md"), "wip").unwrap();
-        std::fs::write(src.join("NEW.md"), "new").unwrap();
-        git(&src, &[&id[..], &["add", "."]].concat());
-        git(&src, &[&id[..], &["commit", "-q", "-m", "new"]].concat());
+        fs::write(trunk.join("README.md"), "wip").unwrap();
+        fs::write(src.join("NEW.md"), "new").unwrap();
+        commit_all(&src, "new");
         fetch(&bare, "origin", "main").unwrap();
 
         assert_eq!(
             fast_forward(&trunk, "origin/main").unwrap(),
             FastForward::Updated
         );
+        assert_eq!(fs::read_to_string(trunk.join("NEW.md")).unwrap(), "new");
         assert_eq!(
-            std::fs::read_to_string(trunk.join("NEW.md")).unwrap(),
-            "new"
-        );
-        assert_eq!(
-            std::fs::read_to_string(trunk.join("README.md")).unwrap(),
+            fs::read_to_string(trunk.join("README.md")).unwrap(),
             "wip",
             "edit carried across the ff"
         );
@@ -1825,21 +1939,16 @@ mod tests {
     #[test]
     fn fast_forward_ignores_an_untracked_file() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (src, bare) = src_and_bare(&tmp);
         let trunk = tmp.path().join("trunk");
         worktree_add(&bare, &trunk, "main", None).unwrap();
 
         // A grove-materialized share source: an untracked file in the trunk.
-        std::fs::write(trunk.join(".env"), "SECRET").unwrap();
+        fs::write(trunk.join(".env"), "SECRET").unwrap();
 
         // The remote moves ahead on a DIFFERENT (tracked) path.
-        std::fs::write(src.join("NEW.md"), "ahead").unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        git(&src, &[&id[..], &["add", "."]].concat());
-        git(&src, &[&id[..], &["commit", "-q", "-m", "ahead"]].concat());
+        fs::write(src.join("NEW.md"), "ahead").unwrap();
+        commit_all(&src, "ahead");
 
         fetch(&bare, "origin", "main").unwrap();
         assert_eq!(
@@ -1849,7 +1958,7 @@ mod tests {
         );
         assert!(trunk.join("NEW.md").exists(), "ff applied");
         assert_eq!(
-            std::fs::read_to_string(trunk.join(".env")).unwrap(),
+            fs::read_to_string(trunk.join(".env")).unwrap(),
             "SECRET",
             "untracked file preserved"
         );
@@ -1861,25 +1970,17 @@ mod tests {
     #[test]
     fn fast_forward_reports_dirty_when_an_incoming_commit_would_clobber_an_untracked_file() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src");
-        fixture_repo(&src);
-        let bare = tmp.path().join("repo.git");
-        clone_bare(src.to_str().unwrap(), &bare).unwrap();
+        let (src, bare) = src_and_bare(&tmp);
         let trunk = tmp.path().join("trunk");
         worktree_add(&bare, &trunk, "main", None).unwrap();
 
         // The remote adds a tracked file `CONFLICT.md`...
-        std::fs::write(src.join("CONFLICT.md"), "from remote").unwrap();
-        let id = ["-c", "user.email=t@grove", "-c", "user.name=grove"];
-        git(&src, &[&id[..], &["add", "."]].concat());
-        git(
-            &src,
-            &[&id[..], &["commit", "-q", "-m", "adds CONFLICT.md"]].concat(),
-        );
+        fs::write(src.join("CONFLICT.md"), "from remote").unwrap();
+        commit_all(&src, "adds CONFLICT.md");
         fetch(&bare, "origin", "main").unwrap();
 
         // ...while the trunk holds an UNtracked file at the same path.
-        std::fs::write(trunk.join("CONFLICT.md"), "local untracked").unwrap();
+        fs::write(trunk.join("CONFLICT.md"), "local untracked").unwrap();
         let before = rev_parse(&trunk, "HEAD").unwrap();
 
         assert_eq!(
@@ -1889,7 +1990,7 @@ mod tests {
         );
         assert_eq!(rev_parse(&trunk, "HEAD").unwrap(), before, "HEAD not moved");
         assert_eq!(
-            std::fs::read_to_string(trunk.join("CONFLICT.md")).unwrap(),
+            fs::read_to_string(trunk.join("CONFLICT.md")).unwrap(),
             "local untracked",
             "untracked file left untouched"
         );

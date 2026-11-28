@@ -54,74 +54,61 @@ use crate::vocab::wire_enum;
 /// `ok`: a consumer must be able to read the discriminator without guessing from
 /// which fields happen to be present.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(clippy::exhaustive_enums, reason = "consumers match every frame")]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// The declared root set changed (or was re-announced). `roots` is the full
-    /// declared set, not a delta — the engine set diffs against it.
-    RootsChanged { roots: Vec<String> },
-    /// A root's sync state moved: accepted, completed, or failed. Carries no detail
-    /// — v1's dashboards re-read `sync_info` on it, and so does today's UI.
-    RootSyncChanged { slug: String },
-    /// A background op took the root's background slot.
-    TaskStarted { slug: String, kind: TaskKind },
-    /// That op finished, with the disposition the engine recorded.
-    TaskFinished {
+    /// One line off the daemon's log ring.
+    Log(LogLine),
+    /// The whole world again, because this subscriber fell behind the bus and the
+    /// events it missed are gone.
+    ///
+    /// Distinct from [`Self::Snapshot`] so a client can tell "here is the start" from
+    /// "you lost your place" — the payload is the same because the recovery is the
+    /// same: replace what you hold.
+    Resync(Snapshot),
+    /// A root's sync state moved: accepted, completed, or failed.
+    ///
+    /// Carries no detail — v1's dashboards re-read `sync_info` on it, and so does
+    /// today's UI.
+    RootSyncChanged {
+        /// The root whose sync state moved.
         slug: String,
-        kind: TaskKind,
-        outcome: TaskOutcome,
+    },
+    /// The declared root set changed (or was re-announced).
+    ///
+    /// `roots` is the full declared set, not a delta — the engine set diffs against it.
+    RootsChanged {
+        /// Every declared root's slug.
+        roots: Vec<String>,
     },
     /// The whole world, sent as the first frame of every connection so a UI renders
     /// without a second request.
     Snapshot(Snapshot),
-    /// The whole world again, because this subscriber fell behind the bus and the
-    /// events it missed are gone. Distinct from [`Self::Snapshot`] so a client can
-    /// tell "here is the start" from "you lost your place" — the payload is the same
-    /// because the recovery is the same: replace what you hold.
-    Resync(Snapshot),
-    /// One line off the daemon's log ring.
-    Log(LogLine),
+    /// That op finished, with the disposition the engine recorded.
+    TaskFinished {
+        /// The root the op ran against.
+        slug: String,
+        /// Which background op finished.
+        kind: TaskKind,
+        /// How it ended.
+        outcome: TaskOutcome,
+    },
+    /// A background op took the root's background slot.
+    TaskStarted {
+        /// The root the op runs against.
+        slug: String,
+        /// Which background op started.
+        kind: TaskKind,
+    },
 }
 
 impl Event {
-    /// The `event` tag, without serializing the payload — the SSE `event:` line and
-    /// what `contracts/wire-vocab.json` pins as the `events` group.
-    #[must_use]
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::RootsChanged { .. } => "roots_changed",
-            Self::RootSyncChanged { .. } => "root_sync_changed",
-            Self::TaskStarted { .. } => "task_started",
-            Self::TaskFinished { .. } => "task_finished",
-            Self::Snapshot(_) => "snapshot",
-            Self::Resync(_) => "resync",
-            Self::Log(_) => "log",
-        }
-    }
-
-    /// Whether this is one of the four **state** events the daemon's event bus
-    /// carries, as opposed to a frame synthesized at the stream's edge.
+    /// Every event name, in declaration order.
     ///
-    /// The bus is typed on this enum for one reason — every frame goes out the same
-    /// wire — so this is what a publisher asserts against rather than the type
-    /// system: a snapshot broadcast to every subscriber would be a per-connection
-    /// answer sent to the wrong people, and a log line on the bus would evict the
-    /// state events it shares a buffer with.
-    #[must_use]
-    pub const fn is_state(&self) -> bool {
-        matches!(
-            self,
-            Self::RootsChanged { .. }
-                | Self::RootSyncChanged { .. }
-                | Self::TaskStarted { .. }
-                | Self::TaskFinished { .. }
-        )
-    }
-
-    /// Every event name, in declaration order. Hand-listed rather than macro-derived
-    /// because these variants carry payloads: [`crate::vocab::wire_enum`] declares
-    /// unit vocabularies, and the guard that keeps this list honest is
-    /// [`Self::name`]'s exhaustive match plus the test below that walks one value of
-    /// every variant through it.
+    /// Hand-listed rather than macro-derived because these variants carry payloads:
+    /// [`crate::vocab::wire_enum`] declares unit vocabularies, and the guard that keeps
+    /// this list honest is [`Self::name`]'s exhaustive match plus the test below that
+    /// walks one value of every variant through it.
     pub const NAMES: [&'static str; 7] = [
         "roots_changed",
         "root_sync_changed",
@@ -131,6 +118,42 @@ impl Event {
         "resync",
         "log",
     ];
+
+    /// Whether this is one of the four **state** events the daemon's event bus
+    /// carries, as opposed to a frame synthesized at the stream's edge.
+    ///
+    /// The bus is typed on this enum for one reason — every frame goes out the same
+    /// wire — so this is what a publisher asserts against rather than the type
+    /// system: a snapshot broadcast to every subscriber would be a per-connection
+    /// answer sent to the wrong people, and a log line on the bus would evict the
+    /// state events it shares a buffer with.
+    #[inline]
+    #[must_use]
+    pub const fn is_state(&self) -> bool {
+        matches!(
+            *self,
+            Self::RootsChanged { .. }
+                | Self::RootSyncChanged { .. }
+                | Self::TaskStarted { .. }
+                | Self::TaskFinished { .. }
+        )
+    }
+
+    /// The `event` tag, without serializing the payload — the SSE `event:` line and
+    /// what `contracts/wire-vocab.json` pins as the `events` group.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match *self {
+            Self::RootsChanged { .. } => "roots_changed",
+            Self::RootSyncChanged { .. } => "root_sync_changed",
+            Self::TaskStarted { .. } => "task_started",
+            Self::TaskFinished { .. } => "task_finished",
+            Self::Snapshot(_) => "snapshot",
+            Self::Resync(_) => "resync",
+            Self::Log(_) => "log",
+        }
+    }
 }
 
 /// One line off the daemon's log ring — v1's `LogBuffer` entry, given a wire shape.
@@ -141,23 +164,41 @@ impl Event {
 /// it. So the ring records a fixed shape: level, target, message, and the handful of
 /// fields grove itself keys on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the daemon's log ring builds it with a struct literal"
+)]
 pub struct LogLine {
     /// Milliseconds since the Unix epoch, read through the clock seam.
     pub at_ms: u64,
+    /// The line's severity.
     pub level: LogLevel,
     /// The emitting module path (`grove_daemon::engine`).
     pub target: String,
+    /// The rendered message.
     pub message: String,
     /// The whitelisted structured fields, rendered as strings. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<LogField>,
 }
 
-/// One whitelisted field on a [`LogLine`]. A list of pairs rather than a map: it
-/// preserves the order the macro wrote them in, which is the order an operator reads.
+/// One whitelisted field on a [`LogLine`].
+///
+/// A list of pairs rather than a map: it preserves the order the macro wrote them in,
+/// which is the order an operator reads.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the daemon's log ring builds it with a struct literal"
+)]
 pub struct LogField {
+    /// The field's name.
     pub name: String,
+    /// The field's value, rendered as a string.
     pub value: String,
 }
 
@@ -165,10 +206,15 @@ wire_enum! {
     /// A log line's severity — `tracing`'s five levels, in the order a filter reads
     /// them (least verbose first).
     pub enum LogLevel {
+        /// The most severe.
         Error => "error",
+        /// Something worth attention.
         Warn => "warn",
+        /// The ordinary record.
         Info => "info",
+        /// Diagnostic detail.
         Debug => "debug",
+        /// The most verbose.
         Trace => "trace",
     }
 }
@@ -212,16 +258,6 @@ mod tests {
     use crate::routes::Snapshot;
     use serde_json::json;
 
-    fn log_line() -> LogLine {
-        LogLine {
-            at_ms: 1_577_836_800_000,
-            level: LogLevel::Info,
-            target: "grove_daemon::engine".into(),
-            message: "engine reconciled".into(),
-            fields: Vec::new(),
-        }
-    }
-
     fn one_of_each() -> [Event; 7] {
         [
             Event::RootsChanged {
@@ -239,7 +275,13 @@ mod tests {
             },
             Event::Snapshot(Snapshot::default()),
             Event::Resync(Snapshot::default()),
-            Event::Log(log_line()),
+            Event::Log(LogLine {
+                at_ms: 1_577_836_800_000,
+                level: LogLevel::Info,
+                target: "grove_daemon::engine".into(),
+                message: "engine reconciled".into(),
+                fields: Vec::new(),
+            }),
         ]
     }
 
@@ -322,7 +364,7 @@ mod tests {
     fn only_the_four_state_events_belong_on_the_bus() {
         let states: Vec<&'static str> = one_of_each()
             .iter()
-            .filter(|e| e.is_state())
+            .filter(|event| event.is_state())
             .map(Event::name)
             .collect();
         assert_eq!(
@@ -356,7 +398,9 @@ mod tests {
     /// in this binary emits is drift, not a value to skip.
     #[test]
     fn an_unknown_event_fails_to_decode() {
-        assert!(serde_json::from_str::<Event>(r#"{"event":"log_line"}"#).is_err());
-        assert!(serde_json::from_str::<TaskKind>("\"promote\"").is_err());
+        let event = serde_json::from_str::<Event>(r#"{"event":"log_line"}"#).unwrap_err();
+        assert!(event.is_data(), "{event}");
+        let kind = serde_json::from_str::<TaskKind>("\"promote\"").unwrap_err();
+        assert!(kind.is_data(), "{kind}");
     }
 }

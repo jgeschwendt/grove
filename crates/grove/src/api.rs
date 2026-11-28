@@ -6,33 +6,29 @@
 //!
 //! Every budget spent here comes from [`crate::timeouts`]; none is written inline.
 
+use std::env;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use grove_api::routes::{
     DoctorData, DoctorRequest, HealthData, HealthStatus, Snapshot, SyncData, SyncRequest,
 };
 use grove_api::{Envelope, RemoveRootRequest, RemoveWorktreeRequest};
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, Response};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::CliError;
+use crate::server::resolve_bind;
 use crate::timeouts;
 
 /// How many times one request is sent at most: enough to span the moment launchd takes
 /// to respawn a daemon a swap just restarted.
 const SENDS: u32 = 3;
-
-/// `GROVE_BIND`'s default, spelled as the CLI writes it into a URL.
-///
-/// Derived from the daemon's own [`grove_daemon::DEFAULT_BIND`] rather than written
-/// again: a second literal is a split brain waiting to happen — change the daemon's
-/// default port and `on`/`off` (which already derive it) follow while `ok`/`doctor`/
-/// `apply` keep talking to the old one, and a client that reads
-/// connection-refused as `Offline` would then realize in-process beside a daemon that
-/// is up. `SocketAddr`'s `Display` is exactly the `host:port` form a URL wants.
-fn default_bind() -> String {
-    grove_daemon::DEFAULT_BIND.to_string()
-}
 
 /// The three outcomes of probing the daemon, which the CLI's single-realizer decision
 /// turns on (carried law 2).
@@ -41,63 +37,191 @@ fn default_bind() -> String {
 /// post-connect error — means something is there and not answering in time, which must
 /// NOT trigger in-process realization: two realizers racing is a dual clone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reachability {
-    /// A daemon answered — any HTTP status, 5xx included. Delegate to it.
-    Up,
-    /// Connection refused / no listener. The CLI realizes in-process.
-    Offline,
     /// Connected but timed out, or another transport error after connect. A daemon is
     /// up but busy: treat as online, never realize in-process.
     Busy,
+    /// Connection refused / no listener. The CLI realizes in-process.
+    Offline,
+    /// A daemon answered — any HTTP status, 5xx included. Delegate to it.
+    Up,
 }
 
 /// A client bound to one daemon's base URL.
+#[derive(Debug)]
 pub struct ApiClient {
     base: String,
-    http: reqwest::blocking::Client,
-    probe_timeout: Duration,
     /// The home this client was pointed at, when it was pointed at one — see
     /// [`ApiClient::reachable`]. `None` for the clients that address a *specific*
     /// daemon by socket (process custody), where the
     /// caller already knows whose daemon it is.
-    home: Option<std::path::PathBuf>,
+    home: Option<PathBuf>,
+    http: Client,
+    probe_timeout: Duration,
 }
 
 impl ApiClient {
+    /// A client pointed at `addr` with an explicit probe budget — the constructor
+    /// process custody and the dispatch tests use.
+    #[inline]
+    #[must_use]
+    pub fn at(addr: SocketAddr, probe_timeout: Duration) -> Self {
+        Self::new(format!("http://{addr}"), probe_timeout)
+    }
+
+    /// GET `path`, or POST `body` to it, and decode the envelope that comes back.
+    ///
+    /// Resends only what provably never left — a failed connect, which is what a daemon
+    /// mid-respawn answers — plus, for a read, any transport failure short of a
+    /// timeout, since a second read costs nothing and a timeout would only spend the
+    /// budget again. A mutation that left and got no answer has an unknown outcome:
+    /// [`CliError::Unknown`], never resent.
+    fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<T, CliError> {
+        let url = format!("{}{path}", self.base);
+        let mut sent = 1;
+        let error = loop {
+            let request = body.map_or_else(
+                || self.http.get(&url),
+                |body| self.http.post(&url).json(body),
+            );
+            let answer = request.timeout(timeout).send().and_then(|response| {
+                let status = response.status();
+                response.bytes().map(|bytes| (status, bytes))
+            });
+            match answer {
+                Ok((status, bytes)) => return decode(status, &bytes, what),
+                Err(error)
+                    if sent < SENDS
+                        && (error.is_connect() || body.is_none() && !error.is_timeout()) =>
+                {
+                    thread::sleep(timeouts::RESEND.saturating_mul(sent));
+                    sent = sent.saturating_add(1);
+                }
+                Err(error) => break error,
+            }
+        };
+        Err(if error.is_connect() {
+            self.unreachable(&error)
+        } else if body.is_none() {
+            CliError::Daemon(format!(
+                "grove server at {} broke off mid-{what} ({error})",
+                self.base
+            ))
+        } else {
+            CliError::Unknown(format!(
+                "outcome unknown: the {what} request reached grove server at {} and no \
+                 answer came back ({error}); check its state before retrying",
+                self.base
+            ))
+        })
+    }
+
+    /// `POST /api/doctor` — converge (or, under `dry_run`, merely diagnose) the
+    /// worktree environment and return the report to render.
+    ///
+    /// Request/response, not a nudge: the daemon owns the mutation (single-realizer),
+    /// and the CLI prints and exit-codes on what comes back.
+    #[inline]
+    pub fn doctor(
+        &self,
+        slug: Option<&str>,
+        dry_run: bool,
+        fix: bool,
+    ) -> Result<DoctorData, CliError> {
+        self.call(
+            "/api/doctor",
+            Some(&DoctorRequest {
+                slug: slug.map(str::to_owned),
+                dry_run,
+                fix,
+            }),
+            timeouts::OPS,
+            "doctor",
+        )
+    }
+
+    /// Bind this client to the home its caller was pointed at, arming the identity
+    /// check in [`Self::reachable`].
+    #[inline]
+    #[must_use]
+    pub fn for_home<Home: Into<PathBuf>>(mut self, home: Home) -> Self {
+        self.home = Some(home.into());
+        self
+    }
+
+    /// [`Self::from_env`] over an explicit bind, validated exactly as `grove on`
+    /// validates it. A malformed one fails reqwest's URL build, which is not a connect
+    /// error, so unchecked it read as `Busy` — a daemon that does not exist, waited on.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "`from_env`'s one validated read; the tests give it its second caller"
+        )
+    )]
+    fn from_bind(bind: Option<String>) -> Result<Self, CliError> {
+        resolve_bind(bind.clone()).map(drop)?;
+        let bind = bind.unwrap_or_else(default_bind);
+        Ok(Self::new(format!("http://{bind}"), timeouts::PROBE).for_home(grove_ops::home()))
+    }
+
     /// Target the daemon at `GROVE_BIND` (default `127.0.0.1:7777`), on behalf of
     /// `GROVE_HOME`.
     ///
     /// The raw bind goes into the URL unresolved: unlike the daemon — which decides
     /// what to *expose* and so refuses a hostname outright — the client only has to
     /// reach whatever is listening, and `GROVE_BIND=localhost:7777` must keep working.
+    #[inline]
     pub fn from_env() -> Result<Self, CliError> {
-        Self::from_bind(std::env::var("GROVE_BIND").ok())
+        Self::from_bind(env::var("GROVE_BIND").ok())
     }
 
-    /// [`Self::from_env`] over an explicit bind, validated exactly as `grove on`
-    /// validates it. A malformed one fails reqwest's URL build, which is not a connect
-    /// error, so unchecked it read as `Busy` — a daemon that does not exist, waited on.
-    fn from_bind(bind: Option<String>) -> Result<Self, CliError> {
-        crate::server::resolve_bind(bind.clone())?;
-        let bind = bind.unwrap_or_else(default_bind);
-        Ok(Self::new(format!("http://{bind}"), timeouts::PROBE).for_home(grove_ops::home()))
+    fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
+        self.http
+            .get(format!("{}{path}", self.base))
+            .timeout(timeout)
+            .send()
     }
 
-    /// A client pointed at `addr` with an explicit probe budget — the constructor
-    /// process custody and the dispatch tests use.
+    /// The health payload when the daemon answers a ready 200; `None` on any
+    /// non-2xx (a draining daemon's 503), transport error, or decode failure.
+    #[inline]
     #[must_use]
-    pub fn at(addr: SocketAddr, probe_timeout: Duration) -> Self {
-        Self::new(format!("http://{addr}"), probe_timeout)
+    pub fn health(&self) -> Option<HealthData> {
+        ready(self.get("/api/health", timeouts::HEALTH).ok()?)
     }
 
-    /// Bind this client to the home its caller was pointed at, arming the identity
-    /// check in [`Self::reachable`].
+    /// `true` when `GET /api/health` returns 2xx within the probe budget — the
+    /// readiness gate (the boot state is `ready`), never a merely-open socket.
+    #[inline]
     #[must_use]
-    pub fn for_home(mut self, home: impl Into<std::path::PathBuf>) -> Self {
-        self.home = Some(home.into());
-        self
+    pub fn health_ok(&self) -> bool {
+        self.get("/api/health", self.probe_timeout)
+            .is_ok_and(|response| response.status().is_success())
     }
 
+    /// Whether `theirs` names a home other than the one this client was pointed at;
+    /// never, for a client pointed at none.
+    fn is_another_home(&self, theirs: &str) -> bool {
+        // Canonicalized, because `/tmp` and `/private/tmp` are the same home and a
+        // string compare would call a daemon a stranger over a symlink.
+        let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.home
+            .as_deref()
+            .is_some_and(|mine| resolve(Path::new(theirs)) != resolve(mine))
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a client that cannot build leaves no honest fallback; see the note on `http`"
+    )]
     fn new(base: String, probe_timeout: Duration) -> Self {
         Self {
             base,
@@ -114,11 +238,56 @@ impl ApiClient {
             // mean, and would panic on its own `expect` anyway when the real cause
             // (a TLS backend that will not initialise) recurred. Naming it is the
             // only honest option left.
-            http: reqwest::blocking::Client::builder()
+            http: Client::builder()
                 .no_proxy()
                 .build()
                 .expect("grove: could not build the HTTP client"),
             probe_timeout,
+        }
+    }
+
+    /// `grove ok`: ready → the status line; reachable but not ready → `Unhealthy`
+    /// (exit 6); unreachable → `Daemon` (exit 4).
+    ///
+    /// The one route whose error envelope is *not* an `Api` failure: an unhealthy
+    /// daemon answering correctly about being unhealthy is exactly what exit 6 names.
+    #[inline]
+    pub fn ok(&self) -> Result<String, CliError> {
+        let response = self.get("/api/health", timeouts::HEALTH).map_err(|error| {
+            CliError::Daemon(format!(
+                "cannot reach grove server at {} ({error}); is it running? try `grove on`",
+                self.base
+            ))
+        })?;
+        let healthy = response.status().is_success();
+        // A body that never arrives is transport, as in [`Self::decode`]; one that is not
+        // an envelope is protocol.
+        let body = response.bytes().map_err(|error| {
+            CliError::Daemon(format!(
+                "grove server at {} closed the connection mid-health ({error})",
+                self.base
+            ))
+        })?;
+        let envelope: Envelope<HealthData> = serde_json::from_slice(&body).map_err(|error| {
+            CliError::Api(format!("invalid response from {}: {error}", self.base))
+        })?;
+
+        match envelope {
+            Envelope::Ok(data) if healthy => {
+                self.skew(&data.version);
+                Ok(format!(
+                    "grove server: {} (v{})",
+                    spelling(data.status),
+                    data.version
+                ))
+            }
+            // A success payload behind a failure status. The daemon never writes one,
+            // so the status wins and the operator is told what it claimed to be.
+            Envelope::Ok(data) => Err(CliError::Unhealthy(format!(
+                "status {}",
+                spelling(data.status)
+            ))),
+            Envelope::Err(error) => Err(CliError::Unhealthy(error.to_string())),
         }
     }
 
@@ -138,6 +307,7 @@ impl ApiClient {
     /// against the home the operator actually named. The dual-clone risk the tri-state
     /// exists to prevent needs two realizers over ONE home, which this is not.
     // ※ reachability-tri-state
+    #[inline]
     #[must_use]
     pub fn reachable(&self) -> Reachability {
         match self.get("/api/health", self.probe_timeout) {
@@ -151,9 +321,74 @@ impl ApiClient {
                 }
                 Reachability::Up
             }
-            Err(e) if e.is_connect() => Reachability::Offline,
+            Err(error) if error.is_connect() => Reachability::Offline,
             Err(_) => Reachability::Busy,
         }
+    }
+
+    /// Ask a running daemon to reconcile now — realize declared-but-missing roots and
+    /// worktrees.
+    ///
+    /// The CLI calls this after declaring a change while a daemon is up
+    /// (single-realizer), so realization is a reliable trigger rather than a hope that
+    /// the fs watcher notices the manifest write. Returns as soon as the work is
+    /// *scheduled*; a connection failure is `Daemon`, a reachable-but-refusing daemon
+    /// (draining → non-2xx) is `Api`.
+    #[inline]
+    pub fn reconcile(&self) -> Result<(), CliError> {
+        self.call::<_, Value>(
+            "/api/roots/reconcile",
+            Some(&()),
+            timeouts::NUDGE,
+            "reconcile",
+        )
+        .map(drop)
+    }
+
+    /// `POST /api/roots/remove {slug}` — ask a running daemon to delete a root and
+    /// undeclare it, on the root's own lane (serialized against any in-flight
+    /// reconcile/sync/fill, so the remove never races the realizer).
+    #[inline]
+    pub fn remove_root(&self, slug: &str, force: bool) -> Result<(), CliError> {
+        self.call::<_, Value>(
+            "/api/roots/remove",
+            Some(&RemoveRootRequest {
+                slug: slug.to_owned(),
+                force,
+            }),
+            timeouts::OPS,
+            "remove",
+        )
+        .map(drop)
+    }
+
+    /// `POST /api/worktrees/remove {slug, name}` — the worktree analogue of
+    /// [`Self::remove_root`].
+    #[inline]
+    pub fn remove_tree(&self, slug: &str, name: &str) -> Result<(), CliError> {
+        self.call::<_, Value>(
+            "/api/worktrees/remove",
+            Some(&RemoveWorktreeRequest {
+                slug: slug.to_owned(),
+                name: name.to_owned(),
+            }),
+            timeouts::OPS,
+            "remove",
+        )
+        .map(drop)
+    }
+
+    /// Ask the daemon to drain and stop itself. `true` only when the request was
+    /// accepted, so the caller knows whether it may wait for a clean exit or must
+    /// escalate to a signal.
+    #[inline]
+    #[must_use]
+    pub fn request_shutdown(&self) -> bool {
+        self.http
+            .post(format!("{}/api/daemon/shutdown", self.base))
+            .timeout(self.probe_timeout)
+            .send()
+            .is_ok_and(|response| response.status().is_success())
     }
 
     /// Does the daemon that just answered realize a *different* home than this client
@@ -180,30 +415,12 @@ impl ApiClient {
         }
     }
 
-    /// Whether `theirs` names a home other than the one this client was pointed at;
-    /// never, for a client pointed at none.
-    fn is_another_home(&self, theirs: &str) -> bool {
-        // Canonicalized, because `/tmp` and `/private/tmp` are the same home and a
-        // string compare would call a daemon a stranger over a symlink.
-        let resolve = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        self.home
-            .as_deref()
-            .is_some_and(|mine| resolve(std::path::Path::new(theirs)) != resolve(mine))
-    }
-
-    /// `true` when `GET /api/health` returns 2xx within the probe budget — the
-    /// readiness gate (the boot state is `ready`), never a merely-open socket.
-    #[must_use]
-    pub fn health_ok(&self) -> bool {
-        self.get("/api/health", self.probe_timeout)
-            .is_ok_and(|r| r.status().is_success())
-    }
-
-    /// The health payload when the daemon answers a ready 200; `None` on any
-    /// non-2xx (a draining daemon's 503), transport error, or decode failure.
-    #[must_use]
-    pub fn health(&self) -> Option<HealthData> {
-        ready(self.get("/api/health", timeouts::HEALTH).ok()?)
+    /// `GET /api/roots` — the whole observable world: every declared root with its
+    /// engine status, pool level and worktrees. What `grove tree list` renders when a
+    /// daemon is up.
+    #[inline]
+    pub fn snapshot(&self) -> Result<Snapshot, CliError> {
+        self.call("/api/roots", None::<&()>, timeouts::SNAPSHOT, "roots")
     }
 
     /// `true` when the listener speaks the grove envelope: `/api/health` returns a
@@ -217,91 +434,19 @@ impl ApiClient {
     /// `ok` is the one field every envelope on this surface has. A body naming no
     /// home (a draining 503, an older daemon) is not proven another's, as in
     /// [`reachable`](Self::reachable).
+    #[inline]
     #[must_use]
     pub fn speaks_grove(&self) -> bool {
         self.get("/api/health", self.probe_timeout)
             .ok()
-            .and_then(|r| r.json::<serde_json::Value>().ok())
-            .is_some_and(|v| {
-                v.get("ok").is_some_and(serde_json::Value::is_boolean)
-                    && !v
+            .and_then(|response| response.json::<Value>().ok())
+            .is_some_and(|value| {
+                value.get("ok").is_some_and(Value::is_boolean)
+                    && !value
                         .pointer("/data/home")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(Value::as_str)
                         .is_some_and(|theirs| self.is_another_home(theirs))
             })
-    }
-
-    /// Ask the daemon to drain and stop itself. `true` only when the request was
-    /// accepted, so the caller knows whether it may wait for a clean exit or must
-    /// escalate to a signal.
-    #[must_use]
-    pub fn request_shutdown(&self) -> bool {
-        self.http
-            .post(format!("{}/api/daemon/shutdown", self.base))
-            .timeout(self.probe_timeout)
-            .send()
-            .is_ok_and(|r| r.status().is_success())
-    }
-
-    /// `grove ok`: ready → the status line; reachable but not ready → `Unhealthy`
-    /// (exit 6); unreachable → `Daemon` (exit 4).
-    ///
-    /// The one route whose error envelope is *not* an `Api` failure: an unhealthy
-    /// daemon answering correctly about being unhealthy is exactly what exit 6 names.
-    pub fn ok(&self) -> Result<String, CliError> {
-        let response = self.get("/api/health", timeouts::HEALTH).map_err(|e| {
-            CliError::Daemon(format!(
-                "cannot reach grove server at {} ({e}); is it running? try `grove on`",
-                self.base
-            ))
-        })?;
-        let healthy = response.status().is_success();
-        // A body that never arrives is transport, as in [`Self::decode`]; one that is not
-        // an envelope is protocol.
-        let body = response.bytes().map_err(|e| {
-            CliError::Daemon(format!(
-                "grove server at {} closed the connection mid-health ({e})",
-                self.base
-            ))
-        })?;
-        let envelope: Envelope<HealthData> = serde_json::from_slice(&body)
-            .map_err(|e| CliError::Api(format!("invalid response from {}: {e}", self.base)))?;
-
-        match envelope {
-            Envelope::Ok(data) if healthy => {
-                self.skew(&data.version);
-                Ok(format!(
-                    "grove server: {} (v{})",
-                    spelling(data.status),
-                    data.version
-                ))
-            }
-            // A success payload behind a failure status. The daemon never writes one,
-            // so the status wins and the operator is told what it claimed to be.
-            Envelope::Ok(data) => Err(CliError::Unhealthy(format!(
-                "status {}",
-                spelling(data.status)
-            ))),
-            Envelope::Err(e) => Err(CliError::Unhealthy(e.to_string())),
-        }
-    }
-
-    /// Ask a running daemon to reconcile now — realize declared-but-missing roots and
-    /// worktrees.
-    ///
-    /// The CLI calls this after declaring a change while a daemon is up
-    /// (single-realizer), so realization is a reliable trigger rather than a hope that
-    /// the fs watcher notices the manifest write. Returns as soon as the work is
-    /// *scheduled*; a connection failure is `Daemon`, a reachable-but-refusing daemon
-    /// (draining → non-2xx) is `Api`.
-    pub fn reconcile(&self) -> Result<(), CliError> {
-        self.call::<_, serde_json::Value>(
-            "/api/roots/reconcile",
-            Some(&()),
-            timeouts::NUDGE,
-            "reconcile",
-        )
-        .map(drop)
     }
 
     /// `POST /api/roots/sync {slug}` — ask a running daemon to fetch one root and
@@ -318,6 +463,7 @@ impl ApiClient {
     /// nudge), and a daemon answering the wrong one is drift this decode catches.
     ///
     /// [`timeouts::NUDGE`]: crate::timeouts::NUDGE
+    #[inline]
     pub fn sync(&self, slug: &str) -> Result<SyncData, CliError> {
         self.call(
             "/api/roots/sync",
@@ -329,131 +475,32 @@ impl ApiClient {
         )
     }
 
-    /// `POST /api/doctor` — converge (or, under `dry_run`, merely diagnose) the
-    /// worktree environment and return the report to render.
-    ///
-    /// Request/response, not a nudge: the daemon owns the mutation (single-realizer),
-    /// and the CLI prints and exit-codes on what comes back.
-    pub fn doctor(
-        &self,
-        slug: Option<&str>,
-        dry_run: bool,
-        fix: bool,
-    ) -> Result<DoctorData, CliError> {
-        self.call(
-            "/api/doctor",
-            Some(&DoctorRequest {
-                slug: slug.map(str::to_owned),
-                dry_run,
-                fix,
-            }),
-            timeouts::OPS,
-            "doctor",
-        )
-    }
-
-    /// `POST /api/roots/remove {slug}` — ask a running daemon to delete a root and
-    /// undeclare it, on the root's own lane (serialized against any in-flight
-    /// reconcile/sync/fill, so the remove never races the realizer).
-    pub fn remove_root(&self, slug: &str, force: bool) -> Result<(), CliError> {
-        self.call::<_, serde_json::Value>(
-            "/api/roots/remove",
-            Some(&RemoveRootRequest {
-                slug: slug.to_owned(),
-                force,
-            }),
-            timeouts::OPS,
-            "remove",
-        )
-        .map(drop)
-    }
-
-    /// `POST /api/worktrees/remove {slug, name}` — the worktree analogue of
-    /// [`Self::remove_root`].
-    pub fn remove_tree(&self, slug: &str, name: &str) -> Result<(), CliError> {
-        self.call::<_, serde_json::Value>(
-            "/api/worktrees/remove",
-            Some(&RemoveWorktreeRequest {
-                slug: slug.to_owned(),
-                name: name.to_owned(),
-            }),
-            timeouts::OPS,
-            "remove",
-        )
-        .map(drop)
-    }
-
-    /// `GET /api/roots` — the whole observable world: every declared root with its
-    /// engine status, pool level and worktrees. What `grove tree list` renders when a
-    /// daemon is up.
-    pub fn snapshot(&self) -> Result<Snapshot, CliError> {
-        self.call("/api/roots", None::<&()>, timeouts::SNAPSHOT, "roots")
-    }
-
-    fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<reqwest::blocking::Response> {
-        self.http
-            .get(format!("{}{path}", self.base))
-            .timeout(timeout)
-            .send()
-    }
-
-    /// GET `path`, or POST `body` to it, and decode the envelope that comes back.
-    ///
-    /// Resends only what provably never left — a failed connect, which is what a daemon
-    /// mid-respawn answers — plus, for a read, any transport failure short of a
-    /// timeout, since a second read costs nothing and a timeout would only spend the
-    /// budget again. A mutation that left and got no answer has an unknown outcome:
-    /// [`CliError::Unknown`], never resent.
-    fn call<B: serde::Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Option<&B>,
-        timeout: Duration,
-        what: &str,
-    ) -> Result<T, CliError> {
-        let url = format!("{}{path}", self.base);
-        let mut sent = 1;
-        let e = loop {
-            let request = match body {
-                Some(body) => self.http.post(&url).json(body),
-                None => self.http.get(&url),
-            };
-            let answer = request.timeout(timeout).send().and_then(|response| {
-                let status = response.status();
-                response.bytes().map(|bytes| (status, bytes))
-            });
-            match answer {
-                Ok((status, bytes)) => return decode(status, &bytes, what),
-                Err(e) if sent < SENDS && (e.is_connect() || body.is_none() && !e.is_timeout()) => {
-                    std::thread::sleep(timeouts::RESEND * sent);
-                    sent += 1;
-                }
-                Err(e) => break e,
-            }
-        };
-        Err(if e.is_connect() {
-            self.unreachable(&e)
-        } else if body.is_none() {
-            CliError::Daemon(format!(
-                "grove server at {} broke off mid-{what} ({e})",
-                self.base
-            ))
-        } else {
-            CliError::Unknown(format!(
-                "outcome unknown: the {what} request reached grove server at {} and no \
-                 answer came back ({e}); check its state before retrying",
-                self.base
-            ))
-        })
-    }
-
-    fn unreachable(&self, e: &reqwest::Error) -> CliError {
-        CliError::Daemon(format!("cannot reach grove server at {} ({e})", self.base))
+    fn unreachable(&self, error: &reqwest::Error) -> CliError {
+        CliError::Daemon(format!(
+            "cannot reach grove server at {} ({error})",
+            self.base
+        ))
     }
 }
 
+/// `GROVE_BIND`'s default, spelled as the CLI writes it into a URL.
+///
+/// Derived from the daemon's own [`grove_daemon::DEFAULT_BIND`] rather than written
+/// again: a second literal is a split brain waiting to happen — change the daemon's
+/// default port and `on`/`off` (which already derive it) follow while `ok`/`doctor`/
+/// `apply` keep talking to the old one, and a client that reads
+/// connection-refused as `Offline` would then realize in-process beside a daemon that
+/// is up. `SocketAddr`'s `Display` is exactly the `host:port` form a URL wants.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the lazy default of `unwrap_or_else` in `from_bind`"
+)]
+fn default_bind() -> String {
+    grove_daemon::DEFAULT_BIND.to_string()
+}
+
 /// The health payload of a ready 200; `None` for any other answer.
-fn ready(response: reqwest::blocking::Response) -> Option<HealthData> {
+fn ready(response: Response) -> Option<HealthData> {
     if !response.status().is_success() {
         return None;
     }
@@ -473,11 +520,11 @@ fn ready(response: reqwest::blocking::Response) -> Option<HealthData> {
 ///   a grove daemon, or a non-2xx with no body. `Api`, exit 1, naming the status.
 ///
 /// A body that never arrived is decided before this, in [`ApiClient::call`].
-fn decode<T: DeserializeOwned>(
-    status: reqwest::StatusCode,
-    body: &[u8],
-    what: &str,
-) -> Result<T, CliError> {
+#[expect(
+    clippy::single_call_fn,
+    reason = "the answered arm of `call`, kept apart as the one place an answer is classified"
+)]
+fn decode<T: DeserializeOwned>(status: StatusCode, body: &[u8], what: &str) -> Result<T, CliError> {
     match serde_json::from_slice::<Envelope<T>>(body) {
         Ok(Envelope::Ok(data)) if status.is_success() => Ok(data),
         // A success envelope under a failure status: the daemon never writes one,
@@ -485,11 +532,11 @@ fn decode<T: DeserializeOwned>(
         Ok(Envelope::Ok(_)) => Err(CliError::Api(format!(
             "grove server {what} failed (HTTP {status})"
         ))),
-        Ok(Envelope::Err(e)) => Err(CliError::from(e)),
+        Ok(Envelope::Err(error)) => Err(CliError::from(error)),
         Err(_) if !status.is_success() => Err(CliError::Api(format!(
             "grove server {what} failed (HTTP {status})"
         ))),
-        Err(e) => Err(CliError::Api(format!("invalid {what} response: {e}"))),
+        Err(error) => Err(CliError::Api(format!("invalid {what} response: {error}"))),
     }
 }
 
@@ -504,11 +551,15 @@ const fn spelling(status: HealthStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiClient, Reachability};
-    use std::io::{Read, Write};
+    use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    use grove_api::{RootStatus, SyncData};
+
+    use super::{ApiClient, Reachability};
 
     const BUDGET: Duration = Duration::from_millis(500);
 
@@ -525,12 +576,12 @@ mod tests {
     fn replying(reply: String) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let _ = s.read(&mut [0u8; 1024]);
-                let _ = s.write_all(reply.as_bytes());
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                drop(stream.read(&mut [0u8; 1024]));
+                stream.write_all(reply.as_bytes()).unwrap_or_default();
             }
-        });
+        }));
         addr
     }
 
@@ -538,15 +589,6 @@ mod tests {
     fn closed_port() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0")
             .unwrap()
-            .local_addr()
-            .unwrap()
-    }
-
-    /// A listener that never accepts — the busy shape: the kernel completes the
-    /// handshake into its backlog, so the probe connects, then times out. Leaked, so
-    /// the port stays held for the life of the test process.
-    fn hanging_server() -> SocketAddr {
-        Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()))
             .local_addr()
             .unwrap()
     }
@@ -574,7 +616,10 @@ mod tests {
     fn health_ok_is_true_only_on_a_2xx() {
         let ready =
             r#"{"ok":true,"data":{"status":"ready","version":"0.1.0","home":"/home/.grove"}}"#;
-        assert!(ApiClient::at(server("200 OK", ready), BUDGET).health_ok());
+        assert!(
+            ApiClient::at(server("200 OK", ready), BUDGET).health_ok(),
+            "a ready 200 is healthy"
+        );
 
         let draining = r#"{"ok":false,"error":{"code":"unavailable","message":"server stopping"}}"#;
         let client = ApiClient::at(server("503 Service Unavailable", draining), BUDGET);
@@ -614,7 +659,8 @@ mod tests {
         assert!(
             ApiClient::at(server("200 OK", "not json"), BUDGET)
                 .health()
-                .is_none()
+                .is_none(),
+            "a body that is not JSON is no health"
         );
         assert!(ApiClient::at(closed_port(), BUDGET).health().is_none());
     }
@@ -722,9 +768,14 @@ mod tests {
 
     /// A hanging health endpoint must classify `Busy` — NOT `Offline` — so the caller
     /// delegates instead of racing a second in-process realizer into a dual clone.
+    ///
+    /// The listener never accepts — the busy shape: the kernel completes the handshake
+    /// into its backlog, so the probe connects, then times out. Leaked, so the port
+    /// stays held for the life of the test process.
     #[test]
     fn reachable_is_busy_when_the_server_hangs() {
-        let client = ApiClient::at(hanging_server(), Duration::from_millis(300));
+        let hanging = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()));
+        let client = ApiClient::at(hanging.local_addr().unwrap(), Duration::from_millis(300));
         assert_eq!(client.reachable(), Reachability::Busy);
     }
 
@@ -736,7 +787,7 @@ mod tests {
             server("200 OK", r#"{"ok":true,"data":{"removed":"o/r"}}"#),
             BUDGET,
         );
-        assert!(client.remove_root("o/r", false).is_ok());
+        client.remove_root("o/r", false).unwrap();
     }
 
     /// Carried from v1 verbatim: an error envelope — at HTTP 200, which is how v1's
@@ -832,7 +883,7 @@ mod tests {
             server("200 OK", r#"{"ok":true,"data":{"sync":"accepted"}}"#),
             BUDGET,
         );
-        assert_eq!(accepted.sync("o/r").unwrap(), grove_api::SyncData::ACCEPTED);
+        assert_eq!(accepted.sync("o/r").unwrap(), SyncData::ACCEPTED);
 
         let wrong = ApiClient::at(
             server("200 OK", r#"{"ok":true,"data":{"sync":"scheduled"}}"#),
@@ -886,11 +937,11 @@ mod tests {
         assert!(err.to_string().contains("degraded"), "{err}");
 
         // A success payload behind a failure status: the status wins.
-        let err = ApiClient::at(server("503 Service Unavailable", ready), BUDGET)
+        let behind = ApiClient::at(server("503 Service Unavailable", ready), BUDGET)
             .ok()
             .unwrap_err();
-        assert_eq!(err.exit_code(), 6);
-        assert_eq!(err.to_string(), "status ready");
+        assert_eq!(behind.exit_code(), 6);
+        assert_eq!(behind.to_string(), "status ready");
     }
 
     #[test]
@@ -906,15 +957,17 @@ mod tests {
     #[test]
     fn a_refused_request_is_sent_again() {
         let addr = closed_port();
-        thread::spawn(move || {
+        drop(thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             let listener = TcpListener::bind(addr).unwrap();
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = s.read(&mut [0u8; 1024]);
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(stream.read(&mut [0u8; 1024]));
             let body = r#"{"ok":true,"data":{"reconcile":"scheduled"}}"#;
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-            let _ = s.write_all((head + body).as_bytes());
-        });
+            stream
+                .write_all(format!("{head}{body}").as_bytes())
+                .unwrap_or_default();
+        }));
         ApiClient::at(addr, BUDGET).reconcile().unwrap();
     }
 
@@ -924,13 +977,13 @@ mod tests {
     fn an_unanswered_mutation_is_unknown_and_a_read_is_resent() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let _ = s.read(&mut [0u8; 1024]);
-                let _ = tx.send(());
+        let (tx, rx) = mpsc::channel();
+        drop(thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                drop(stream.read(&mut [0u8; 1024]));
+                tx.send(()).unwrap_or_default();
             }
-        });
+        }));
         let err = ApiClient::at(addr, BUDGET)
             .remove_root("o/r", false)
             .unwrap_err();
@@ -958,7 +1011,7 @@ mod tests {
             .doctor(Some("o/r"), false, false)
             .unwrap();
         assert_eq!(data.report.len(), 1);
-        assert_eq!(data.statuses[0].status, grove_api::RootStatus::Degraded);
+        assert_eq!(data.statuses[0].status, RootStatus::Degraded);
         assert!(data.pools.is_empty() && data.checks.is_empty());
     }
 

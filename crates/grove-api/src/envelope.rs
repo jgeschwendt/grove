@@ -16,69 +16,76 @@
 //! `data.status`). It survives here as [`ApiError::data`], readable typed through
 //! [`ApiError::data_as`].
 
-use std::fmt;
+use core::error::Error;
+use core::fmt;
 
-use serde::de::DeserializeOwned;
-use serde::ser::SerializeStruct;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::ErrorCode;
 
 /// A response body: either the route's payload, or the failure that replaced it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match both halves of the envelope"
+)]
 // ※ api-envelope
 pub enum Envelope<T> {
-    Ok(T),
+    /// A failure: the `error` half.
     Err(ApiError),
+    /// A success: the `data` half.
+    Ok(T),
 }
 
 impl<T> Envelope<T> {
-    /// A success envelope carrying `data`.
-    pub const fn ok(data: T) -> Self {
-        Self::Ok(data)
-    }
-
     /// The envelope as a `Result`, for a caller that wants `?`.
+    #[inline]
     pub fn into_result(self) -> Result<T, ApiError> {
         match self {
             Self::Ok(data) => Ok(data),
             Self::Err(err) => Err(err),
         }
     }
+
+    /// A success envelope carrying `data`.
+    #[inline]
+    pub const fn ok(data: T) -> Self {
+        Self::Ok(data)
+    }
 }
 
-/// The `error` half of a failure envelope. `data` is route-specific detail — a slug,
-/// a reason, a boot status — kept as [`Value`] so the envelope stays one type across
-/// every route, and read back typed with [`Self::data_as`].
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+/// The `error` half of a failure envelope.
+///
+/// `data` is route-specific detail — a slug, a reason, a boot status — kept as [`Value`]
+/// so the envelope stays one type across every route, and read back typed with
+/// [`Self::data_as`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the wire's key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers read the fields directly"
+)]
 pub struct ApiError {
+    /// The request-level code, which drives the HTTP status.
     pub code: ErrorCode,
+    /// The human-readable message.
     pub message: String,
+    /// Route-specific detail, when the route has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
 impl ApiError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            data: None,
-        }
-    }
-
-    /// Attach the route's detail payload (`serde_json::json!({"slug": slug})`, a
-    /// serialized [`crate::BootStatus`], …).
-    #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = Some(data);
-        self
-    }
-
     /// Read `error.data` as `T`. `None` when there is no detail *or* when it is
     /// shaped differently than expected: an optional diagnostic must never turn a
     /// reported failure into a decode failure.
+    #[inline]
     #[must_use]
     pub fn data_as<T: DeserializeOwned>(&self) -> Option<T> {
         serde_json::from_value(self.data.clone()?).ok()
@@ -96,6 +103,7 @@ impl ApiError {
     /// `reason` when present (the shape the failure codes define), else the flat
     /// scalar fields — `slug`, `name`, `status` — joined, so a `not_found` names what
     /// was not found.
+    #[inline]
     #[must_use]
     pub fn detail(&self) -> Option<String> {
         let data = self.data.as_ref()?;
@@ -105,27 +113,57 @@ impl ApiError {
         let pairs: Vec<String> = data
             .as_object()?
             .iter()
-            .filter_map(|(key, value)| match value {
-                Value::String(s) => Some(format!("{key}={s}")),
-                Value::Bool(_) | Value::Number(_) => Some(format!("{key}={value}")),
-                _ => None,
+            .filter_map(|(key, value)| {
+                value.as_str().map_or_else(
+                    || (value.is_boolean() || value.is_number()).then(|| format!("{key}={value}")),
+                    |text| Some(format!("{key}={text}")),
+                )
             })
             .collect();
         (!pairs.is_empty()).then(|| pairs.join(" "))
+    }
+
+    /// A failure with no detail payload.
+    #[inline]
+    pub fn new<M: Into<String>>(code: ErrorCode, message: M) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Attach the route's detail payload (`serde_json::json!({"slug": slug})`, a
+    /// serialized [`crate::BootStatus`], …).
+    #[inline]
+    #[must_use]
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
 impl fmt::Display for ApiError {
     /// `code: message` — the code travels into whatever the CLI prints, so an
     /// operator can match what they see against the contract table.
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for ApiError {}
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "std's provided `Error` methods are the right defaults"
+)]
+impl Error for ApiError {}
 
 impl<T: Serialize> Serialize for Envelope<T> {
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrowing out of `&self` without `ref`, which `ref_patterns` bans"
+    )]
+    #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut env = serializer.serialize_struct("Envelope", 2)?;
         match self {
@@ -143,33 +181,39 @@ impl<T: Serialize> Serialize for Envelope<T> {
 }
 
 /// The decode shape: everything optional but `ok`, so the tag can be read *before*
-/// deciding which half the body must carry. (An absent `Option` field is `None` to
-/// serde already; `#[serde(default)]` here would demand `T: Default` of every
-/// payload for no gain.)
+/// deciding which half the body must carry.
+///
+/// An absent `Option` field is `None` to serde already; `#[serde(default)]` here would
+/// demand `T: Default` of every payload for no gain.
 #[derive(Deserialize)]
 struct Raw<T> {
-    ok: bool,
     data: Option<T>,
     error: Option<ApiError>,
+    ok: bool,
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "serde's `deserialize_in_place` default is the right one"
+)]
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Envelope<T> {
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match Raw::<T>::deserialize(deserializer)? {
             Raw {
-                ok: true,
                 data: Some(data),
                 error: None,
+                ok: true,
             } => Ok(Self::Ok(data)),
             Raw {
-                ok: false,
                 data: None,
                 error: Some(error),
+                ok: false,
             } => Ok(Self::Err(error)),
-            Raw { ok: true, .. } => Err(serde::de::Error::custom(
+            Raw { ok: true, .. } => Err(D::Error::custom(
                 "`ok: true` envelope must carry `data` and no `error`",
             )),
-            Raw { ok: false, .. } => Err(serde::de::Error::custom(
+            Raw { ok: false, .. } => Err(D::Error::custom(
                 "`ok: false` envelope must carry `error` and no `data`",
             )),
         }
@@ -263,7 +307,8 @@ mod tests {
     #[test]
     fn an_ok_true_body_carrying_an_error_is_rejected() {
         let json = r#"{"ok":true,"error":{"code":"not_found","message":"gone"}}"#;
-        assert!(serde_json::from_str::<Envelope<HealthData>>(json).is_err());
+        let err = serde_json::from_str::<Envelope<HealthData>>(json).unwrap_err();
+        assert!(err.is_data(), "{err}");
     }
 
     /// The mirror image: `ok: false` with a payload is not a success.
@@ -271,13 +316,15 @@ mod tests {
     fn an_ok_false_body_carrying_data_is_rejected() {
         let json =
             r#"{"ok":false,"data":{"status":"ready","version":"0.1.0","home":"/home/.grove"}}"#;
-        assert!(serde_json::from_str::<Envelope<HealthData>>(json).is_err());
+        let err = serde_json::from_str::<Envelope<HealthData>>(json).unwrap_err();
+        assert!(err.is_data(), "{err}");
     }
 
     #[test]
     fn a_body_without_ok_is_not_an_envelope() {
         let json = r#"{"data":{"status":"ready","version":"0.1.0","home":"/home/.grove"}}"#;
-        assert!(serde_json::from_str::<Envelope<HealthData>>(json).is_err());
+        let err = serde_json::from_str::<Envelope<HealthData>>(json).unwrap_err();
+        assert!(err.is_data(), "{err}");
     }
 
     /// `error.data` survives the trip in both directions — the v1 defect this crate

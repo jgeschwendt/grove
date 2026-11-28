@@ -1,25 +1,79 @@
-//! The manifest: `manifest.toml`, the durable *desired state* of which repos
-//! (roots) exist. Edited format-preservingly via `toml_edit` so the server's
+//! The manifest: `manifest.toml`, the durable *desired state* of which repos (roots) exist.
+//!
+//! Edited format-preservingly via `toml_edit` so the server's
 //! writes never clobber a human's comments/formatting. Structure + spacing are
 //! canonicalized (roots as standalone tables sorted by slug, sub-tables regrouped,
 //! worktrees by name, one blank line between tables — see `sort_doc` + `render`) for
-//! stable diffs and clean merges: on the daemon's own writes via `write_doc`, and on a
+//! stable diffs and clean merges: on the daemon's own writes via `with_manifest_mut`, and on a
 //! human's hand-edit / git-sync via `canonicalize` (the Watcher's per-save hook). Sole
 //! owner of the format — the CLI edits it offline and the daemon edits it in-process.
 
 use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path};
+use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context as _, Result, bail};
+use rustix::fd::AsFd;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
+
+use crate::clock::{Clock as _, SystemClock};
+use crate::worktrees::is_reserved;
+
+/// How long a writer waits for the manifest lock before giving up.
+///
+/// Every critical section this lock guards is an in-memory `toml_edit` edit plus an
+/// atomic rename — microseconds — so a wait this long means the holder is wedged,
+/// not busy. Bounded rather than blocking because the lock is global: an unbounded
+/// wait turns one stuck holder into every mutation on every root hanging forever,
+/// with the HTTP request never answering and the CLI printing nothing. Inside the
+/// client's own op budget, so the operator gets grove's diagnosis rather than a
+/// transport timeout.
+const LOCK_BUDGET: Duration = Duration::from_secs(15);
+
+/// One declaration [`audit`] rejected, and why.
+///
+/// `slug` is the root key **as written**, so an unsafe one is reportable without
+/// ever becoming a path; `item` names the worktree or share path inside it when the
+/// problem is not the root itself.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the serialized key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
+pub struct Invalid {
+    /// The root key as written in the manifest.
+    pub slug: String,
+    /// The worktree or share path inside the root, when the problem is not the root itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// Why the validators rejected it.
+    pub reason: String,
+}
 
 /// A declared repository.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the serialized key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct Root {
+    /// The root's key: a safe relative path such as `owner/repo`.
     pub slug: String,
+    /// The remote the bare is cloned from.
     pub url: String,
     /// The branch this repo integrates on — the one whose checkout is the root's
     /// trunk, and the source every share links through. Absent is the common case
@@ -31,37 +85,69 @@ pub struct Root {
 }
 
 /// A declared worktree, nested under its root (`[roots."<slug>".worktrees."<name>"]`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the serialized key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct Worktree {
+    /// The directory name under the root's code dir.
     pub name: String,
+    /// The branch checked out there.
     pub branch: String,
     /// What it forked from; absent for worktrees adopted from git (unknown fork point).
     pub base: Option<String>,
 }
 
-/// A declared static share under `[roots."<slug>".env]` — a file the root shares
+/// A declared static share under `[roots."<slug>".env]`.
+///
+/// A file the root shares
 /// into every worktree, as a live `_.symlink` (link to the trunk's copy) or a
 /// seeded `_.copy` (an independent real file). `_.setup` (a per-worktree setup
 /// command) is reserved for a later slice. See `docs/worktrees.html#environment-declaring`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "field order is the serialized key order"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "consumers build it with a struct literal"
+)]
 pub struct Share {
+    /// The shared file's relative path inside the root.
     pub path: String,
+    /// How the share is materialized into a worktree.
     pub mode: ShareMode,
 }
 
-/// How a share is materialized into a worktree: a live `Symlink` to the trunk's
+/// How a share is materialized into a worktree.
+///
+/// A live `Symlink` to the trunk's
 /// copy, or an independent `Copy` seeded from it (seed-once — the worktree owns
 /// the copy thereafter, so it is never overwritten or GC'd).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "consumers match every variant exhaustively"
+)]
 pub enum ShareMode {
+    /// An independent real file seeded from the trunk's copy.
     Copy,
+    /// A live symlink to the trunk's copy.
     Symlink,
 }
 
-/// A root `url` git would read as a path relative to the realizing process's cwd — not
-/// a URL, not scp-style (git's rule: a colon before any slash), not absolute. Such a
+/// Whether a root `url` is a path git would read relative to the realizing process's cwd.
+///
+/// Not a URL, not scp-style (git's rule: a colon before any slash), not absolute. Such a
 /// url means nothing durable: the daemon realizes from `/`.
+#[inline]
 #[must_use]
 pub fn is_relative_path(url: &str) -> bool {
     !(url.contains("://")
@@ -71,6 +157,8 @@ pub fn is_relative_path(url: &str) -> bool {
         || url.starts_with('/'))
 }
 
+/// Reject a slug that is not a safe, canonical relative path.
+///
 /// A slug becomes a directory under `GROVE_HOME/code/` (the root's checkouts) and
 /// another under `GROVE_HOME/roots/` (everything grove owns for it), plus a TOML key,
 /// so it must be a safe relative path: non-empty, no backslash or control chars, and
@@ -84,10 +172,11 @@ pub fn is_relative_path(url: &str) -> bool {
 /// directory under two keys, a twin [`nests`]' ASCII folding cannot see — and a
 /// remove of one deletes the other. GitHub, GitLab and Gitea paths are ASCII; another
 /// host's non-ASCII path is refused, and one already declared drops out of `list`.
+#[inline]
 pub fn validate_slug(slug: &str) -> Result<()> {
     let safe = slug.is_ascii()
         && !slug.contains('\\')
-        && !slug.bytes().any(|b| b.is_ascii_control())
+        && !slug.bytes().any(|byte| byte.is_ascii_control())
         && slug
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
@@ -101,11 +190,13 @@ pub fn validate_slug(slug: &str) -> Result<()> {
     }
 }
 
-/// A worktree `name` is one directory level under the root's code dir + a TOML key, so
-/// it must be a single safe path segment — exactly one `Normal` component (stricter
-/// than a slug: no `/`), no `..`/absolute/control/backslash — and never a dotted
-/// name ([`crate::worktrees::is_reserved`]), the same rejection
-/// [`validate_share_path`] makes on a share's first path segment.
+/// A worktree `name` must be one safe path segment: a directory level under the root's code dir
+/// and a TOML key.
+///
+/// Exactly one `Normal` component (stricter than a slug: no `/`), no
+/// `..`/absolute/control/backslash — and never a dotted name
+/// ([`crate::worktrees::is_reserved`]), the same rejection [`validate_share_path`] makes on
+/// a share's first path segment.
 ///
 /// The dotted gate is load-bearing, not tidiness. A code dir holds checkouts and only
 /// checkouts, and a dotted name is one no checkout can ever carry — git refuses a ref
@@ -120,6 +211,7 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 /// NFC only: git on macOS composes the paths it lists, so a checkout made under a
 /// decomposed name is registered under another, and a remove keyed by its own name
 /// never finds it.
+#[inline]
 pub fn validate_name(name: &str) -> Result<()> {
     let mut components = Path::new(name).components();
     let single_segment =
@@ -127,8 +219,8 @@ pub fn validate_name(name: &str) -> Result<()> {
     let safe = !name.is_empty()
         && unicode_normalization::is_nfc(name)
         && !name.contains('\\')
-        && !name.bytes().any(|b| b.is_ascii_control())
-        && !crate::worktrees::is_reserved(name)
+        && !name.bytes().any(|byte| byte.is_ascii_control())
+        && !is_reserved(name)
         && single_segment;
     if safe {
         Ok(())
@@ -145,15 +237,17 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// (e.g. `--orphan`). `git::worktree_add`'s `--` separator is the backstop for
 /// hand-edited/git-synced manifests that bypass this; this rejects at the
 /// declaration boundary, where a clear error beats a confusing git failure.
-fn validate_ref_arg(kind: &str, v: &str) -> Result<()> {
-    if v.is_empty() || v.starts_with('-') {
-        bail!("invalid {kind} {v:?}: must be non-empty and not begin with '-'");
+fn validate_ref_arg(kind: &str, arg: &str) -> Result<()> {
+    if arg.is_empty() || arg.starts_with('-') {
+        bail!("invalid {kind} {arg:?}: must be non-empty and not begin with '-'");
     }
     Ok(())
 }
 
 /// A share `path` is a RELATIVE path of one-or-more safe segments — nested
-/// (`config/app.json`) is allowed, unlike a worktree `name`. It is `validate_slug`'s
+/// (`config/app.json`) is allowed, unlike a worktree `name`.
+///
+/// It is `validate_slug`'s
 /// twin with two added rejections: no segment may begin with `-` (anti-flag, like
 /// [`validate_ref_arg`]), and a share may not be rooted at a *directory* whose name is
 /// reserved ([`crate::worktrees::is_reserved`]) — it must never alias grove's own
@@ -163,29 +257,29 @@ fn validate_ref_arg(kind: &str, v: &str) -> Result<()> {
 /// the stored string equals what `grove_ops::env` materializes (else the link pass
 /// and GC pass, which derive paths differently, would disagree on the same share).
 /// The string gate; `grove_ops::env`'s `O_NOFOLLOW` descent is the filesystem gate.
-pub fn validate_share_path(p: &str) -> Result<()> {
-    let path = Path::new(p);
+#[inline]
+pub fn validate_share_path(share: &str) -> Result<()> {
+    let path = Path::new(share);
     let mut segments = path.components();
     let first_reserved = match segments.next() {
-        Some(Component::Normal(s)) => {
-            segments.next().is_some() && crate::worktrees::is_reserved(&s.to_string_lossy())
+        Some(Component::Normal(seg)) => {
+            segments.next().is_some() && is_reserved(&seg.to_string_lossy())
         }
         _ => false,
     };
     // Every component must be a `Normal` segment that doesn't begin with `-`; any
     // `..`/absolute/`.`/prefix part fails the match.
-    let all_segments_safe = path.components().all(|c| match c {
-        Component::Normal(s) => !s.to_string_lossy().starts_with('-'),
-        _ => false,
-    });
+    let all_segments_safe = path.components().all(
+        |comp| matches!(comp, Component::Normal(seg) if !seg.to_string_lossy().starts_with('-')),
+    );
     // Raw canonicality: `Path::components` silently drops `.`/`//`/trailing-`/`, so
     // require the literal string to have no such segments — keeps raw == normalized.
-    let canonical = p
+    let canonical = share
         .split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-    let safe = !p.is_empty()
-        && !p.contains('\\')
-        && !p.bytes().any(|b| b.is_ascii_control())
+    let safe = !share.is_empty()
+        && !share.contains('\\')
+        && !share.bytes().any(|byte| byte.is_ascii_control())
         && !first_reserved
         && canonical
         && all_segments_safe;
@@ -193,23 +287,10 @@ pub fn validate_share_path(p: &str) -> Result<()> {
         Ok(())
     } else {
         bail!(
-            "invalid share path {p:?}: must be a canonical relative path with no '..', \
+            "invalid share path {share:?}: must be a canonical relative path with no '..', \
              absolute parts, '.'/empty segments, leading '-', or reserved-dir prefix"
         );
     }
-}
-
-/// One declaration [`audit`] rejected, and why.
-///
-/// `slug` is the root key **as written**, so an unsafe one is reportable without
-/// ever becoming a path; `item` names the worktree or share path inside it when the
-/// problem is not the root itself.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Invalid {
-    pub slug: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item: Option<String>,
-    pub reason: String,
 }
 
 /// Every declaration in the manifest that the validators reject.
@@ -223,6 +304,7 @@ pub struct Invalid {
 ///
 /// An `Err` here is the file itself failing to parse, which is a finding of its own
 /// rather than a failure of the audit.
+#[inline]
 pub fn audit(path: &Path) -> Result<Vec<Invalid>> {
     let doc = read_doc(path)?;
     let mut out = Vec::new();
@@ -231,20 +313,20 @@ pub fn audit(path: &Path) -> Result<Vec<Invalid>> {
     };
 
     for (slug, item) in roots {
-        let mut invalid = |item: Option<&str>, reason: String| {
+        let mut invalid = |at: Option<&str>, reason: String| {
             out.push(Invalid {
-                slug: slug.to_string(),
-                item: item.map(ToOwned::to_owned),
+                slug: slug.to_owned(),
+                item: at.map(ToOwned::to_owned),
                 reason,
             });
         };
-        if let Err(e) = validate_slug(slug) {
-            invalid(None, format!("{e:#}"));
+        if let Err(err) = validate_slug(slug) {
+            invalid(None, format!("{err:#}"));
             // Everything below is keyed by this slug; reporting the key once is the
             // whole finding, and the entries under it are unreachable anyway.
             continue;
         }
-        match item.get("url").and_then(|v| v.as_str()) {
+        match item.get("url").and_then(Item::as_str) {
             None => invalid(
                 None,
                 "root has no `url` string; it is never realized".into(),
@@ -262,38 +344,48 @@ pub fn audit(path: &Path) -> Result<Vec<Invalid>> {
             match trunk.as_str() {
                 None => invalid(None, "`trunk` is not a string; it names a branch".into()),
                 Some(branch) => {
-                    if let Err(e) = validate_ref_arg("trunk", branch) {
-                        invalid(None, format!("{e:#}"));
+                    if let Err(err) = validate_ref_arg("trunk", branch) {
+                        invalid(None, format!("{err:#}"));
                     }
                 }
             }
         }
         for (name, worktree) in worktrees_table(&doc, slug).into_iter().flatten() {
-            if let Err(e) = validate_name(name) {
-                invalid(Some(name), format!("{e:#}"));
+            if let Err(err) = validate_name(name) {
+                invalid(Some(name), format!("{err:#}"));
                 continue;
             }
-            match worktree.get("branch").and_then(|v| v.as_str()) {
+            match worktree.get("branch").and_then(Item::as_str) {
                 None => invalid(
                     Some(name),
                     "worktree has no `branch` string; it is never realized".into(),
                 ),
                 Some(branch) => {
-                    if let Err(e) = validate_ref_arg("branch", branch) {
-                        invalid(Some(name), format!("{e:#}"));
+                    if let Err(err) = validate_ref_arg("branch", branch) {
+                        invalid(Some(name), format!("{err:#}"));
                     }
                 }
             }
-            if let Some(base) = worktree.get("base").and_then(|v| v.as_str())
-                && let Err(e) = validate_ref_arg("base", base)
+            if let Some(base) = worktree.get("base").and_then(Item::as_str)
+                && let Err(err) = validate_ref_arg("base", base)
             {
-                invalid(Some(name), format!("{e:#}"));
+                invalid(Some(name), format!("{err:#}"));
             }
         }
-        for (directive, paths) in shares_table(&doc, slug) {
-            for p in paths {
-                if let Err(e) = validate_share_path(&p) {
-                    invalid(Some(&p), format!("`_.{directive}`: {e:#}"));
+        // the raw `_.symlink`/`_.copy` arrays, unvalidated: what `list_shares` drops from
+        let directives = env_table(&doc, slug)
+            .and_then(|env| env.get("_"))
+            .and_then(Item::as_table);
+        for directive in ["symlink", "copy"] {
+            for share in directives
+                .and_then(|dirs| dirs.get(directive))
+                .and_then(Item::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if let Err(err) = validate_share_path(share) {
+                    invalid(Some(share), format!("`_.{directive}`: {err:#}"));
                 }
             }
         }
@@ -305,8 +397,12 @@ pub fn audit(path: &Path) -> Result<Vec<Invalid>> {
         .map(|(slug, _)| slug)
         .filter(|slug| validate_slug(slug).is_ok())
         .collect();
-    for (i, outer) in slugs.iter().enumerate() {
-        for inner in slugs[i + 1..].iter().filter(|s| nests(outer, s)) {
+    for (idx, outer) in slugs.iter().enumerate() {
+        for inner in slugs
+            .iter()
+            .skip(idx.saturating_add(1))
+            .filter(|other| nests(outer, other))
+        {
             out.push(Invalid {
                 slug: (*inner).to_owned(),
                 item: None,
@@ -318,37 +414,18 @@ pub fn audit(path: &Path) -> Result<Vec<Invalid>> {
         }
     }
 
-    out.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.item.cmp(&b.item)));
+    out.sort_by(|left, right| {
+        left.slug
+            .cmp(&right.slug)
+            .then_with(|| left.item.cmp(&right.item))
+    });
     Ok(out)
-}
-
-/// The raw `_.symlink`/`_.copy` arrays under a root, unvalidated — [`list_shares`]'
-/// input before it drops what it cannot use.
-fn shares_table(doc: &DocumentMut, slug: &str) -> Vec<(&'static str, Vec<String>)> {
-    let directives = env_table(doc, slug)
-        .and_then(|env| env.get("_"))
-        .and_then(Item::as_table);
-    ["symlink", "copy"]
-        .into_iter()
-        .map(|directive| {
-            let paths = directives
-                .and_then(|d| d.get(directive))
-                .and_then(Item::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            (directive, paths)
-        })
-        .collect()
 }
 
 /// All declared roots, sorted by slug. Entries with an unsafe slug are skipped —
 /// a hand-edited traversal key never reaches the reconciler as a filesystem path.
 // ※ files-authoritative
+#[inline]
 pub fn list(path: &Path) -> Result<Vec<Root>> {
     let doc = read_doc(path)?;
     let mut roots = Vec::new();
@@ -358,21 +435,29 @@ pub fn list(path: &Path) -> Result<Vec<Root>> {
             if validate_slug(slug).is_err() {
                 continue;
             }
-            if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
+            if let Some(url) = item.get("url").and_then(Item::as_str) {
                 roots.push(Root {
-                    slug: slug.to_string(),
-                    url: url.to_string(),
-                    trunk: trunk_of(item),
+                    slug: slug.to_owned(),
+                    url: url.to_owned(),
+                    // lenient: a non-string or flag-shaped value reads as undeclared, so the
+                    // root falls back to the bare's HEAD and converges rather than wedging on
+                    // a typo; `audit` is the loud half
+                    trunk: item
+                        .get("trunk")
+                        .and_then(Item::as_str)
+                        .filter(|branch| validate_ref_arg("trunk", branch).is_ok())
+                        .map(ToOwned::to_owned),
                 });
             }
         }
     }
 
-    roots.sort_by(|a, b| a.slug.cmp(&b.slug));
+    roots.sort_by(|left, right| left.slug.cmp(&right.slug));
     Ok(roots)
 }
 
 /// Declare a root (idempotent — updates the url if the slug already exists).
+#[inline]
 pub fn add_root(path: &Path, slug: &str, url: &str) -> Result<()> {
     validate_slug(slug)?;
     with_manifest_mut(path, |doc| {
@@ -389,7 +474,7 @@ pub fn add_root(path: &Path, slug: &str, url: &str) -> Result<()> {
         // other's, so removing one deletes the other's bare. A slug already declared is
         // updated as it stands, whatever else a hand edit put beside it.
         if !roots.contains_key(slug)
-            && let Some((taken, _)) = roots.iter().find(|(k, _)| nests(k, slug))
+            && let Some((taken, _)) = roots.iter().find(|&(key, _)| nests(key, slug))
         {
             if taken.eq_ignore_ascii_case(slug) {
                 bail!(
@@ -414,19 +499,22 @@ pub fn add_root(path: &Path, slug: &str, url: &str) -> Result<()> {
     })
 }
 
-/// Whether slugs `a` and `b` name one directory or one inside the other, compared
+/// Whether slugs `left` and `right` name one directory or one inside the other, compared
 /// case-insensitively at segment boundaries: `o/r` nests with `O/R` and `o/r/bare`,
 /// never with `o/rr`.
-pub(crate) fn nests(a: &str, b: &str) -> bool {
-    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+pub(crate) fn nests(left: &str, right: &str) -> bool {
+    let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
+    left == right
+        || left.starts_with(&format!("{right}/"))
+        || right.starts_with(&format!("{left}/"))
 }
 
 /// Undeclare a root. No-op if absent.
+#[inline]
 pub fn remove_root(path: &Path, slug: &str) -> Result<()> {
     with_manifest_mut(path, |doc| {
         if let Some(roots) = doc.get_mut("roots").and_then(Item::as_table_mut) {
-            roots.remove(slug);
+            drop(roots.remove(slug));
         }
         Ok(())
     })
@@ -440,6 +528,7 @@ pub fn remove_root(path: &Path, slug: &str) -> Result<()> {
 /// or git-synced manifest is declared input on this side, and everything read here
 /// is handed to `git worktree add` by the reconciler. `doctor`'s audit is where an
 /// operator sees the rejected row named.
+#[inline]
 pub fn list_worktrees(path: &Path, slug: &str) -> Result<Vec<Worktree>> {
     let doc = read_doc(path)?;
     let mut worktrees = Vec::new();
@@ -449,28 +538,29 @@ pub fn list_worktrees(path: &Path, slug: &str) -> Result<Vec<Worktree>> {
             if validate_name(name).is_err() {
                 continue;
             }
-            let base = item.get("base").and_then(|v| v.as_str());
-            if base.is_some_and(|b| validate_ref_arg("base", b).is_err()) {
+            let base = item.get("base").and_then(Item::as_str);
+            if base.is_some_and(|fork| validate_ref_arg("base", fork).is_err()) {
                 continue;
             }
-            if let Some(branch) = item.get("branch").and_then(|v| v.as_str()) {
+            if let Some(branch) = item.get("branch").and_then(Item::as_str) {
                 if validate_ref_arg("branch", branch).is_err() {
                     continue;
                 }
                 worktrees.push(Worktree {
-                    name: name.to_string(),
-                    branch: branch.to_string(),
+                    name: name.to_owned(),
+                    branch: branch.to_owned(),
                     base: base.map(String::from),
                 });
             }
         }
     }
 
-    worktrees.sort_by(|a, b| a.name.cmp(&b.name));
+    worktrees.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(worktrees)
 }
 
 /// Declare a worktree under a root (idempotent). Errors if the root isn't declared.
+#[inline]
 pub fn add_worktree(
     path: &Path,
     slug: &str,
@@ -500,7 +590,7 @@ pub fn add_worktree(
         if !worktrees.contains_key(name)
             && let Some((taken, _)) = worktrees
                 .iter()
-                .find(|(k, _)| *k != name && k.eq_ignore_ascii_case(name))
+                .find(|&(key, _)| key != name && key.eq_ignore_ascii_case(name))
         {
             bail!(
                 "worktree `{name}` of {slug} differs only in case from declared worktree \
@@ -539,6 +629,7 @@ pub fn add_worktree(
 }
 
 /// Undeclare a worktree. No-op if absent.
+#[inline]
 pub fn remove_worktree(path: &Path, slug: &str, name: &str) -> Result<()> {
     with_manifest_mut(path, |doc| {
         // No-op if the root is undeclared (`root_table_mut` errs) — a remove never
@@ -546,48 +637,43 @@ pub fn remove_worktree(path: &Path, slug: &str, name: &str) -> Result<()> {
         if let Ok(root) = root_table_mut(doc, slug)
             && let Some(worktrees) = root.get_mut("worktrees").and_then(Item::as_table_mut)
         {
-            worktrees.remove(name);
+            drop(worktrees.remove(name));
         }
         Ok(())
     })
 }
 
-/// A root's declared `trunk` branch, or `None` when absent — or present and
-/// unusable. Lenient like every other read here: a non-string or flag-shaped value
-/// reads as "undeclared", so the root falls back to the bare's HEAD and converges
-/// rather than wedging on a typo. [`audit`] is the loud half.
-fn trunk_of(root: &Item) -> Option<String> {
-    let branch = root.get("trunk")?.as_str()?;
-    validate_ref_arg("trunk", branch).ok()?;
-    Some(branch.to_string())
-}
-
-fn worktrees_table<'a>(doc: &'a DocumentMut, slug: &str) -> Option<&'a Table> {
+fn worktrees_table<'doc>(doc: &'doc DocumentMut, slug: &str) -> Option<&'doc Table> {
     doc.get("roots")
-        .and_then(|r| r.get(slug))
-        .and_then(|s| s.get("worktrees"))
+        .and_then(|roots| roots.get(slug))
+        .and_then(|root| root.get("worktrees"))
         .and_then(Item::as_table)
 }
 
-/// The declared warm-pool target for a root (`[roots."<slug>".pool] size = N`), or
-/// `0` when absent (the opt-in default — no pool unless the manifest asks for one).
+/// The declared warm-pool target for a root (`[roots."<slug>".pool] size = N`), or `0` when absent.
+///
+/// Absent is the opt-in default — no pool unless the manifest asks for one.
 /// Read-side leniency mirrors `list_*`: a malformed/negative/oversized `size` reads
 /// as `0` rather than erroring, so a hand-edit never wedges the engine.
+#[inline]
 pub fn pool_size(path: &Path, slug: &str) -> Result<u32> {
     let doc = read_doc(path)?;
     Ok(doc
         .get("roots")
-        .and_then(|r| r.get(slug))
-        .and_then(|s| s.get("pool"))
-        .and_then(|p| p.get("size"))
+        .and_then(|roots| roots.get(slug))
+        .and_then(|root| root.get("pool"))
+        .and_then(|pool| pool.get("size"))
         .and_then(Item::as_integer)
-        .and_then(|n| u32::try_from(n).ok())
+        .and_then(|size| u32::try_from(size).ok())
         .unwrap_or(0))
 }
 
-/// Declare a root's warm-pool target (`[roots."<slug>".pool] size = N`). Errors if
+/// Declare a root's warm-pool target (`[roots."<slug>".pool] size = N`).
+///
+/// Errors if
 /// the root isn't declared. Idempotent — overwrites only `size`, preserving any
 /// future sibling knobs (`branch`/`base`) and the rest of the doc.
+#[inline]
 pub fn set_pool_size(path: &Path, slug: &str, size: u32) -> Result<()> {
     validate_slug(slug)?;
     with_manifest_mut(path, |doc| {
@@ -600,8 +686,9 @@ pub fn set_pool_size(path: &Path, slug: &str, size: u32) -> Result<()> {
     })
 }
 
-/// Declared static shares under `[roots."<slug>".env]._.symlink` / `._.copy`,
-/// sorted by path. Unsafe paths are skipped (the `list_worktrees` read-side posture
+/// Declared static shares under `[roots."<slug>".env]._.symlink` / `._.copy`, sorted by path.
+///
+/// Unsafe paths are skipped (the `list_worktrees` read-side posture
 /// — a hand-edited traversal never reaches the materializer as a filesystem path).
 /// Literal `KEY = value` env vars and the reserved `_.setup` directive are ignored.
 ///
@@ -611,6 +698,7 @@ pub fn set_pool_size(path: &Path, slug: &str, size: u32) -> Result<()> {
 ///
 /// Note: `_.symlink`/`_.copy` are TOML *dotted keys* — they nest as `env` → `_` →
 /// `symlink`, not literal `"_.symlink"` keys (mise's `_` directive-namespace convention).
+#[inline]
 pub fn list_shares(path: &Path, slug: &str) -> Result<Vec<Share>> {
     let doc = read_doc(path)?;
     let directives = env_table(&doc, slug)
@@ -621,35 +709,37 @@ pub fn list_shares(path: &Path, slug: &str) -> Result<Vec<Share>> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (directive, mode) in [("symlink", ShareMode::Symlink), ("copy", ShareMode::Copy)] {
         let Some(arr) = directives
-            .and_then(|d| d.get(directive))
+            .and_then(|dirs| dirs.get(directive))
             .and_then(Item::as_array)
         else {
             continue;
         };
-        for p in arr.iter().filter_map(|v| v.as_str()) {
+        for share in arr.iter().filter_map(Value::as_str) {
             // `seen.insert` both de-dups within a directive and enforces the
             // symlink-over-copy precedence across them.
-            if validate_share_path(p).is_ok() && seen.insert(p.to_string()) {
+            if validate_share_path(share).is_ok() && seen.insert(share.to_owned()) {
                 out.push(Share {
-                    path: p.to_string(),
+                    path: share.to_owned(),
                     mode,
                 });
             }
         }
     }
 
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(out)
 }
 
-/// Declare one or more shares under a root (idempotent — merged, de-duplicated,
-/// sorted). Errors if the root isn't declared or any path is unsafe (the mutation
+/// Declare one or more shares under a root (idempotent — merged, de-duplicated, sorted).
+///
+/// Errors if the root isn't declared or any path is unsafe (the mutation
 /// side bails, unlike the lenient read side). `mode` is the directive name
 /// (`"symlink"` or `"copy"`).
+#[inline]
 pub fn add_share(path: &Path, slug: &str, mode: &str, paths: &[&str]) -> Result<()> {
     validate_slug(slug)?;
-    for p in paths {
-        validate_share_path(p)?;
+    for share in paths {
+        validate_share_path(share)?;
     }
     with_manifest_mut(path, |doc| {
         let root = root_table_mut(doc, slug)?;
@@ -677,9 +767,9 @@ pub fn add_share(path: &Path, slug: &str, mode: &str, paths: &[&str]) -> Result<
         // elsewhere in the doc are untouched.
         let mut merged: BTreeSet<String> = arr
             .iter()
-            .filter_map(|v| v.as_str().map(String::from))
+            .filter_map(|val| val.as_str().map(String::from))
             .collect();
-        merged.extend(paths.iter().map(|p| (*p).to_string()));
+        merged.extend(paths.iter().map(|&share| share.to_owned()));
         *arr = merged.into_iter().collect();
         Ok(())
     })
@@ -687,7 +777,8 @@ pub fn add_share(path: &Path, slug: &str, mode: &str, paths: &[&str]) -> Result<
 
 /// Undeclare one share path from a root's `_.<mode>` list. No-op if absent; an empty
 /// list is left in place (the next materialize GCs the orphaned worktree symlinks).
-pub fn remove_share(path: &Path, slug: &str, mode: &str, p: &str) -> Result<()> {
+#[inline]
+pub fn remove_share(path: &Path, slug: &str, mode: &str, share: &str) -> Result<()> {
     with_manifest_mut(path, |doc| {
         // No-op if the root is undeclared (`root_table_mut` errs) — a remove never
         // bails on an absent root, unlike the `add_*`/`set_*` sites.
@@ -695,21 +786,21 @@ pub fn remove_share(path: &Path, slug: &str, mode: &str, p: &str) -> Result<()> 
             && let Some(arr) = root
                 .get_mut("env")
                 .and_then(Item::as_table_mut)
-                .and_then(|e| e.get_mut("_"))
+                .and_then(|env| env.get_mut("_"))
                 .and_then(Item::as_table_mut)
-                .and_then(|d| d.get_mut(mode))
+                .and_then(|dirs| dirs.get_mut(mode))
                 .and_then(Item::as_array_mut)
         {
-            arr.retain(|v| v.as_str() != Some(p));
+            arr.retain(|val| val.as_str() != Some(share));
         }
         Ok(())
     })
 }
 
-fn env_table<'a>(doc: &'a DocumentMut, slug: &str) -> Option<&'a Table> {
+fn env_table<'doc>(doc: &'doc DocumentMut, slug: &str) -> Option<&'doc Table> {
     doc.get("roots")
-        .and_then(|r| r.get(slug))
-        .and_then(|s| s.get("env"))
+        .and_then(|roots| roots.get(slug))
+        .and_then(|root| root.get("env"))
         .and_then(Item::as_table)
 }
 
@@ -722,18 +813,22 @@ fn env_table<'a>(doc: &'a DocumentMut, slug: &str) -> Option<&'a Table> {
 ///    two writers can't both load v1 and lose an edit.
 /// 2. **Read.** Parse the current doc; an empty/missing file yields a fresh
 ///    `DocumentMut` (`read_doc`'s default), so the first mutation bootstraps the file.
-/// 3. **Edit.** Run `f` against the mutable doc.
-/// 4. **Write — only on `Ok`.** Publish via `write_doc`'s canonicalizing atomic
-///    temp-file + rename. On `Err`, `f`'s error propagates *before* any write: a failed
+/// 3. **Edit.** Run `edit` against the mutable doc.
+/// 4. **Write — only on `Ok`.** Publish via `sort_doc`'s canonicalizing sort and `replace`'s
+///    atomic temp-file + rename. On `Err`, `edit`'s error propagates *before* any write: a failed
 ///    mutation releases the lock and writes nothing (the manifest is left untouched).
 ///
 /// Reads (`list`) need no lock: the atomic temp+rename means a reader always sees a
 /// whole file (old-or-new), never a torn half-write.
-fn with_manifest_mut<T>(path: &Path, f: impl FnOnce(&mut DocumentMut) -> Result<T>) -> Result<T> {
+fn with_manifest_mut<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<T>,
+) -> Result<T> {
     with_lock(path, || {
         let mut doc = read_doc(path)?;
-        let out = f(&mut doc)?;
-        write_doc(path, &mut doc)?;
+        let out = edit(&mut doc)?;
+        sort_doc(&mut doc);
+        replace(path, &render(&doc))?;
         Ok(out)
     })
 }
@@ -743,10 +838,10 @@ fn with_manifest_mut<T>(path: &Path, f: impl FnOnce(&mut DocumentMut) -> Result<
 /// The five root-scoped mutators navigate through this instead of re-spelling the
 /// `doc["roots"][slug]` chain; the `remove_*` sites call it under `if let Ok(..)` to
 /// keep their "no-op if absent" behavior rather than bailing.
-fn root_table_mut<'a>(doc: &'a mut DocumentMut, slug: &str) -> Result<&'a mut Table> {
+fn root_table_mut<'doc>(doc: &'doc mut DocumentMut, slug: &str) -> Result<&'doc mut Table> {
     doc.get_mut("roots")
         .and_then(Item::as_table_mut)
-        .and_then(|r| r.get_mut(slug))
+        .and_then(|roots| roots.get_mut(slug))
         .and_then(Item::as_table_mut)
         .with_context(|| format!("root {slug} is not declared"))
 }
@@ -756,10 +851,10 @@ fn root_table_mut<'a>(doc: &'a mut DocumentMut, slug: &str) -> Result<&'a mut Ta
 /// or the CLI and a running daemon — can't lose each other's edits. The lock is
 /// per-open-file-description, so it serializes threads too, and releases when the handle
 /// is dropped (RAII — a bail mid-edit or a panic never wedges the next writer).
-fn with_lock<T>(manifest_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+fn with_lock<T>(manifest_path: &Path, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let lock_path = manifest_path.with_extension("toml.lock");
-    // The manifest's directory too: `write_doc` publishes beside this lock and relies on it.
-    std::fs::create_dir_all(lock_path.with_file_name("")).context("create manifest dir")?;
+    // The manifest's directory too: `replace` publishes beside this lock and relies on it.
+    fs::create_dir_all(lock_path.with_file_name("")).context("create manifest dir")?;
     // O_NOFOLLOW: refuse a symlinked lock path so a pre-placed symlink can't
     // redirect us into truncating an arbitrary file.
     //
@@ -779,21 +874,10 @@ fn with_lock<T>(manifest_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
     )
     .with_context(|| format!("open manifest lock {}", lock_path.display()))?;
     acquire(&lock, &lock_path, LOCK_BUDGET)?;
-    let result = f();
+    let result = body();
     drop(lock); // releases the advisory lock
     result
 }
-
-/// How long a writer waits for the manifest lock before giving up.
-///
-/// Every critical section this lock guards is an in-memory `toml_edit` edit plus an
-/// atomic rename — microseconds — so a wait this long means the holder is wedged,
-/// not busy. Bounded rather than blocking because the lock is global: an unbounded
-/// wait turns one stuck holder into every mutation on every root hanging forever,
-/// with the HTTP request never answering and the CLI printing nothing. Inside the
-/// client's own op budget, so the operator gets grove's diagnosis rather than a
-/// transport timeout.
-const LOCK_BUDGET: Duration = Duration::from_secs(15);
 
 /// Take the exclusive lock, bounded by `budget` ([`LOCK_BUDGET`] in production).
 ///
@@ -801,13 +885,17 @@ const LOCK_BUDGET: Duration = Duration::from_secs(15);
 /// blocking form, and `alarm`/`SIGALRM` is not a thing a library may install in a
 /// process it does not own. The poll interval is short enough to be invisible at the
 /// scale of a real critical section.
-fn acquire(lock: &impl rustix::fd::AsFd, lock_path: &Path, budget: Duration) -> Result<()> {
-    let clock = crate::clock::SystemClock;
-    let deadline = crate::clock::Clock::deadline(&clock, budget);
+#[cfg_attr(
+    not(test),
+    expect(clippy::single_call_fn, reason = "a test drives it with a zero budget")
+)]
+fn acquire(lock: &impl AsFd, lock_path: &Path, budget: Duration) -> Result<()> {
+    let clock = SystemClock;
+    let deadline = clock.deadline(budget);
     loop {
         match flock(lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
+            Err(Errno::WOULDBLOCK | Errno::INTR) => {
                 if deadline.expired(&clock) {
                     bail!(
                         "manifest lock {} is held by another process (waited {}s)",
@@ -815,24 +903,19 @@ fn acquire(lock: &impl rustix::fd::AsFd, lock_path: &Path, budget: Duration) -> 
                         budget.as_secs()
                     );
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(e).context("lock manifest"),
+            Err(err) => return Err(err).context("lock manifest"),
         }
     }
 }
 
 fn read_doc(path: &Path) -> Result<DocumentMut> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => s.parse::<DocumentMut>().context("parse manifest"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
-        Err(e) => Err(e).context("read manifest"),
+    match fs::read_to_string(path) {
+        Ok(text) => text.parse::<DocumentMut>().context("parse manifest"),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(err) => Err(err).context("read manifest"),
     }
-}
-
-fn write_doc(path: &Path, doc: &mut DocumentMut) -> Result<()> {
-    sort_doc(doc);
-    replace(path, &render(doc))
 }
 
 /// Swap `text` in as the manifest, atomically and durably: the temp file is synced
@@ -841,19 +924,18 @@ fn write_doc(path: &Path, doc: &mut DocumentMut) -> Result<()> {
 /// `update`'s `fsync_dir` is: some filesystems refuse a directory sync, and the
 /// rename has already landed by then.
 fn replace(path: &Path, text: &str) -> Result<()> {
-    use std::io::Write;
     let tmp = path.with_extension("toml.tmp");
-    let mut file = std::fs::File::create(&tmp).context("write manifest")?;
+    let mut file = File::create(&tmp).context("write manifest")?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .context("write manifest")?;
-    std::fs::rename(&tmp, path).context("atomic rename manifest")?;
-    let _ = std::fs::File::open(path.with_file_name("")).and_then(|d| d.sync_all());
+    fs::rename(&tmp, path).context("atomic rename manifest")?;
+    drop(File::open(path.with_file_name("")).and_then(|dir| dir.sync_all()));
     Ok(())
 }
 
 /// The canonical on-disk text for a (sorted) document: `toml_edit`'s render with
-/// spacing normalized. Used by both [`write_doc`] and [`canonicalize`] so a grove
+/// spacing normalized. Used by both [`with_manifest_mut`] and [`canonicalize`] so a grove
 /// write and a hand-edit's re-sort land byte-identical output (the loop-safety the
 /// Watcher relies on).
 fn render(doc: &DocumentMut) -> String {
@@ -868,12 +950,16 @@ fn render(doc: &DocumentMut) -> String {
 /// header (and blank lines *inside* such a string are preserved verbatim, never
 /// collapsed — collapsing them would corrupt the value). Idempotent: re-normalizing
 /// normalized text is a no-op.
-fn normalize_blank_lines(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+#[cfg_attr(
+    not(test),
+    expect(clippy::single_call_fn, reason = "tests drive it directly")
+)]
+fn normalize_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut pending_blank = false;
     let mut depth: i32 = 0;
     let mut in_ml: Option<char> = None; // open multi-line string delimiter (`"`/`'`)
-    for line in s.lines() {
+    for line in text.lines() {
         // A line that BEGINS inside a multi-line string is verbatim content: never a
         // header, never blank-collapsed. Still scan it — the string may close here
         // and real TOML (brackets, the next header) resume on the same line.
@@ -908,67 +994,72 @@ fn normalize_blank_lines(s: &str) -> String {
 /// strings and `#` comments are consumed within the line. This is what lets
 /// `normalize_blank_lines` tell a table header from a `[`-leading line inside a value.
 fn scan_line(line: &str, depth: &mut i32, in_ml: &mut Option<char>) {
-    let b = line.as_bytes();
-    let mut i = 0;
+    let mut rest = line;
     let mut single: Option<char> = None; // open single-line string delimiter
-    while i < b.len() {
-        // Inside a multi-line string (opened here or on a prior line): consume to its
-        // triple-close. A basic (`"`) string honors `\` escapes; a literal (`'`) doesn't.
-        if let Some(q) = *in_ml {
-            if starts_triple(b, i, q) {
+    while let Some(ch) = rest.chars().next() {
+        rest = if let Some(quote) = *in_ml {
+            // Inside a multi-line string (opened here or on a prior line): consume to its
+            // triple-close. A basic (`"`) string honors `\` escapes; a literal (`'`) doesn't.
+            if ch == quote && starts_triple(rest, quote) {
                 *in_ml = None;
-                i += 3;
-            } else if q == '"' && b[i] == b'\\' {
-                i += 2;
+                skip_chars(rest, 3)
+            } else if quote == '"' && ch == '\\' {
+                skip_chars(rest, 2)
             } else {
-                i += 1;
+                skip_chars(rest, 1)
             }
-            continue;
-        }
-        if let Some(q) = single {
-            if q == '"' && b[i] == b'\\' {
-                i += 2;
+        } else if let Some(quote) = single {
+            if quote == '"' && ch == '\\' {
+                skip_chars(rest, 2)
             } else {
-                if b[i] == q as u8 {
+                if ch == quote {
                     single = None;
                 }
-                i += 1;
+                skip_chars(rest, 1)
             }
-            continue;
-        }
-        match b[i] {
-            q @ (b'"' | b'\'') => {
-                if starts_triple(b, i, q as char) {
-                    *in_ml = Some(q as char);
-                    i += 3;
-                } else {
-                    single = Some(q as char);
-                    i += 1;
+        } else {
+            match ch {
+                '"' | '\'' => {
+                    if starts_triple(rest, ch) {
+                        *in_ml = Some(ch);
+                        skip_chars(rest, 3)
+                    } else {
+                        single = Some(ch);
+                        skip_chars(rest, 1)
+                    }
                 }
+                '#' => break, // comment runs to end of line
+                '[' | '{' => {
+                    *depth = depth.saturating_add(1);
+                    skip_chars(rest, 1)
+                }
+                ']' | '}' => {
+                    *depth = depth.saturating_sub(1);
+                    skip_chars(rest, 1)
+                }
+                _ => skip_chars(rest, 1),
             }
-            b'#' => break, // comment runs to end of line
-            b'[' | b'{' => {
-                *depth += 1;
-                i += 1;
-            }
-            b']' | b'}' => {
-                *depth -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
+        };
     }
 }
 
-/// Are bytes `i..i+3` all the quote char `q` — the open/close of a `"""`/`'''` string?
-fn starts_triple(b: &[u8], i: usize, q: char) -> bool {
-    let q = q as u8;
-    b.get(i) == Some(&q) && b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q)
+/// `text` without its first `count` characters.
+fn skip_chars(text: &str, count: usize) -> &str {
+    text.char_indices()
+        .nth(count)
+        .map_or("", |(idx, _)| text.get(idx..).unwrap_or_default())
 }
 
-/// Sort the manifest in place, rewriting **only when that changes the bytes** —
-/// the hook a watcher calls on every manifest *save* (a hand-edit / git-sync), where
-/// no other mutation runs to trigger [`write_doc`]'s sort. Returns whether it rewrote.
+/// Do the next three characters of `text` all equal `quote` — the open/close of a
+/// `"""`/`'''` string?
+fn starts_triple(text: &str, quote: char) -> bool {
+    text.chars().take(3).eq([quote; 3])
+}
+
+/// Sort the manifest in place, rewriting **only when that changes the bytes**.
+///
+/// The hook a watcher calls on every manifest *save* (a hand-edit / git-sync), where
+/// no other mutation runs to trigger [`with_manifest_mut`]'s sort. Returns whether it rewrote.
 ///
 /// **Loop-safe by construction.** The Watcher re-runs this on the file-change event
 /// our own write produces, so we must only ever write a string that re-sorts to
@@ -978,12 +1069,13 @@ fn starts_triple(b: &[u8], i: usize, q: char) -> bool {
 /// If it won't settle within a small bound, leave the file untouched: an unsorted
 /// manifest is strictly better than a write loop. A missing file is a no-op; a
 /// malformed one errors (can't sort what won't parse).
+#[inline]
 pub fn canonicalize(path: &Path) -> Result<bool> {
     with_lock(path, || {
-        let original = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).context("read manifest"),
+        let original = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err).context("read manifest"),
         };
 
         let mut current = original.clone();
@@ -1060,7 +1152,7 @@ fn position_subtables(table: &mut Table, pos: &mut isize) {
                 continue;
             }
             sub.set_position(Some(*pos));
-            *pos += 1;
+            *pos = pos.saturating_add(1);
             position_subtables(sub, pos);
         }
     }
@@ -1069,9 +1161,10 @@ fn position_subtables(table: &mut Table, pos: &mut isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
-    fn manifest(dir: &TempDir) -> std::path::PathBuf {
+    fn manifest(dir: &TempDir) -> PathBuf {
         dir.path().join("manifest.toml")
     }
 
@@ -1168,13 +1261,15 @@ mod tests {
         add_worktree(&path, "o/r", "feature-x", "feature/x", Some("main")).unwrap();
         let err = add_worktree(&path, "o/r", "feature-x", "feature-x", None).unwrap_err();
         assert!(format!("{err:#}").contains("already declared on branch `feature/x`"));
-        let err = add_worktree(&path, "o/r", "Feature-X", "y", None).unwrap_err();
-        assert!(format!("{err:#}").contains("only in case from declared worktree `feature-x`"));
+        let case_err = add_worktree(&path, "o/r", "Feature-X", "y", None).unwrap_err();
+        assert!(
+            format!("{case_err:#}").contains("only in case from declared worktree `feature-x`")
+        );
         assert_eq!(list_worktrees(&path, "o/r").unwrap()[0].branch, "feature/x");
         // a twin already beside it (hand-edited) leaves the declared name re-declarable
-        let both = std::fs::read_to_string(&path).unwrap()
-            + "[roots.\"o/r\".worktrees.Feature-X]\nbranch = \"y\"\n";
-        std::fs::write(&path, both).unwrap();
+        let mut both = fs::read_to_string(&path).unwrap();
+        both.push_str("[roots.\"o/r\".worktrees.Feature-X]\nbranch = \"y\"\n");
+        fs::write(&path, both).unwrap();
         add_worktree(&path, "o/r", "feature-x", "feature/x", Some("main")).unwrap();
     }
 
@@ -1214,7 +1309,7 @@ mod tests {
     fn list_worktrees_skips_a_flag_shaped_or_missing_branch_or_base_and_audit_names_each() {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"o/r\"]\nurl = \"u\"\n\
              [roots.\"o/r\".worktrees.evil]\nbranch = \"-D\"\nbase = \"main\"\n\
@@ -1229,7 +1324,7 @@ mod tests {
             .into_iter()
             .map(|w| w.name)
             .collect();
-        assert_eq!(names, vec!["fine".to_string()]);
+        assert_eq!(names, vec!["fine".to_owned()]);
         let flagged: Vec<_> = audit(&path)
             .unwrap()
             .into_iter()
@@ -1263,7 +1358,7 @@ mod tests {
     fn trunk_reads_back_and_survives_a_read_modify_write() {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
-        std::fs::write(&path, "[roots.\"o/r\"]\nurl = \"u\"\ntrunk = \"canary\"\n").unwrap();
+        fs::write(&path, "[roots.\"o/r\"]\nurl = \"u\"\ntrunk = \"canary\"\n").unwrap();
 
         assert_eq!(list(&path).unwrap()[0].trunk.as_deref(), Some("canary"));
         add_worktree(&path, "o/r", "feat", "feature/x", None).unwrap();
@@ -1284,7 +1379,7 @@ mod tests {
         add_worktree(&path, "o/r", "feat", "feature/x", None).unwrap();
 
         assert_eq!(list(&path).unwrap()[0].trunk, None);
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("trunk"));
+        assert!(!fs::read_to_string(&path).unwrap().contains("trunk"));
     }
 
     /// `trunk` reaches `git worktree add` as a commit-ish, so it is validated like
@@ -1296,7 +1391,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         for trunk in ["\"--orphan\"", "1"] {
-            std::fs::write(
+            fs::write(
                 &path,
                 format!("[roots.\"o/r\"]\nurl = \"u\"\ntrunk = {trunk}\n"),
             )
@@ -1326,7 +1421,11 @@ mod tests {
 
         remove_root(&path, "a/b").unwrap();
 
-        let slugs: Vec<_> = list(&path).unwrap().into_iter().map(|r| r.slug).collect();
+        let slugs: Vec<_> = list(&path)
+            .unwrap()
+            .into_iter()
+            .map(|root| root.slug)
+            .collect();
         assert_eq!(slugs, vec!["c/d"]);
     }
 
@@ -1346,10 +1445,10 @@ mod tests {
     fn add_root_rejects_traversal_and_non_canonical_slugs() {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
-        let bad = ["../escape", "a/../../b", "/abs", "..", "", "a\\b"];
+        let unsafe_slugs = ["../escape", "a/../../b", "/abs", "..", "", "a\\b"];
         // APFS twins of `o/Ä` and NFC `o/é` that ASCII folding cannot see
         let twins = ["o/\u{c4}", "o/\u{e4}", "o/\u{e9}", "o/e\u{301}"];
-        for bad in bad
+        for bad in unsafe_slugs
             .into_iter()
             .chain(["o/r/", "o//r", "./o/r", "o/./r"])
             .chain(twins)
@@ -1357,7 +1456,7 @@ mod tests {
             assert!(add_root(&path, bad, "u").is_err(), "should reject {bad:?}");
         }
         // a literal dotted name is fine (not traversal)
-        assert!(add_root(&path, "a/..foo", "u").is_ok());
+        add_root(&path, "a/..foo", "u").unwrap();
 
         // One directory on a case-insensitive filesystem, so one key: a re-declare in
         // the same case updates it, another case is refused naming the declared one.
@@ -1365,8 +1464,9 @@ mod tests {
         add_root(&path, "Foo/bar", "u2").unwrap();
         let err = add_root(&path, "foo/bar", "u").unwrap_err().to_string();
         assert!(err.contains("`Foo/bar`"), "{err}");
-        let both = std::fs::read_to_string(&path).unwrap() + "[roots.\"foo/bar\"]\nurl = \"u\"\n";
-        std::fs::write(&path, both).unwrap();
+        let mut both = fs::read_to_string(&path).unwrap();
+        both.push_str("[roots.\"foo/bar\"]\nurl = \"u\"\n");
+        fs::write(&path, both).unwrap();
         add_root(&path, "foo/bar", "u3").unwrap();
     }
 
@@ -1387,7 +1487,11 @@ mod tests {
         }
         add_root(&path, "o/rr", "u").unwrap();
         add_root(&path, "o/r", "u2").unwrap();
-        let urls: Vec<_> = list(&path).unwrap().into_iter().map(|r| r.url).collect();
+        let urls: Vec<_> = list(&path)
+            .unwrap()
+            .into_iter()
+            .map(|root| root.url)
+            .collect();
         assert_eq!(urls, ["u2", "u"], "re-declare updates, sibling declared");
     }
 
@@ -1396,29 +1500,32 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         // Hand-edit a manifest with a traversal key alongside a good one.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"../../evil\"]\nurl = \"u1\"\n[roots.\"o/r\"]\nurl = \"u2\"\n",
         )
         .unwrap();
-        let slugs: Vec<_> = list(&path).unwrap().into_iter().map(|r| r.slug).collect();
+        let slugs: Vec<_> = list(&path)
+            .unwrap()
+            .into_iter()
+            .map(|root| root.slug)
+            .collect();
         assert_eq!(slugs, vec!["o/r"], "traversal key filtered out");
     }
 
     #[test]
     fn concurrent_add_root_loses_no_writes() {
-        use std::thread;
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
 
         let handles: Vec<_> = (0..20)
             .map(|i| {
-                let p = path.clone();
-                thread::spawn(move || add_root(&p, &format!("o/r{i:02}"), "u").unwrap())
+                let target = path.clone();
+                thread::spawn(move || add_root(&target, &format!("o/r{i:02}"), "u").unwrap())
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
+        for handle in handles {
+            handle.join().unwrap();
         }
 
         // Without the lock, the read-modify-write races would drop some entries.
@@ -1431,27 +1538,26 @@ mod tests {
 
     #[test]
     fn concurrent_mixed_mutations_lose_no_writes() {
-        use std::thread;
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         add_root(&path, "o/r", "u").unwrap();
 
         // A worktree-add and a pool-resize, racing on one root's nested tables —
         // the flock must serialize the load→edit→write so neither clobbers the other.
-        let handles: Vec<_> = (0..20)
+        let handles: Vec<_> = (0..20u32)
             .map(|i| {
-                let p = path.clone();
+                let target = path.clone();
                 thread::spawn(move || {
-                    if i % 2 == 0 {
-                        add_worktree(&p, "o/r", &format!("w{i:02}"), "b", None).unwrap();
+                    if i.is_multiple_of(2) {
+                        add_worktree(&target, "o/r", &format!("w{i:02}"), "b", None).unwrap();
                     } else {
-                        set_pool_size(&p, "o/r", i).unwrap();
+                        set_pool_size(&target, "o/r", i).unwrap();
                     }
                 })
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
+        for handle in handles {
+            handle.join().unwrap();
         }
 
         assert_eq!(
@@ -1465,18 +1571,17 @@ mod tests {
     fn reads_never_tear_under_concurrent_writes() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::thread;
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         add_root(&path, "o/r", "u").unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (p, stop) = (path.clone(), stop.clone());
+            let (target, stop) = (path.clone(), Arc::clone(&stop));
             thread::spawn(move || {
                 let mut i = 0u32;
                 while !stop.load(Ordering::Relaxed) {
-                    add_worktree(&p, "o/r", &format!("w{i:03}"), "b", None).unwrap();
+                    add_worktree(&target, "o/r", &format!("w{i:03}"), "b", None).unwrap();
                     i = i.wrapping_add(1);
                 }
             })
@@ -1485,7 +1590,7 @@ mod tests {
         // A reader racing the writer must always parse a whole manifest (atomic
         // temp+rename means it sees old-or-new, never a torn half-write).
         for _ in 0..500 {
-            list_worktrees(&path, "o/r").expect("reader saw a complete, parseable manifest");
+            drop(list_worktrees(&path, "o/r").expect("reader saw a complete, parseable manifest"));
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
@@ -1524,11 +1629,11 @@ mod tests {
     fn add_preserves_existing_comments() {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
-        std::fs::write(&path, "# my repos\n[roots.\"a/b\"]\nurl = \"u1\"\n").unwrap();
+        fs::write(&path, "# my repos\n[roots.\"a/b\"]\nurl = \"u1\"\n").unwrap();
 
         add_root(&path, "c/d", "u2").unwrap();
 
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my repos"), "comment survived the edit");
         assert!(text.contains("c/d"));
         assert_eq!(list(&path).unwrap().len(), 2);
@@ -1545,13 +1650,13 @@ mod tests {
         add_worktree(&path, "m/mid", "wt-z", "branch/z", None).unwrap();
         add_worktree(&path, "m/mid", "wt-a", "branch/a", None).unwrap();
 
-        let text = std::fs::read_to_string(&path).unwrap();
-        let (a, m, z) = (
+        let text = fs::read_to_string(&path).unwrap();
+        let (first, mid, last) = (
             text.find("a/first").unwrap(),
             text.find("m/mid").unwrap(),
             text.find("z/last").unwrap(),
         );
-        assert!(a < m && m < z, "roots sorted by slug:\n{text}");
+        assert!(first < mid && mid < last, "roots sorted by slug:\n{text}");
         assert!(
             text.find("wt-a").unwrap() < text.find("wt-z").unwrap(),
             "worktrees sorted by name:\n{text}"
@@ -1563,14 +1668,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         // A user hand-saves an out-of-order manifest.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"z/z\"]\nurl = \"u\"\n\n[roots.\"a/a\"]\nurl = \"u\"\n",
         )
         .unwrap();
 
         assert!(canonicalize(&path).unwrap(), "reordered ⇒ rewritten");
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
         assert!(
             text.find("a/a").unwrap() < text.find("z/z").unwrap(),
             "sorted:\n{text}"
@@ -1585,14 +1690,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         // A top-level table that is NOT under [roots] (scratch / future global config).
-        std::fs::write(
+        fs::write(
             &path,
             "[\"scratch/thing\"]\nfoo = \"bar\"\n\n[roots.\"b/b\"]\nurl = \"u\"\n\n[roots.\"a/a\"]\nurl = \"u\"\n",
         )
         .unwrap();
 
-        canonicalize(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(canonicalize(&path).unwrap(), "reordered ⇒ rewritten");
+        let text = fs::read_to_string(&path).unwrap();
         assert!(
             text.contains("[\"scratch/thing\"]") && text.contains("foo = \"bar\""),
             "non-roots table byte-preserved:\n{text}"
@@ -1607,7 +1712,7 @@ mod tests {
     fn canonicalize_missing_file_is_a_noop_and_an_unreadable_one_errs() {
         let tmp = TempDir::new().unwrap();
         assert!(!canonicalize(&manifest(&tmp)).unwrap());
-        std::fs::create_dir(manifest(&tmp)).unwrap();
+        fs::create_dir_all(manifest(&tmp)).unwrap();
         let err = canonicalize(&manifest(&tmp)).unwrap_err();
         assert_eq!(err.to_string(), "read manifest");
     }
@@ -1640,7 +1745,7 @@ mod tests {
         // Mixed dotted-key + standalone tables, out of order — the shape a hand-edit
         // can leave. The invariant under test (the watcher's loop-safety): whatever
         // canonicalize writes must re-sort to itself, so a second pass writes nothing.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots]\n\"o/b\".url = \"u\"\n\"o/a\".pool.size = 2\n\"o/a\".url = \"u\"\n\n\
              [roots.\"o/a\".worktrees.w]\nbranch = \"x\"\n\n[roots.\"n/z\"]\nurl = \"u\"\n",
@@ -1648,13 +1753,17 @@ mod tests {
         .unwrap();
 
         // Must terminate (the bug was an unbounded write loop on exactly this shape).
-        let _ = canonicalize(&path).unwrap();
+        assert!(canonicalize(&path).unwrap(), "the messy shape is rewritten");
         assert!(
             !canonicalize(&path).unwrap(),
             "post-canonicalize file is a byte-fixpoint — the watcher's re-run is a no-op"
         );
         // And the data is intact + still parses to the same root set.
-        let mut slugs: Vec<String> = list(&path).unwrap().into_iter().map(|r| r.slug).collect();
+        let mut slugs: Vec<String> = list(&path)
+            .unwrap()
+            .into_iter()
+            .map(|root| root.slug)
+            .collect();
         slugs.sort();
         assert_eq!(slugs, ["n/z", "o/a", "o/b"]);
     }
@@ -1665,14 +1774,14 @@ mod tests {
         let path = manifest(&tmp);
         // No blank between the env block and the next root; three blank lines before
         // the last. Want: exactly one blank line before every table header.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"a/a\"]\nurl = \"u\"\n[roots.\"a/a\".env]\n_.symlink = [\".env\"]\n\n\n\n[roots.\"b/b\"]\nurl = \"u\"\n",
         )
         .unwrap();
 
-        canonicalize(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(canonicalize(&path).unwrap(), "spacing is rewritten");
+        let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("\n\n\n"),
             "no run of 2+ blank lines:\n{text}"
@@ -1690,15 +1799,18 @@ mod tests {
         let path = manifest(&tmp);
         // The hard shape: dotted `[roots]` url entries + standalone sub-tables, a root's
         // pieces scattered and interleaved with another root, all out of slug order.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots]\n\"o/jlg\".url = \"b\"\n\n[roots.\"o/jlg\".env]\n_.symlink = [\".env\"]\n\
              [roots.\"a/cc\"]\nurl = \"d\"\n\n[roots.\"o/jlg\".hooks]\nsetup = \"s\"\n",
         )
         .unwrap();
 
-        canonicalize(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            canonicalize(&path).unwrap(),
+            "the scattered shape is rewritten"
+        );
+        let text = fs::read_to_string(&path).unwrap();
         // Globally slug-sorted, and jlg's scattered sub-tables regrouped under it.
         let cc = text.find("[roots.\"a/cc\"]").unwrap();
         let jlg = text.find("[roots.\"o/jlg\"]").unwrap();
@@ -1756,8 +1868,8 @@ mod tests {
     fn normalize_blank_lines_honors_backslash_escapes_in_basic_strings() {
         let input = "a = \"\\\"[\"\n[t]\n";
         assert_eq!(normalize_blank_lines(input), "a = \"\\\"[\"\n\n[t]\n");
-        let input = "s = \"\"\"\n\\\"\"\"\n[not-a-header]\n\"\"\"\n";
-        assert_eq!(normalize_blank_lines(input), input);
+        let triple = "s = \"\"\"\n\\\"\"\"\n[not-a-header]\n\"\"\"\n";
+        assert_eq!(normalize_blank_lines(triple), triple);
     }
 
     #[test]
@@ -1766,16 +1878,12 @@ mod tests {
         let path = manifest(&tmp);
         add_root(&path, "a/x", "u").unwrap();
         add_root(&path, "b/y", "u").unwrap();
-        let once = std::fs::read_to_string(&path).unwrap();
+        let once = fs::read_to_string(&path).unwrap();
 
         // A no-op-shaped edit (re-add the same url) re-saves; an already-sorted
         // document must round-trip byte-identical.
         add_root(&path, "a/x", "u").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            once,
-            "stable re-save"
-        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), once, "stable re-save");
     }
 
     // --- shares (`[env]._.symlink`) ----------------------------------------
@@ -1844,7 +1952,7 @@ mod tests {
             );
         }
         // The reserved check is on the first SEGMENT as a dir, not dotfile leaves.
-        assert!(validate_share_path(".env").is_ok());
+        validate_share_path(".env").unwrap();
         assert!(
             validate_share_path("sub/.hidden").is_ok(),
             "a dotted name below the first segment is a leaf, not grove's dir"
@@ -1922,7 +2030,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
         // Hand-edit a traversal share alongside a good one.
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"o/r\"]\nurl = \"u\"\n[roots.\"o/r\".env]\n_.symlink = [\"../../evil\", \".env\"]\n",
         )
@@ -2000,7 +2108,7 @@ mod tests {
         // Overwrite in place; the table form renders, the worktree/url survive.
         set_pool_size(&path, "o/r", 1).unwrap();
         assert_eq!(pool_size(&path, "o/r").unwrap(), 1);
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("[roots.\"o/r\".pool]"), "table form: {text}");
         assert_eq!(list(&path).unwrap()[0].url, "u");
         assert_eq!(list_worktrees(&path, "o/r").unwrap().len(), 1);
@@ -2022,6 +2130,7 @@ mod tests {
     /// wide and cross-process, with no diagnostic.
     #[test]
     fn the_manifest_lock_does_not_leak_into_a_spawned_child() {
+        use std::process::Command;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -2029,7 +2138,7 @@ mod tests {
         let path = manifest(&tmp);
 
         let mut child = with_lock(&path, || {
-            std::process::Command::new("/bin/sleep")
+            Command::new("/bin/sleep")
                 .arg("30")
                 .spawn()
                 .context("spawn the fd-inheriting child")
@@ -2039,16 +2148,15 @@ mod tests {
         // The lock is released; only the child could still be holding it. Off-thread
         // with a deadline, because the failure mode is an unbounded block, not an error.
         let (tx, rx) = mpsc::channel();
-        let probe = path.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(with_lock(&probe, || Ok(())));
-        });
+        drop(thread::spawn(move || {
+            drop(tx.send(with_lock(&path, || Ok(()))));
+        }));
         let reacquired = rx.recv_timeout(Duration::from_secs(10));
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
         assert!(
-            reacquired.is_ok_and(|r| r.is_ok()),
+            reacquired.is_ok_and(|acquired| acquired.is_ok()),
             "the lock is still held by the spawned child — the open lacks O_CLOEXEC"
         );
     }
@@ -2057,7 +2165,7 @@ mod tests {
     fn pool_size_reads_zero_for_a_malformed_hand_edit() {
         let tmp = TempDir::new().unwrap();
         let path = manifest(&tmp);
-        std::fs::write(
+        fs::write(
             &path,
             "[roots.\"o/r\"]\nurl = \"u\"\n[roots.\"o/r\".pool]\nsize = -4\n",
         )
