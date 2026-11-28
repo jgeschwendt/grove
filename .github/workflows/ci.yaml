@@ -37,6 +37,9 @@ jobs:
       # one list — and running it as a task puts it on the PINNED toolchain, since
       # mise's rust backend works by exporting RUSTUP_TOOLCHAIN.
       - run: mise run components
+      # a dependency's build script probes rustc from its registry dir, where no mise.toml
+      # pins mbx and the wrapper's shim refuses; pin it globally at this repo's version
+      - run: mise use -g "mr-boxington@$(mise current mr-boxington)"
       # mbx (mise.toml's `cargo` wrapper) caches each rustc invocation; this restores
       # the pruned target tree and registry, keyed per toolchain and commit, and saves
       # only after a green push to main, so a pull request never writes the cache.
@@ -69,6 +72,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
       - run: mise run components
+      - run: mise use -g "mr-boxington@$(mise current mr-boxington)"
       - uses: jdx/mr-boxington-action@47ce49b32025d93a7a2f4570815afaa2b7092240 # v1.7.2
       - run: mise run check
       - run: mise run test
