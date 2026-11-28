@@ -28,19 +28,19 @@ gix = { version = "0.90", default-features = false, features = [
   # must opt into SHA-1 (git's object hash) explicitly or gix-hash won't build.
   "sha1",
 ] }
-opentelemetry = "0.32"
+opentelemetry = "0.33"
 # TLS for the OTLP exporter's reqwest client: otlp 0.32 stopped re-exporting a
 # reqwest-rustls* feature, so we enable it on opentelemetry-http directly.
 # `reqwest-rustls` = reqwest/default-tls = rustls + rustls-platform-verifier (OS
 # trust store). reqwest 0.13 dropped the old `webpki-roots` (bundled-CA) feature,
 # so root trust now comes from the host CA store (present in the deploy image).
-opentelemetry-http = { version = "0.32", default-features = false, features = ["reqwest-rustls"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = [
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
   "trace",
   "http-proto",
   "reqwest-blocking-client",
 ] }
-opentelemetry_sdk = "0.32"
+opentelemetry_sdk = "0.33"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
