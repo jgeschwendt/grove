@@ -5,6 +5,8 @@
 # rather than `v<v>`, so the full tag is the version string here. No `exe` option:
 # the github backend never read it, and mise ≥ 2026.10.14 fails the install on it.
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.143"
+# Prebuilt too, for the same reason; `cover` is the only consumer.
+"github:taiki-e/cargo-llvm-cov" = "0.9.1"
 hk = "2.5.0"
 # jdx's compilation cache. `mr_boxington` on the rust pin puts a `cargo` wrapper that
 # runs mbx first on PATH (mise exec, and the shims mise-action puts on PATH), so every
