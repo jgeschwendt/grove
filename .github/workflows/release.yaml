@@ -1,19 +1,22 @@
 # A GitHub Release per merge to main, YYYY.M.N (N counts the month's releases from 0), signed by
 # packslip: what `grove setup` installs and `grove upgrade` swaps in
 # (https://gigantic.dev/hotswap/ § release). macOS arm64 only: the gigantic foundation runs on
-# one Mac.
+# one Mac. Built on macOS, released and signed on Linux as rift, routines and sandman are: a
+# macos-15 runner's clock trailing Sigstore's failed packslip's verify twice (2026-11-28). The
+# path and ref (release.yaml on main) are the identity every earlier release was signed under.
 concurrency:
   # N counts the tags already cut, so two releases never race for one
   group: release
 
 jobs:
-  release:
+  build:
+    needs: version
+    permissions:
+      contents: read
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # every tag, for N
-          fetch-depth: 0
           persist-credentials: false
       # mise.toml's rust pin alone: hk and nextest are the gate's, not the build's
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
@@ -23,30 +26,57 @@ jobs:
       - uses: jdx/mr-boxington-action@47ce49b32025d93a7a2f4570815afaa2b7092240 # v1.7.2
         with:
           backend: local
+      # GROVE_VERSION is what `grove --version` and GET /api/health report
+      - env:
+          GROVE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p grove
+          mkdir dist
+          tar -czf dist/grove-aarch64-apple-darwin.tar.gz -C target/release grove
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grove-aarch64-apple-darwin
+          path: dist/grove-aarch64-apple-darwin.tar.gz
+  release:
+    needs: [build, version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: grove-aarch64-apple-darwin
+          path: dist
+      - env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/grove-aarch64-apple-darwin.tar.gz \
+            --generate-notes --target "$GITHUB_SHA" --title "v$VERSION"
+      - uses: jdx/packslip@44e50e5f64551234b4a382d991bd7f7f7d021d06 # v1.11.3
+        with:
+          artifacts: dist/grove-aarch64-apple-darwin.tar.gz
+          bin: grove
+          tag: v${{ needs.version.outputs.version }}
+          version: ${{ needs.version.outputs.version }}
+  # counted once, so the build stamps and the release tags the same version
+  version:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # every tag, for N
+          fetch-depth: 0
+          persist-credentials: false
       - id: version
         run: |
           set -euo pipefail
           month=$(date -u +%Y.%-m)
           echo "version=$month.$(git tag -l "v$month.*" | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
-      # GROVE_VERSION is what `grove --version` and GET /api/health report
-      - env:
-          GROVE_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --release --locked -p grove
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir artifacts
-          tar -czf artifacts/grove-aarch64-apple-darwin.tar.gz -C target/release grove
-          gh release create "v$VERSION" artifacts/grove-aarch64-apple-darwin.tar.gz \
-            --generate-notes --target "$GITHUB_SHA" --title "v$VERSION"
-      - uses: jdx/packslip@44e50e5f64551234b4a382d991bd7f7f7d021d06 # v1.11.3
-        with:
-          artifacts: artifacts/grove-aarch64-apple-darwin.tar.gz
-          bin: grove
-          tag: v${{ steps.version.outputs.version }}
-          version: ${{ steps.version.outputs.version }}
 
 name: release
 
