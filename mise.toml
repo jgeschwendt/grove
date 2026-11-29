@@ -19,8 +19,8 @@ rust = { version = "1.94.0", mr_boxington = true }
 # is a prerequisite of `check`, not a convenience. One task so the bootstrap and CI
 # install the same list; CI calls it directly rather than paying for setup's warm build.
 [tasks.components]
-description = "Install the rustup components `check` needs (rustfmt, clippy)"
-run = "rustup component add rustfmt clippy"
+description = "Install the rustup components `check` and `cover` need (rustfmt, clippy, llvm-tools-preview)"
+run = "rustup component add rustfmt clippy llvm-tools-preview"
 
 # First-run bootstrap. `hk install --mise` is the load-bearing line: hk is pinned
 # above and configured in hk.pkl, but a fresh clone has NO hook until something
@@ -45,6 +45,28 @@ cargo fmt --all -- --check &                             p_fmt=$!
 cargo clippy --workspace --all-targets -- -D warnings &  p_clippy=$!
 for pid in $p_fmt $p_clippy; do wait "$pid" || fail=1; done
 exit $fail
+"""
+
+# Measures the line-coverage gap; it never fails on the percentage (no --fail-under).
+# It joins `check`, with `--fail-under-lines 100`, once the gap closes. The suite is
+# nextest's, under the `ci` profile: the `slow_*` tier counts and the longer timeouts
+# survive instrumentation's slowdown. `--ignore-run-fail` keeps the report
+# when a timing-bound test fails under instrumentation (the burst-coalescing and
+# drain tests did on the first run): measuring is this task's job, gating is `test`'s.
+# The per-crate rows sum the Lines columns of the
+# per-file table by the crate directory llvm-cov prints (paths are relative to crates/).
+[tasks.cover]
+description = "Line coverage per crate and total under llvm-cov + nextest; reports, never fails on the percentage"
+run = """
+out=$(mktemp) || exit 1
+NEXTEST_PROFILE=ci cargo llvm-cov nextest --workspace --ignore-run-fail --summary-only > "$out"
+rc=$?
+cat "$out"
+echo "\\nper crate (lines):"
+awk '$1 ~ /^grove[a-z-]*\\/src\\// { split($1, p, "/"); t[p[1]] += $8; m[p[1]] += $9 }
+  END { for (c in t) printf "  %-14s %6.2f %%  (%d of %d uncovered)\\n", c, t[c] ? 100 * (t[c] - m[c]) / t[c] : 100, m[c], t[c] }' "$out" | sort
+rm -f "$out"
+exit "$rc"
 """
 
 [tasks.fmt]
