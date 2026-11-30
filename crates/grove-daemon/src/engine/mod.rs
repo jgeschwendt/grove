@@ -67,6 +67,7 @@ use grove_api::policy::{
 use grove_api::status::{RootStatus, SyncNote};
 use grove_ops::clock::Clock;
 use grove_ops::roots::{self, Applied, SyncReport};
+use grove_ops::telemetry::failure;
 use grove_ops::{pool, worktrees};
 use tokio::sync::{mpsc, oneshot};
 
@@ -621,7 +622,9 @@ impl Driver {
                         }
                     };
                     match lanes
-                        .run_as("reconcile", &slug, Priority::Background, job)
+                        .run_as("reconcile", &slug, Priority::Background, job, |ran| {
+                            failure(&ran.as_ref()?.0)
+                        })
                         .await
                     {
                         Ok(Some((applied, read, permit))) => {
@@ -643,7 +646,7 @@ impl Driver {
                         }
                     };
                     lanes
-                        .run_as("sync", &slug, Priority::Background, job)
+                        .run_as("sync", &slug, Priority::Background, job, failure)
                         .await
                         .map_or(BgOutcome::Crashed, BgOutcome::Sync)
                 }
@@ -664,7 +667,7 @@ impl Driver {
                         }
                     };
                     lanes
-                        .run_as("fill", &slug, Priority::Background, job)
+                        .run_as("fill", &slug, Priority::Background, job, failure)
                         .await
                         .map_or(BgOutcome::Crashed, BgOutcome::Fill)
                 }

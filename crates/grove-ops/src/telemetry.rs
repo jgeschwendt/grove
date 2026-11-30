@@ -142,16 +142,35 @@ fn build(endpoint: String) -> AnyResult<SdkTracerProvider> {
     Ok(provider)
 }
 
-/// Run `f` in a `grove-ops.<op>` span carrying `grove.slug`; just `f` when telemetry is off.
+/// Run `work` in a `grove-ops.<op>` span carrying `grove.slug`; just `work` when telemetry is off.
 ///
-/// The span times `f` only, so a lane op's queue wait is not in it.
+/// The span times `work` only, so a lane op's queue wait is not in it. `failed` reads the
+/// result: `Some(why)` marks the span an error with that message, as [`in_span`] does for an
+/// `Err`; [`failure`] reads a `Result`.
 #[inline]
-pub fn in_op<T, F: FnOnce() -> T>(op: &str, slug: &str, work: F) -> T {
+pub fn in_op<T, F: FnOnce() -> T, G: FnOnce(&T) -> Option<String>>(
+    op: &str,
+    slug: &str,
+    work: F,
+    failed: G,
+) -> T {
     in_span(op, None, || {
         set_attr("grove.slug", slug.to_owned());
-        Ok::<_, Infallible>(work())
+        let out = work();
+        // off, the current span is the invalid one and the status is dropped
+        if let Some(why) = failed(&out) {
+            Context::current().span().set_status(Status::error(why));
+        }
+        Ok::<_, Infallible>(out)
     })
     .unwrap_or_else(|never| match never {})
+}
+
+/// The message of a `Result`'s error: [`in_op`]'s `failed` for an op that returns one.
+#[inline]
+#[must_use]
+pub fn failure<T, E: Display>(result: &Result<T, E>) -> Option<String> {
+    result.as_ref().err().map(ToString::to_string)
 }
 
 /// Run `op_fn` inside a `grove-ops.<op>` span parented to `traceparent` (when present).
@@ -236,7 +255,7 @@ mod tests {
 
     use opentelemetry::propagation::Extractor as _;
 
-    use super::{Traceparent, in_op, in_span, init, init_with, redact_url, set_attr};
+    use super::{Traceparent, failure, in_op, in_span, init, init_with, redact_url, set_attr};
 
     fn env<'pairs>(
         pairs: &'pairs [(&'pairs str, &'pairs str)],
@@ -308,7 +327,11 @@ mod tests {
         };
         assert_eq!(in_span("clone", Some(parent), clone), Ok(()));
         assert_eq!(in_span("fetch", None, || Err::<(), _>("boom")), Err("boom"));
-        assert_eq!(in_op("sync", "o/s", || 5), 5);
+        assert_eq!(in_op("sync", "o/s", || Ok::<_, String>(5), failure), Ok(5));
+        assert_eq!(
+            in_op("pull", "o/p", || Err::<(), _>("nope"), failure),
+            Err("nope")
+        );
         // dropping the handle flushes the batch
         drop(telemetry);
 
@@ -338,6 +361,8 @@ mod tests {
             "\"stringValue\":\"o/s\"",
             "\"stringValue\":\"grove\"",
             "\"message\":\"boom\"",
+            "\"message\":\"nope\"",
+            "\"grove-ops.pull\"",
             "4bf92f3577b34da6a3ce929d0e0e4736",
             "00f067aa0ba902b7",
         ] {

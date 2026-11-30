@@ -35,6 +35,7 @@ use grove_ops::env::ShareOutcome;
 use grove_ops::layout;
 use grove_ops::pool::PoolStatus;
 use grove_ops::roots::{self, Removal};
+use grove_ops::telemetry::failure;
 use grove_ops::worktrees;
 use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
@@ -225,10 +226,16 @@ pub async fn remove_root(
     // On the lane: delete-on-disk-then-undeclare must not interleave with this
     // root's in-flight reconcile, which would otherwise observe the half-deleted
     // root as declared-but-missing and re-clone what the operator just removed.
-    lane(&state, "remove_root", &slug, {
-        let (home, slug) = (state.config.home.clone(), slug.clone());
-        move || roots::remove(&home, &slug, removal)
-    })
+    lane(
+        &state,
+        "remove_root",
+        &slug,
+        {
+            let (home, slug) = (state.config.home.clone(), slug.clone());
+            move || roots::remove(&home, &slug, removal)
+        },
+        failure,
+    )
     .await?
     .map_err(remove_failed)?;
     // The nudge v1 sent the watcher: a removed root's engine is torn down by the
@@ -255,16 +262,22 @@ pub async fn remove_worktree(
     // and one `git status` per tree against the same repository the engine may be
     // mid-reconcile in. The check and the remove are one job, so nothing queued on
     // the lane runs between them.
-    lane(&state, "remove_worktree", &slug, {
-        let (home, slug, name) = (state.config.home.clone(), slug.clone(), name.clone());
-        move || {
-            worktrees::list(&home, &slug)?
-                .iter()
-                .any(|tree| tree.name == name && tree.declared)
-                .then(|| worktrees::remove(&home, &slug, &name))
-                .transpose()
-        }
-    })
+    lane(
+        &state,
+        "remove_worktree",
+        &slug,
+        {
+            let (home, slug, name) = (state.config.home.clone(), slug.clone(), name.clone());
+            move || {
+                worktrees::list(&home, &slug)?
+                    .iter()
+                    .any(|tree| tree.name == name && tree.declared)
+                    .then(|| worktrees::remove(&home, &slug, &name))
+                    .transpose()
+            }
+        },
+        failure,
+    )
     .await?
     .map_err(remove_failed)?
     .ok_or_else(|| {
@@ -469,25 +482,31 @@ async fn root_pass(
     fix: bool,
 ) -> Result<RootPass, String> {
     let home = state.config.home.clone();
-    let job = state.lanes.run_as("doctor", &slug, Priority::Foreground, {
-        let slug = slug.clone();
-        move || {
-            // Observed here rather than read out of the report, because a *successful*
-            // migration contributes nothing to it: `doctor::run` reports one row per
-            // root it could not migrate and stays silent on the ones it did. Both
-            // reads sit inside this job, so they bracket the migration on the same
-            // lane the migration ran on and no other writer can move the root between
-            // them.
-            let was_legacy = layout::legacy(&home, &slug).is_some();
-            let (report, pools) = ops_doctor::run(&home, Some(&slug), dry_run, fix)?;
-            Ok::<_, OpsError>(RootPass {
-                checks: ops_doctor::root_checks(&home, &slug),
-                migrated: was_legacy && layout::legacy(&home, &slug).is_none(),
-                pools,
-                report,
-            })
-        }
-    });
+    let job = state.lanes.run_as(
+        "doctor",
+        &slug,
+        Priority::Foreground,
+        {
+            let slug = slug.clone();
+            move || {
+                // Observed here rather than read out of the report, because a *successful*
+                // migration contributes nothing to it: `doctor::run` reports one row per
+                // root it could not migrate and stays silent on the ones it did. Both
+                // reads sit inside this job, so they bracket the migration on the same
+                // lane the migration ran on and no other writer can move the root between
+                // them.
+                let was_legacy = layout::legacy(&home, &slug).is_some();
+                let (report, pools) = ops_doctor::run(&home, Some(&slug), dry_run, fix)?;
+                Ok::<_, OpsError>(RootPass {
+                    checks: ops_doctor::root_checks(&home, &slug),
+                    migrated: was_legacy && layout::legacy(&home, &slug).is_none(),
+                    pools,
+                    report,
+                })
+            }
+        },
+        failure,
+    );
 
     let deadline = state.clock.deadline(DOCTOR_BUDGET);
     match wait::within(deadline, &*state.clock, job).await {
@@ -562,10 +581,11 @@ async fn lane<T: Send + 'static>(
     op: &'static str,
     slug: &str,
     call: impl FnOnce() -> T + Send + 'static,
+    failed: impl FnOnce(&T) -> Option<String> + Send + 'static,
 ) -> Result<T, Response> {
     state
         .lanes
-        .run_as(op, slug, Priority::Foreground, call)
+        .run_as(op, slug, Priority::Foreground, call, failed)
         .await
         .map_err(|error| match error {
             // v1's `ops_busy`: the root's queue is at its bound, which means it is

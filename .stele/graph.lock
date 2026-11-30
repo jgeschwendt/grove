@@ -78,7 +78,7 @@
     },
     "push-only": {
       "file": "crates/grove-daemon/src/engine/mod.rs",
-      "line": 677,
+      "line": 680,
       "node": "crates/grove-daemon"
     },
     "reachability-tri-state": {
@@ -200,7 +200,7 @@
           "enforced_by": "crates/grove-daemon/tests/engine.rs",
           "id": "push-only",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/engine/mod.rs:677",
+          "resolved": "crates/grove-daemon/src/engine/mod.rs:680",
           "text": "push-based convergence, no timers — an engine picks its next background op on an event, and a failure waits for the next event rather than a retry clock (the sanctioned exception carries its own invariant: crates/grove/cli-health-poll)",
           "verified": {
             "digest": "fda13e05de61a38d5a03d4a7e11abe9639b2144334678f1b4f9538a6ecd7055a",
@@ -587,7 +587,7 @@
           "enforced_by": "crates/grove-daemon/tests/http_contract.rs",
           "id": "sync",
           "kind": "invariant",
-          "resolved": "crates/grove-daemon/src/routes.rs:179",
+          "resolved": "crates/grove-daemon/src/routes.rs:180",
           "text": "POST /api/roots/sync is ACCEPT-ONLY and takes no lane of its own: it answers {sync: accepted} once the root's engine has recorded the request, so a burst coalesces through the engine's single background slot, and completion is observed on root_sync_changed / the snapshot's syncing+sync_note rather than returned. Declaredness is read off the manifest first (404), and a declared root no engine is driving is 503 — acknowledging there would be a request nothing recorded and a root_sync_changed no client ever sees",
           "verified": {
             "digest": "1f765f589f48fabb17678eea4c8972b5a9d6855649fd74b9b39d48c060d917b5",
