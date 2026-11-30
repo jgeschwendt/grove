@@ -90,6 +90,34 @@ fn swap_error(error: &str) -> CliError {
     CliError::Api(error.trim_start_matches("grove: ").to_owned())
 }
 
+/// `text` as plist XML character data.
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The server agent's telemetry keys: the opt-in and the collector the shell running `setup`
+/// names, each written only when set and non-empty, so the plist carries no default
+/// destination and a bare `setup` turns telemetry off again. Sorted, as the plist's keys are.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the unit test injects the environment through it"
+    )
+)]
+fn forwarded(get: impl Fn(&str) -> Option<String>) -> String {
+    ["GROVE_OTLP_TRACES_ENDPOINT", "GROVE_TELEMETRY"]
+        .iter()
+        .filter_map(|key| {
+            get(key)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("    <key>{key}</key><string>{}</string>\n", xml(&value)))
+        })
+        .collect()
+}
+
 /// `setup [--remove]`: `hotswap::ensure` brings grove into hotswap's layout — a mise install
 /// moved in, else the latest release fetched when none is active — links `~/.local/bin/grove`
 /// and tends the upgrade agent, which is hotswap's alone; setup then writes and bootstraps the
@@ -150,10 +178,8 @@ pub fn setup(remove: bool) -> Result<(), CliError> {
     }
     // ※ upgrade-agent-kept
     let text = {
-        let esc = |value: &Path| {
-            let escaped = value.display().to_string().replace('&', "&amp;");
-            escaped.replace('<', "&lt;").replace('>', "&gt;")
-        };
+        let esc = |value: &Path| xml(&value.display().to_string());
+        let telemetry = forwarded(|key| env::var(key).ok());
         let shims = home.join(".local/share/mise/shims");
         let shims = if shims.is_dir() {
             format!("{}:", esc(&shims))
@@ -170,7 +196,7 @@ pub fn setup(remove: bool) -> Result<(), CliError> {
   <key>EnvironmentVariables</key>
   <dict>
     <key>GROVE_HOME</key><string>{grove}</string>
-    <key>HOME</key><string>{home}</string>
+{telemetry}    <key>HOME</key><string>{home}</string>
     <key>LANG</key><string>en_US.UTF-8</string>
     <key>PATH</key><string>{home}/.local/bin:{shims}/usr/local/bin:/usr/bin:/bin</string>
   </dict>
@@ -239,4 +265,27 @@ pub fn upgrade(flags: &[(&str, bool)]) -> Result<(), CliError> {
         &manifest(),
         &args.collect::<Vec<_>>(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forwarded;
+
+    #[test]
+    fn telemetry_is_forwarded_only_when_the_shell_names_it() {
+        let none = |_: &str| None;
+        assert_eq!(forwarded(none), "");
+        assert_eq!(forwarded(|_| Some(String::new())), "");
+        assert_eq!(
+            forwarded(|key| Some(
+                if key.ends_with("ENDPOINT") {
+                    "http://h/a?b&c"
+                } else {
+                    "1"
+                }
+                .to_owned()
+            )),
+            "    <key>GROVE_OTLP_TRACES_ENDPOINT</key><string>http://h/a?b&amp;c</string>\n    <key>GROVE_TELEMETRY</key><string>1</string>\n"
+        );
+    }
 }

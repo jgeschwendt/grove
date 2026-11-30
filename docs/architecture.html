@@ -354,13 +354,18 @@ a fake-clock <code class="code">advance()</code> end a 60 s budget inside a test
 <div class="stack">
 <p class="docs-note"><code class="code">grove_ops::telemetry</code> carries an OpenTelemetry span exporter behind <code class="code">GROVE_TELEMETRY</code>,
 with a redacting URL helper and the span attribute discipline (<code class="code">grove.op</code>, <code class="code">grove.outcome</code>,
-<code class="code">grove.slug</code>, redacted <code class="code">grove.url</code>). The transport is a simple (synchronous) span exporter
-over blocking HTTP, and it has no default destination: with <code class="code">GROVE_TELEMETRY</code> on but
+<code class="code">grove.slug</code>, redacted <code class="code">grove.url</code>). It has no default destination: with <code class="code">GROVE_TELEMETRY</code> on but
 <code class="code">GROVE_OTLP_TRACES_ENDPOINT</code> unset, <code class="code">init</code> hands back the same no-op handle it hands back
 when telemetry is off.</p>
-<p class="docs-note" id="telemetry-unwired"><strong>No binary calls <code class="code">telemetry::init</code></strong>, so the
-daemon's observability is the <code class="code">tracing</code> subscriber (<code class="code">serve.log</code>, stderr and the log ring) above
-(<a class="link" href="index.html#next">next</a>: wire it into <code class="code">grove serve</code>).</p>
+<p class="docs-note" id="telemetry-wired"><code class="code">grove serve</code> calls <code class="code">telemetry::init</code> after its
+subscriber and holds the handle until the runtime has drained, so the last batch is flushed. The exporter is a batch
+processor posting OTLP/HTTP with a JSON body from its own thread, never from an op or a runtime thread, with an
+<code class="code">Origin</code> of the endpoint's own origin (floodgate refuses a write without one), under the service name
+<code class="code">grove</code>. The lane runs each named op through <code class="code">telemetry::in_op</code>, a
+<code class="code">grove-ops.&lt;op&gt;</code> span with <code class="code">grove.slug</code> timing the op alone, not its wait in the lane:
+<code class="code">reconcile</code>, <code class="code">sync</code> and <code class="code">fill</code> (the engine's background ops) and
+<code class="code">remove_root</code>, <code class="code">remove_worktree</code> and <code class="code">doctor</code> (the foreground ones). Snapshot reads emit none, and a
+span's status is not set from an op's result.</p>
 </div>
 </section>
 

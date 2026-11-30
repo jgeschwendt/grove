@@ -417,9 +417,9 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <li><strong>Share plan/apply, stage 4</strong> (thread 0109c212): the two seeding rules, waiting
       on the owner (b7981283) — how a directory source seeds, and whether an ex-trunk's seeded source
       becomes a link.</li>
-    <li><strong>Wire telemetry into <code class="code">grove serve</code></strong> (approved A, thread 2f4f0398):
-      opt-in through <code class="code">GROVE_TELEMETRY</code>, with a batch exporter and a
-      <code class="code">tracing-opentelemetry</code> layer.</li>
+    <li><strong>Telemetry beyond the lane's ops</strong>: a span's status is not set from an op's
+      result, and the daemon's own <code class="code">tracing</code> spans are not exported (a
+      <code class="code">tracing-opentelemetry</code> layer would).</li>
   </ol>
 </section>
 

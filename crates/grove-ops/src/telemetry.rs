@@ -5,18 +5,20 @@
 //! identity to a host nobody named. When on, an op runs in a span optionally parented
 //! to a W3C `traceparent` its caller supplies.
 //!
-//! The transport is the blocking one (simple span exporter + reqwest-blocking) this
-//! crate needed when it was a synchronous process of its own. [`redact_url`] and the
-//! attribute discipline are transport-independent and stand as written.
+//! The transport is OTLP/HTTP with a JSON body, the shape floodgate's `POST /api/span`
+//! takes, through a batch span processor: finished spans queue and a thread of the
+//! processor's own posts them every few seconds over reqwest-blocking, so an export
+//! never sits on an op or a runtime thread. An `Origin` of the endpoint's own
+//! `scheme://authority` rides every post, because a loopback collector that refuses a
+//! write without one (floodgate does) would otherwise answer 403. [`redact_url`] and
+//! the attribute discipline are transport-independent.
 //!
-//! **Nothing calls [`init`] today.** No binary in this workspace wires this module
-//! up, so it exports no spans as shipped; the daemon's observability is the `tracing`
-//! subscriber `grove serve` installs (stderr plus the log ring `GET /api/events`
-//! streams). Wiring it up means calling [`init`] and holding the [`Telemetry`] handle
-//! for the process's life — and, in the daemon, replacing the blocking exporter with
-//! a batch one so an export cannot sit on a runtime thread. See
+//! `grove serve` calls [`init`] after its subscriber and holds the [`Telemetry`]
+//! handle until the runtime has drained; dropping it flushes what is queued. The
+//! daemon's lane runs each named op through [`in_op`]. See
 //! `docs/architecture.html#telemetry`.
 
+use std::convert::Infallible;
 use std::env::var;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +30,7 @@ use opentelemetry::{
     propagation::{Extractor, TextMapPropagator as _},
     trace::{SpanKind, Status, TraceContextExt as _, Tracer as _},
 };
-use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _};
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _, WithHttpConfig as _};
 use opentelemetry_sdk::{Resource, propagation::TraceContextPropagator, trace::SdkTracerProvider};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -113,22 +115,43 @@ fn init_with(env: impl Fn(&str) -> Option<String>) -> Telemetry {
     reason = "the lazy step `init_with` maps over the configured endpoint"
 )]
 fn build(endpoint: String) -> AnyResult<SdkTracerProvider> {
+    // a loopback collector may refuse a write that carries no Origin (floodgate does)
+    let origin = endpoint.split_once("://").map(|(scheme, after)| {
+        format!("{scheme}://{}", after.split('/').next().unwrap_or_default())
+    });
     let exporter = SpanExporter::builder()
         .with_http()
-        .with_protocol(Protocol::HttpBinary)
+        .with_protocol(Protocol::HttpJson)
         .with_endpoint(endpoint)
-        // bound the blocking export so a slow/hung OTLP endpoint can't stall an op
+        .with_headers(
+            origin
+                .map(|origin| ("Origin".to_owned(), origin))
+                .into_iter()
+                .collect(),
+        )
+        // bound each post so a slow/hung OTLP endpoint can't pin the batch thread
         .with_timeout(Duration::from_secs(5))
         .build()?;
 
     let provider = SdkTracerProvider::builder()
-        // 0.32: builder takes the exporter directly (no Box, no public
-        // SimpleSpanProcessor::new); with_simple_exporter wraps it synchronously
-        .with_simple_exporter(exporter)
-        .with_resource(Resource::builder().with_service_name("grove-ops").build())
+        // the batch processor posts from its own thread, never from an op or the runtime
+        .with_batch_exporter(exporter)
+        .with_resource(Resource::builder().with_service_name("grove").build())
         .build();
 
     Ok(provider)
+}
+
+/// Run `f` in a `grove-ops.<op>` span carrying `grove.slug`; just `f` when telemetry is off.
+///
+/// The span times `f` only, so a lane op's queue wait is not in it.
+#[inline]
+pub fn in_op<T, F: FnOnce() -> T>(op: &str, slug: &str, work: F) -> T {
+    in_span(op, None, || {
+        set_attr("grove.slug", slug.to_owned());
+        Ok::<_, Infallible>(work())
+    })
+    .unwrap_or_else(|never| match never {})
 }
 
 /// Run `op_fn` inside a `grove-ops.<op>` span parented to `traceparent` (when present).
@@ -213,7 +236,7 @@ mod tests {
 
     use opentelemetry::propagation::Extractor as _;
 
-    use super::{Traceparent, in_span, init, init_with, redact_url, set_attr};
+    use super::{Traceparent, in_op, in_span, init, init_with, redact_url, set_attr};
 
     fn env<'pairs>(
         pairs: &'pairs [(&'pairs str, &'pairs str)],
@@ -251,9 +274,11 @@ mod tests {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
                 let mut len = 0;
+                let mut head = String::new();
                 loop {
                     let mut line = String::new();
                     let _read = reader.read_line(&mut line).unwrap();
+                    head.push_str(&line.to_ascii_lowercase());
                     if let Some((_, value)) =
                         line.to_ascii_lowercase().split_once("content-length:")
                     {
@@ -265,14 +290,14 @@ mod tests {
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
-                tx.send(body).unwrap();
+                tx.send((head, body)).unwrap();
                 reader
                     .get_mut()
                     .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
                     .unwrap();
             }
         });
-        let _telemetry = init_with(env(&[
+        let telemetry = init_with(env(&[
             ("GROVE_TELEMETRY", "true"),
             ("GROVE_OTLP_TRACES_ENDPOINT", endpoint.as_str()),
         ]));
@@ -283,20 +308,40 @@ mod tests {
         };
         assert_eq!(in_span("clone", Some(parent), clone), Ok(()));
         assert_eq!(in_span("fetch", None, || Err::<(), _>("boom")), Err("boom"));
+        assert_eq!(in_op("sync", "o/s", || 5), 5);
+        // dropping the handle flushes the batch
+        drop(telemetry);
 
-        let sent: Vec<u8> = rx.try_iter().flatten().collect();
-        let has = |needle: &[u8]| sent.windows(needle.len()).any(|window| window == needle);
-        // protobuf: key+value of the attribute, message+ERROR code of the status, and
-        // the parent's trace id and span id
+        let posts: Vec<(String, Vec<u8>)> = rx.try_iter().collect();
+        let head = &posts[0].0;
+        assert!(head.contains("post /v1/traces"), "{head}");
+        assert!(head.contains(&format!(
+            "origin: {}",
+            endpoint.trim_end_matches("/v1/traces")
+        )));
+        assert!(head.contains("application/json"), "{head}");
+        let sent = posts
+            .iter()
+            .flat_map(|post| post.1.clone())
+            .collect::<Vec<u8>>();
+        // the body is pretty-printed; none of the needles holds a space
+        let text: String = String::from_utf8(sent)
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        // JSON: names, the attribute, the status message and the parent's ids
         for needle in [
-            &b"grove-ops.clone"[..],
-            b"grove-ops.fetch",
-            b"\x0a\x0agrove.slug\x12\x05\x0a\x03o/r",
-            b"\x12\x04boom\x18\x02",
-            &[0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6],
-            &[0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7],
+            "\"grove-ops.clone\"",
+            "\"grove-ops.fetch\"",
+            "\"grove-ops.sync\"",
+            "\"stringValue\":\"o/r\"",
+            "\"stringValue\":\"o/s\"",
+            "\"stringValue\":\"grove\"",
+            "\"message\":\"boom\"",
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "00f067aa0ba902b7",
         ] {
-            assert!(has(needle), "{} missing", String::from_utf8_lossy(needle));
+            assert!(text.contains(needle), "{needle} missing from {text}");
         }
         assert_eq!(Traceparent(parent).keys(), ["traceparent"]);
     }

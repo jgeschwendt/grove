@@ -34,6 +34,7 @@ use grove_daemon::logs::DEFAULT_LEVEL;
 use grove_daemon::{Config, Daemon, LogRing};
 use grove_ops::clock::{Clock as _, SystemClock};
 use grove_ops::git;
+use grove_ops::telemetry;
 use rustix::fs::{FileType, fstat};
 use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
@@ -407,6 +408,9 @@ fn serve() -> Result<(), CliError> {
         .map_or(DEFAULT_LEVEL, |loaded| loaded.log_level);
     let logs = Arc::new(LogRing::new(Arc::new(SystemClock), level));
     init_logging(&grove_home(), &logs)?;
+    // opt-in through GROVE_TELEMETRY and GROVE_OTLP_TRACES_ENDPOINT; held until the runtime
+    // has drained so the batch's last spans are flushed on drop
+    let exporter = telemetry::init();
     tracing::info!(
         version = VERSION,
         pid = process::id(),
@@ -464,6 +468,7 @@ fn serve() -> Result<(), CliError> {
             "left blocking work running at exit"
         );
     }
+    drop(exporter);
     match outcome.as_ref() {
         Ok(reason) => tracing::info!(%reason, "grove server stopped"),
         Err(reason) => tracing::error!(%reason, "grove server stopped"),

@@ -38,6 +38,8 @@ fn launch(bin: &Path, home: &str, bind: &str, args: &[&str]) -> (Option<i32>, St
         .args(args)
         // not env_clear: llvm-cov's profile path must reach the binary
         .env_remove("GROVE_HOME")
+        .env_remove("GROVE_OTLP_TRACES_ENDPOINT")
+        .env_remove("GROVE_TELEMETRY")
         .env_remove("MISE_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XPC_SERVICE_NAME")

@@ -40,7 +40,7 @@ edges:
 - ※ cli-health-poll → src/server.rs:135
 - ※ reachability-tri-state → src/api.rs:309
 - ※ single-realizer → src/commands.rs:61
-- ※ stop-signals-drain → src/lib.rs:390
-- ※ upgrade-agent-kept → src/setup.rs:151
+- ※ stop-signals-drain → src/lib.rs:391
+- ※ upgrade-agent-kept → src/setup.rs:179
 
 <!-- @end -->
