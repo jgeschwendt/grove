@@ -68,6 +68,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use grove_ops::clock::Clock;
+use grove_ops::telemetry::in_op;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 
@@ -318,6 +319,25 @@ impl Lanes {
         rx.await.or(Err(LaneError::Lost))
     }
 
+    /// [`Lanes::run`] with `op` in a `grove-ops.<name>` span for `slug`, the span timing the
+    /// op alone and not its wait in the lane; the span exists only when telemetry is on.
+    #[inline]
+    pub async fn run_as<T, F>(
+        &self,
+        name: &'static str,
+        slug: &str,
+        priority: Priority,
+        op: F,
+    ) -> Result<T, LaneError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let owned = slug.to_owned();
+        self.run(slug, priority, move || in_op(name, &owned, op))
+            .await
+    }
+
     /// Enqueue one job, spawning the lane if this is its first use.
     ///
     /// The whole body runs under the registry lock — see the module doc: that is
@@ -525,6 +545,17 @@ mod tests {
         while lanes.inflight() < n {
             yield_now().await;
         }
+    }
+
+    /// A named op answers like an unnamed one; its span exists only under telemetry.
+    #[tokio::test]
+    async fn a_named_op_runs_on_the_lane() {
+        assert_eq!(
+            lanes()
+                .run_as("sync", "o/a", Priority::Background, || 7)
+                .await,
+            Ok(7)
+        );
     }
 
     /// A lane appears on first use and answers, one per root.

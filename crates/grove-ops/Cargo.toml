@@ -37,9 +37,9 @@ opentelemetry = "0.33"
 # so root trust now comes from the host CA store (present in the deploy image).
 opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-rustls"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
-  "trace",
-  "http-proto",
+  "http-json",
   "reqwest-blocking-client",
+  "trace",
 ] }
 opentelemetry_sdk = "0.33"
 rustix = { version = "1", features = ["fs", "process"] }

@@ -620,7 +620,10 @@ impl Driver {
                             ))
                         }
                     };
-                    match lanes.run(&slug, Priority::Background, job).await {
+                    match lanes
+                        .run_as("reconcile", &slug, Priority::Background, job)
+                        .await
+                    {
                         Ok(Some((applied, read, permit))) => {
                             return finish(&tx, kind, BgOutcome::Reconcile(applied, read), permit);
                         }
@@ -640,7 +643,7 @@ impl Driver {
                         }
                     };
                     lanes
-                        .run(&slug, Priority::Background, job)
+                        .run_as("sync", &slug, Priority::Background, job)
                         .await
                         .map_or(BgOutcome::Crashed, BgOutcome::Sync)
                 }
@@ -661,7 +664,7 @@ impl Driver {
                         }
                     };
                     lanes
-                        .run(&slug, Priority::Background, job)
+                        .run_as("fill", &slug, Priority::Background, job)
                         .await
                         .map_or(BgOutcome::Crashed, BgOutcome::Fill)
                 }

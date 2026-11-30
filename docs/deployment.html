@@ -148,8 +148,8 @@ not a precondition.</p>
 <tr><td><code class="code">GROVE_CLONE_LIMIT</code></td><td>4</td><td>how many roots may hold a clone at once</td></tr>
 <tr><td><code class="code">GROVE_CLONE_TIMEOUT_SECS</code></td><td>3600</td><td>clone budget; <code class="code">0</code> disables</td></tr>
 <tr><td><code class="code">GROVE_FETCH_TIMEOUT_SECS</code></td><td>600</td><td>fetch budget; <code class="code">0</code> disables</td></tr>
-<tr><td><code class="code">GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the OTLP/HTTP collector the span exporter posts to. Required: there is no default destination, so <code class="code">GROVE_TELEMETRY</code> without it stays a no-op</td></tr>
-<tr><td><code class="code">GROVE_TELEMETRY</code></td><td>off</td><td>opts <code class="code">grove-ops</code>' OpenTelemetry span exporter in; no binary initializes it yet (<a class="link" href="architecture.html#telemetry"><code class="code">architecture.html</code> § Telemetry</a>)</td></tr>
+<tr><td><code class="code">GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the full URL of the OTLP/HTTP collector, JSON body, the span exporter posts to (floodgate: <code class="code">http://127.0.0.1:1709/api/span</code>). Required: there is no default destination, so <code class="code">GROVE_TELEMETRY</code> without it stays a no-op. <code class="code">grove setup</code> writes both variables into the server agent's plist when its own shell sets them, and a bare <code class="code">grove setup</code> removes them</td></tr>
+<tr><td><code class="code">GROVE_TELEMETRY</code></td><td>off</td><td>opts <code class="code">grove serve</code>'s OpenTelemetry span exporter in (<a class="link" href="architecture.html#telemetry"><code class="code">architecture.html</code> § Telemetry</a>)</td></tr>
 </tbody>
 </table>
 </div>

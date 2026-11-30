@@ -225,7 +225,7 @@ pub async fn remove_root(
     // On the lane: delete-on-disk-then-undeclare must not interleave with this
     // root's in-flight reconcile, which would otherwise observe the half-deleted
     // root as declared-but-missing and re-clone what the operator just removed.
-    lane(&state, &slug, {
+    lane(&state, "remove_root", &slug, {
         let (home, slug) = (state.config.home.clone(), slug.clone());
         move || roots::remove(&home, &slug, removal)
     })
@@ -255,7 +255,7 @@ pub async fn remove_worktree(
     // and one `git status` per tree against the same repository the engine may be
     // mid-reconcile in. The check and the remove are one job, so nothing queued on
     // the lane runs between them.
-    lane(&state, &slug, {
+    lane(&state, "remove_worktree", &slug, {
         let (home, slug, name) = (state.config.home.clone(), slug.clone(), name.clone());
         move || {
             worktrees::list(&home, &slug)?
@@ -469,7 +469,7 @@ async fn root_pass(
     fix: bool,
 ) -> Result<RootPass, String> {
     let home = state.config.home.clone();
-    let job = state.lanes.run(&slug, Priority::Foreground, {
+    let job = state.lanes.run_as("doctor", &slug, Priority::Foreground, {
         let slug = slug.clone();
         move || {
             // Observed here rather than read out of the report, because a *successful*
@@ -559,12 +559,13 @@ fn task_failed(error: impl Display) -> Response {
 /// a remove issued mid-clone waits out that clone.
 async fn lane<T: Send + 'static>(
     state: &AppState,
+    op: &'static str,
     slug: &str,
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
     state
         .lanes
-        .run(slug, Priority::Foreground, call)
+        .run_as(op, slug, Priority::Foreground, call)
         .await
         .map_err(|error| match error {
             // v1's `ops_busy`: the root's queue is at its bound, which means it is
