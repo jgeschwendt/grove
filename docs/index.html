@@ -91,6 +91,7 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
     <a class="pill" href="#plan">next</a>
     <a class="pill" href="#findings">open findings</a>
     <a class="pill" href="#shifts">unattended shifts</a>
+    <a class="pill" href="#gate-spans">gate spans</a>
     <a class="pill" href="#reference">reference</a>
     <a class="pill" href="api.html">api</a>
     <a class="pill" href="architecture.html">architecture</a>
@@ -470,6 +471,23 @@ grove setup --remove  # ~/.grove stays</code></pre>
       (<code class="code">cargo llvm-cov nextest --workspace --summary-only</code>, loopback allowed
       there): 98.55 % lines at the s-20261022T0630Z landing.</li>
   </ul>
+</section>
+
+<section class="docs-section" id="gate-spans" data-component="gate-spans">
+  <header>
+    <h2 class="h2">Gate spans</h2>
+    <p class="docs-note">Every run of <code class="code">mise run check</code> is one OpenTelemetry trace through
+      <code class="code">floodgate span</code>: a <code class="code">check</code> span with its two parallel steps,
+      <code class="code">fmt</code> and <code class="code">clippy</code>, nested under it, so floodgate's page shows
+      which step costs the time and CPU.</p>
+  </header>
+  <p class="docs-note"><code class="code">check</code> only wraps <code class="code">check:steps</code> in its root span; the
+    steps live there. A step is wrapped in <code class="code">mise run span -- &lt;name&gt; [--attr k=v]… -- &lt;cmd…&gt;</code>
+    (<code class="code">.mise/tasks/span</code>): it execs <code class="code">floodgate span</code> when
+    <code class="code">floodgate</code> is on PATH, else the command after the second <code class="code">--</code>, so
+    a machine without floodgate, CI included, gates as before. To add a step, put it in the
+    <code class="code">check:steps</code> task's script wrapped the same way; a step left bare is time no span
+    explains. <code class="code">cover</code> and <code class="code">test</code> are separate tasks, not spanned.</p>
 </section>
 
 <section class="docs-section" id="reference" data-component="reference">

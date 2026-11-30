@@ -18,3 +18,7 @@
 [freshness]
 churn_threshold = 3   # claims proving themselves (no enforced_by)
 enforced_leash = 10   # claims a separate test target also guards
+
+[exhaustiveness]
+# `.mise` holds the floodgate span shim, task code no node routes to.
+exclude = [".mise"]
