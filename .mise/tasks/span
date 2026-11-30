@@ -1,0 +1,7 @@
+#!/bin/sh
+#MISE description="Run a command as a floodgate span (mise run span -- <name> [--attr k=v]... -- <cmd…>); plain when floodgate is not installed"
+#MISE dir="{{cwd}}"
+if command -v floodgate >/dev/null 2>&1; then exec floodgate span "$@"; fi
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"

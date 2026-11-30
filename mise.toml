@@ -39,12 +39,18 @@ hk install --mise --legacy --force || exit 1
 cargo build --workspace --all-targets
 """
 
+# one trace per run: `check` is the root floodgate span, `check:steps` its children, each
+# step a span (.mise/tasks/span); plain when floodgate is not installed
 [tasks.check]
 description = "Pre-PR gate: format + lint (parallel)"
+run = "mise run span -- check -- mise run check:steps"
+
+[tasks."check:steps"]
+description = "The steps of check, each a floodgate span"
 run = """
 fail=0
-cargo fmt --all -- --check &                             p_fmt=$!
-cargo clippy --workspace --all-targets -- -D warnings &  p_clippy=$!
+mise run span -- fmt -- cargo fmt --all -- --check &                             p_fmt=$!
+mise run span -- clippy -- cargo clippy --workspace --all-targets -- -D warnings &  p_clippy=$!
 for pid in $p_fmt $p_clippy; do wait "$pid" || fail=1; done
 exit $fail
 """
