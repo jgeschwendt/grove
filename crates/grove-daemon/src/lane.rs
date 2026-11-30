@@ -320,21 +320,24 @@ impl Lanes {
     }
 
     /// [`Lanes::run`] with `op` in a `grove-ops.<name>` span for `slug`, the span timing the
-    /// op alone and not its wait in the lane; the span exists only when telemetry is on.
+    /// op alone and not its wait in the lane and marked an error when `failed` reads the
+    /// result as one; the span exists only when telemetry is on.
     #[inline]
-    pub async fn run_as<T, F>(
+    pub async fn run_as<T, F, G>(
         &self,
         name: &'static str,
         slug: &str,
         priority: Priority,
         op: F,
+        failed: G,
     ) -> Result<T, LaneError>
     where
         F: FnOnce() -> T + Send + 'static,
+        G: FnOnce(&T) -> Option<String> + Send + 'static,
         T: Send + 'static,
     {
         let owned = slug.to_owned();
-        self.run(slug, priority, move || in_op(name, &owned, op))
+        self.run(slug, priority, move || in_op(name, &owned, op, failed))
             .await
     }
 
@@ -552,7 +555,7 @@ mod tests {
     async fn a_named_op_runs_on_the_lane() {
         assert_eq!(
             lanes()
-                .run_as("sync", "o/a", Priority::Background, || 7)
+                .run_as("sync", "o/a", Priority::Background, || 7, |_| None)
                 .await,
             Ok(7)
         );
