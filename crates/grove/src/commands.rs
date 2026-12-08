@@ -606,7 +606,7 @@ pub fn sync(home: &Path, api: &ApiClient, slug: &str) -> Result<(), CliError> {
 /// **It is ungated, not safe.** Every other realizing command asks `GET /api/health`
 /// who owns realization; this one does not, so with a daemon up it runs
 /// `roots::reconcile_one` off any lane while that root's engine may be inside the same
-/// call. `grove-ops` holds no per-root mutex (`lm:lane-is-callers`), so the two race
+/// call. `grove-ops` holds no per-root mutex (hazard `lane-is-callers`), so the two race
 /// git's index and worktree locks. Carried as a hazard on this crate rather than
 /// papered over: on a box with a daemon, the gated path to the same convergence is
 /// `grove clone add` / `POST /api/roots/reconcile`.

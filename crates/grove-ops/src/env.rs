@@ -578,7 +578,7 @@ fn source_op(pass: Pass<'_>, at: Option<&(OwnedFd, OsString)>, rel: &Path) -> Re
                 seed: seed(pass, rel)?,
             }
         }
-        // A real file or pre-made dir IS the source; leave it. And D5: a *symlink* where
+        // A real file or pre-made dir IS the source; leave it. And a *symlink* where
         // the source belongs is the user's own choice of source — respected too, never
         // unlinked/replaced. A `_.symlink` share reads *through* it (worktree →
         // `<trunk>/<p>` → the user's target); a `_.copy` share's `NOFOLLOW` source open
@@ -1426,7 +1426,7 @@ mod tests {
         );
     }
 
-    /// D5: a symlink placed at the `<trunk>/<p>` *source* is the user's own choice of
+    /// A symlink placed at the `<trunk>/<p>` *source* is the user's own choice of
     /// source — respected, never unlinked/replaced. A `_.symlink` share reads through
     /// it to the user's file.
     #[test]

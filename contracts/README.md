@@ -26,9 +26,8 @@ The types are the single source of truth. The flow, and where drift surfaces:
    rename → `cargo test -p grove-api` fails. Re-bless:
    `BLESS_WIRE=1 cargo test -p grove-api`, which rewrites this file byte-for-byte in
    the form checked in.
-2. **the consuming end** — nothing reads this fixture today. The dashboard decodes the
-   wire by hand (`root["status"] || "unknown"`), so a re-blessed rename reaches it as a
-   blank badge at runtime, not a broken build.
+2. **the consuming end** — nothing in this repo reads this fixture. A consumer that
+   decodes the wire by hand meets a re-blessed rename at runtime, not as a broken build.
 
 So the guard is one-sided, and knowing which side matters: a rename cannot happen *here*
 by accident — the snapshot test fails until someone re-blesses it — but nothing downstream
