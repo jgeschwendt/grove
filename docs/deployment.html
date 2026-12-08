@@ -40,7 +40,6 @@
 
 <header class="stack">
   <p class="eyebrow">Deployment</p>
-  
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#posture-loopback-only-unauthenticated-guarded">posture</a>
     <a class="pill" href="#reactivation-is-a-cold-boot">reactivation is a cold boot</a>
@@ -61,8 +60,8 @@
 <h2 class="h2">Posture: loopback-only, unauthenticated, guarded</h2>
 </header>
 <div class="stack">
-<p class="docs-note">The API is <strong>unauthenticated</strong>. Four compensating controls stand in for served-mode
-auth and retire together when it lands (mechanics: <a class="link" href="api.html#guards"><code class="code">api.html</code> § Guards</a>):</p>
+<p class="docs-note">The API is <strong>unauthenticated</strong>. Four controls stand in for served-mode auth
+(mechanics: <a class="link" href="api.html#guards"><code class="code">api.html</code> § Guards</a>):</p>
 <ol class="steps">
 <li id="posture-loopback-only-unauthenticated-guarded-bind-gate"><strong>The bind gate.</strong> <code class="code">GROVE_BIND</code> accepts a <strong>literal</strong> <code class="code">ip:port</code> and only a loopback
 address. A hostname is refused rather than resolved, there is no override, and the check runs both in
@@ -70,19 +69,16 @@ address. A hostname is refused rather than resolved, there is no override, and t
 <li id="posture-loopback-only-unauthenticated-guarded-host-guard"><strong>The host guard.</strong> Every request — reads and the event stream included — must carry a
 <code class="code">Host</code> of <code class="code">localhost</code>, <code class="code">127.0.0.1</code>, <code class="code">::1</code> or the bind address, any port.</li>
 <li id="posture-loopback-only-unauthenticated-guarded-readiness-gate"><strong>The readiness gate.</strong> While draining or degraded, every <code class="code">/api</code> path but
-<code class="code">/api/health</code> and <code class="code">/api/daemon/shutdown</code> answers 503.</li>
+<code class="code">/api/health</code>, <code class="code">/api/daemon/shutdown</code> and <code class="code">/api/roots/reconcile</code> answers 503.</li>
 <li id="posture-loopback-only-unauthenticated-guarded-mutation-guard"><strong>The mutation guard.</strong> A state-changing request must carry no <code class="code">Origin</code> (every
 non-browser client) or one whose host is <code class="code">localhost</code>, <code class="code">127.0.0.1</code> or <code class="code">::1</code> — a fixed
 list, never the request's own <code class="code">Host</code>.</li>
 </ol>
 <p class="docs-note">Residual until auth: another process on a loopback port can present a loopback origin, and
-any local user who can reach the port can drive the API. Putting grove on a LAN is another
-service's job.</p>
-<p class="docs-note">The CLI's client is looser than the daemon: it accepts a hostname in
-<code class="code">GROVE_BIND</code>, because it only has to reach whatever is listening — though the host guard
-answers only <code class="code">localhost</code> among names, so any other alias is refused with 403 — and it builds its HTTP
-client with <code class="code">no_proxy</code> so an <code class="code">HTTP_PROXY</code> in the operator's environment cannot sit between
-it and a daemon on its own loopback address.</p>
+any local user who can reach the port can drive the API.</p>
+<p class="docs-note">The CLI's client accepts a hostname in <code class="code">GROVE_BIND</code>, since it only has to reach whatever
+listens, though the host guard answers no name but <code class="code">localhost</code>. It builds its HTTP client with
+<code class="code">no_proxy</code>, so an <code class="code">HTTP_PROXY</code> cannot sit between it and the daemon.</p>
 </div>
 </section>
 
@@ -91,15 +87,11 @@ it and a daemon on its own loopback address.</p>
 <h2 class="h2">Reactivation is a cold boot</h2>
 </header>
 <div class="stack">
-<p class="docs-note">The daemon may be killed at any moment and restarted with only the filesystem intact:</p>
-<ul class="claims stack" role="list">
-<li>desired state is <code class="code">manifest.toml</code>, actual state is git on disk, and there is no database;</li>
-<li>engine status, the pool count and the log ring are caches, re-derived or simply empty on
-the next boot;</li>
-<li>an abandoned clone is re-derived from disk — a bare with no trunk checkout is exactly
-the half-realized state <code class="code">reconcile_one</code> finishes;</li>
-<li><code class="code">roots::adopt</code> at boot re-declares any on-disk bare that lost its manifest entry.</li>
-</ul>
+<p class="docs-note">The daemon keeps nothing but caches
+(<a class="link" href="architecture.html#files-are-authoritative"><code class="code">architecture.html</code> § Files are authoritative</a>),
+so it may be killed at any moment and restarted with only the filesystem intact: a half-cloned
+root is a bare without a trunk checkout, which <code class="code">reconcile_one</code> finishes, and
+<code class="code">roots::adopt</code> at boot re-declares any on-disk bare that lost its manifest entry.</p>
 <p class="docs-note">A substrate may stop, snapshot, move and restart the process freely; SIGTERM, SIGINT and
 SIGHUP each drain and exit 0. The bounded drain
 (<a class="link" href="architecture.html#daemon-drain"><code class="code">architecture.html</code> § Drain</a>) lets in-flight git work land; it is
@@ -118,14 +110,13 @@ not a precondition.</p>
 <tbody>
 <tr><td>a Unix host — Linux or macOS</td><td><code class="code">grove-ops</code> uses <code class="code">openat</code>/<code class="code">renameat</code>/<code class="code">symlinkat</code> through <code class="code">rustix</code>; there is no Windows path</td></tr>
 <tr><td><code class="code">git</code> on <code class="code">PATH</code></td><td>worktree, status, prune, fetch and remote reads shell out to git (<code class="code">grove_ops::git::git_command</code>, which pins <code class="code">LC_ALL=C</code> and scrubs git's local-repo environment). The bare <em>clone</em> itself goes through <code class="code">gix</code> in-process</td></tr>
-<tr><td>a writable <code class="code">$GROVE_HOME</code> — the workspace</td><td>default <code class="code">~/.grove</code>; holds <code class="code">manifest.toml</code> and its advisory <code class="code">manifest.toml.lock</code> (manifest read-modify-write), every checkout under <code class="code">code/&lt;slug&gt;/</code>, everything grove owns for each root under <code class="code">roots/&lt;slug&gt;/</code> (the bare, the warm pool, the in-flight-clone marker), and the daemon's <code class="code">grove.lock</code>, <code class="code">grove.pid</code> and <code class="code">serve.log</code> (with one rotated <code class="code">serve.log.1</code>, and the server agent's stderr in <code class="code">serve.err</code>). No install lives here</td></tr>
+<tr><td>a writable <code class="code">$GROVE_HOME</code></td><td>the workspace: manifest, checkouts, bares, pools, daemon custody files and log (<a class="link" href="worktrees.html#on-disk-layout"><code class="code">worktrees.html</code> § On-disk layout</a>); no install lives here</td></tr>
 <tr><td>a filesystem with symlinks</td><td>shares in the workspace</td></tr>
 <tr><td>outbound HTTPS/SSH to the git remotes</td><td>clone and fetch</td></tr>
 <tr><td>loopback networking</td><td>the API</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note">No database, no message broker, no second runtime. One executable.</p>
 <p class="docs-note">Releases are built for <code class="code">aarch64-apple-darwin</code> only and installed by <code class="code">grove setup</code>
 (<a class="link" href="index.html#update">install and upgrade</a>); elsewhere, build from source.</p>
 </div>
@@ -140,7 +131,7 @@ not a precondition.</p>
 <table data-table>
 <thead><tr><th>variable</th><th>default</th><th>effect</th></tr></thead>
 <tbody>
-<tr><td><code class="code">GROVE_HOME</code></td><td><code class="code">~/.grove</code></td><td>the workspace grove realizes — <code class="code">manifest.toml</code>, <code class="code">code/</code> (checkouts), <code class="code">roots/</code> (bares, pools, clone markers), <code class="code">grove.{lock,pid}</code>, <code class="code">serve.log</code> — resolved once, in <code class="code">grove_ops::home</code>, for the CLI, the launcher and the daemon alike</td></tr>
+<tr><td><code class="code">GROVE_HOME</code></td><td><code class="code">~/.grove</code></td><td>the workspace grove realizes, resolved once in <code class="code">grove_ops::home</code> for the CLI, the launcher and the daemon alike</td></tr>
 <tr><td><code class="code">GROVE_BIND</code></td><td><code class="code">127.0.0.1:7777</code></td><td>where the daemon listens (daemon: literal loopback only)</td></tr>
 <tr><td><code class="code">GROVE_LOG</code></td><td><code class="code">info</code></td><td><code class="code">EnvFilter</code> directive for what the process writes to <code class="code">serve.log</code> and stderr (ANSI colour on stderr only, and only when it is a terminal)</td></tr>
 <tr><td><code class="code">GROVE_LOG_RING</code></td><td><code class="code">info</code></td><td>the level at which lines enter the ring <code class="code">GET /api/events</code> streams</td></tr>
@@ -148,19 +139,17 @@ not a precondition.</p>
 <tr><td><code class="code">GROVE_CLONE_LIMIT</code></td><td>4</td><td>how many roots may hold a clone at once</td></tr>
 <tr><td><code class="code">GROVE_CLONE_TIMEOUT_SECS</code></td><td>3600</td><td>clone budget; <code class="code">0</code> disables</td></tr>
 <tr><td><code class="code">GROVE_FETCH_TIMEOUT_SECS</code></td><td>600</td><td>fetch budget; <code class="code">0</code> disables</td></tr>
-<tr><td><code class="code">GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the full URL of the OTLP/HTTP collector, JSON body, the span exporter posts to (floodgate: <code class="code">http://127.0.0.1:1709/api/span</code>). Required: there is no default destination, so <code class="code">GROVE_TELEMETRY</code> without it stays a no-op. <code class="code">grove setup</code> writes both variables into the server agent's plist when its own shell sets them, and a bare <code class="code">grove setup</code> removes them</td></tr>
-<tr><td><code class="code">GROVE_TELEMETRY</code></td><td>off</td><td>opts <code class="code">grove serve</code>'s OpenTelemetry span exporter in (<a class="link" href="architecture.html#telemetry"><code class="code">architecture.html</code> § Telemetry</a>)</td></tr>
+<tr><td><code class="code">GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the full URL of the OTLP/HTTP (JSON) collector spans post to; without it <code class="code">GROVE_TELEMETRY</code> is a no-op</td></tr>
+<tr><td><code class="code">GROVE_TELEMETRY</code></td><td>off</td><td><code class="code">1</code>, <code class="code">true</code> or <code class="code">yes</code> opts <code class="code">grove serve</code>'s span exporter in (<a class="link" href="architecture.html#telemetry"><code class="code">architecture.html</code> § Telemetry</a>)</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note">An unparseable <code class="code">GROVE_BIND</code> is a loud error in both the daemon and <code class="code">ServerControl</code>, never a
-silent default — otherwise <code class="code">on</code>/<code class="code">off</code> would target one address while the API client talked
-to another.</p>
-<p class="docs-note" id="configuration-two-are-independent-so-they-are-cross-checked"><strong>The two are independent, so they are cross-checked.</strong> <code class="code">GET /api/health</code> carries the home
-the daemon realizes, and the CLI treats a daemon serving a <em>different</em> home as absent: this
-home has no realizer, so it realizes in-process against the home it was pointed at. Setting
-<code class="code">GROVE_HOME</code> alone — a second home, a sandbox, a script — leaves <code class="code">GROVE_BIND</code> on its
-default, which is how a client scoped to one home reaches another's daemon.</p>
+<p class="docs-note">An unparseable <code class="code">GROVE_BIND</code> is an error in both the daemon and <code class="code">ServerControl</code>, never a
+silent default, so <code class="code">on</code>/<code class="code">off</code> and the API client cannot target different addresses.</p>
+<p class="docs-note" id="configuration-two-are-independent-so-they-are-cross-checked"><strong><code class="code">GROVE_HOME</code> and <code class="code">GROVE_BIND</code> are independent, so they are cross-checked.</strong>
+A second home set without its own bind reaches the default bind's daemon. <code class="code">GET /api/health</code>
+carries the home the daemon realizes, and the CLI treats a daemon serving a different home as
+absent, realizing in-process against its own.</p>
 </div>
 </section>
 
@@ -175,19 +164,18 @@ grove off      # drain over the API, then SIGTERM → SIGKILL if it will not go;
 grove reboot   # off, then on; launchd's agent: kickstart -k, or a plist reload under a managed launch constraint
 grove ok       # is it healthy?
 </code></pre>
-<p class="docs-note"><code class="code">grove serve</code> is the published launcher string: <code class="code">grove on</code> spawns <code class="code">&lt;binary&gt; serve</code>, and any
-supervisor unit should spell it the same way (<code class="code">serve_is_the_launcher_subcommand</code> pins it).
-<code class="code">grove on</code> launches the running executable itself, and hands the child the resolved
-<code class="code">GROVE_BIND</code> and <code class="code">GROVE_HOME</code> so it realizes the manifest the operator is looking at.</p>
-<p class="docs-note">Under a supervisor, run <code class="code">grove serve</code> in the foreground and let the supervisor own restarts:
-the process ends by returning from <code class="code">serve</code>, never by calling <code class="code">exit</code>. On macOS
-<code class="code">grove setup</code> writes that supervisor, the launchd agent <code class="code">dev.gigantic.grove</code>.</p>
-<p class="docs-note">Two daemons are kept off one home by <code class="code">grove on</code>, not by <code class="code">grove serve</code>: <code class="code">on</code> serializes its
+<p class="docs-note"><code class="code">grove serve</code> is the launcher string: <code class="code">grove on</code> spawns the running executable as
+<code class="code">&lt;binary&gt; serve</code> (<code class="code">serve_is_the_launcher_subcommand</code>), handing it the resolved
+<code class="code">GROVE_BIND</code> and <code class="code">GROVE_HOME</code>. Under a supervisor, run <code class="code">grove serve</code> in the foreground and
+let the supervisor own restarts; the process ends by returning from <code class="code">serve</code>, never by
+<code class="code">exit</code>. On macOS <code class="code">grove setup</code> writes that supervisor, the launchd agent
+<code class="code">dev.gigantic.grove</code>, carrying <code class="code">GROVE_TELEMETRY</code> and <code class="code">GROVE_OTLP_TRACES_ENDPOINT</code> when
+the shell running it sets them; its stderr goes to <code class="code">$GROVE_HOME/serve.err</code>.</p>
+<p class="docs-note"><code class="code">grove on</code>, not <code class="code">grove serve</code>, keeps two daemons off one home: it serializes
 liveness-check → spawn → pid-write under an exclusive <code class="code">flock</code> on <code class="code">$GROVE_HOME/grove.lock</code>
-(opened <code class="code">O_CLOEXEC</code>, so the launched daemon does not inherit and hold it), refuses when a
-pid file names a live process, and refuses when the bind is already held with <strong>no</strong> pid
-file rather than adopting a stranger, whose 200 could answer grove's readiness poll. A bare <code class="code">grove serve</code> takes no
-such lock and simply fails to bind.</p>
+(opened <code class="code">O_CLOEXEC</code>, so the daemon does not inherit it), and refuses when a pid file names a
+live process or when the bind is held with no pid file, rather than adopting a stranger whose
+200 could answer the readiness poll. A bare <code class="code">grove serve</code> takes no lock and fails to bind.</p>
 </div>
 </section>
 
@@ -198,8 +186,8 @@ such lock and simply fails to bind.</p>
 <div class="stack">
 <ul class="claims stack" role="list">
 <li id="not-here-auth-served-mode"><strong>Auth / served mode</strong> — the loopback posture above stands until it lands.</li>
-<li id="not-here-ui"><strong>UI</strong> — a dashboard reads <code class="code">GET /api/roots</code> and <code class="code">GET /api/events</code> and mutates only
-through the CLI or the API. This repo ships no UI.</li>
+<li id="not-here-ui"><strong>UI</strong> — a dashboard lives outside this repo, reading <code class="code">GET /api/roots</code> and
+<code class="code">GET /api/events</code> and mutating through the CLI or the API.</li>
 <li id="not-here-a-remote-or-multi-tenant-deployment"><strong>A remote or multi-tenant deployment</strong> — grove realizes one home on one host.</li>
 </ul>
 </div>
