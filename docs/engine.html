@@ -180,8 +180,8 @@ exists. The driver publishes <code class="code">task_finished</code> when the ou
 <div class="stack">
 <p class="docs-note">Convergence is push-based. A failure degrades one root, logs, and waits: the next event
 is the retry. The engine has no retry timer, poll or periodic sweep; the daemon's deadlines
-(request budgets, the lane's idle reap, the watcher's debounce, the stream heartbeat) bound
-work on an event and never drive convergence.</p>
+(request budgets, the lane's idle reap, the watcher's debounce) bound work on an event, and
+the stream heartbeat only paces an idle connection; none drives convergence.</p>
 <p class="docs-note">One failure's next event is not a manifest change. A reconcile that backs off another
 realizer's clone in flight (an offline CLI holding the <code class="code">cloning</code> marker's lock through the
 clone and its worktree and share passes) degrades the root, and the end of that clone

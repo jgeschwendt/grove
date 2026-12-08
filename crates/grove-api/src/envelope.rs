@@ -93,7 +93,7 @@ impl ApiError {
 
     /// `error.data` rendered for a human, or `None` when there is nothing to add.
     ///
-    /// Two of the seven codes — `doctor_failed` and `remove_failed` — carry a
+    /// Two of the codes — `doctor_failed` and `remove_failed` — carry a
     /// deliberately generic message whose only content is `data.reason`, so a client
     /// that drops `data` prints a tautology ("`doctor_failed`: doctor failed") at the
     /// exact moment the daemon knows the TOML parse error's line and column. That is

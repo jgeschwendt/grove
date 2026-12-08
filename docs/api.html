@@ -348,9 +348,9 @@ reconciler already owns.</p>
 <thead><tr><th><code class="code">check</code></th><th>asks</th></tr></thead>
 <tbody>
 <tr><td><code class="code">manifest</code></td><td>does <code class="code">manifest.toml</code> parse, does every declaration pass the validators, and does no slug nest with another (one <code class="code">invalid</code> row per pair, on the later slug, naming the other)</td></tr>
-<tr><td><code class="code">install_under_home</code></td><td>is an install tree (<code class="code">current</code>, <code class="code">versions/</code>) sitting in the workspace; its detail names the removal</td></tr>
+<tr><td><code class="code">install_under_home</code></td><td>is an install tree (<code class="code">current</code>, <code class="code">versions/</code>) sitting in the workspace; its detail names the removal. Offline only</td></tr>
 <tr><td><code class="code">legacy_layout</code></td><td>is this root on a superseded layout generation, and which one</td></tr>
-<tr><td><code class="code">orphan_code</code></td><td>which code dirs hold something with no root directory behind them</td></tr>
+<tr><td><code class="code">orphan_code</code></td><td>which code dirs hold something with no root directory behind them. Offline only</td></tr>
 <tr><td><code class="code">root</code></td><td>only ever a finding: this root's pass did not answer inside its budget</td></tr>
 <tr><td><code class="code">bare</code></td><td>is the root's <code class="code">bare/</code> there</td></tr>
 <tr><td><code class="code">trunk</code></td><td>is the trunk checkout there — the directory this root's trunk branch names</td></tr>
@@ -436,6 +436,9 @@ emits the enum, its serde spelling and its <code class="code">ALL</code> array f
 line each. <code class="code">Event</code>, whose variants carry payloads, keeps a hand-written <code class="code">NAMES</code> list,
 guarded by a test that walks every variant through <code class="code">name()</code>, the serde tag and
 <code class="code">NAMES</code>.</p>
+<p class="docs-note">Each key set is one object deep: it reads only top-level field names, so a nested shape
+without its own group is pinned by nothing. <code class="code">git_status_keys</code> and
+<code class="code">log_field_keys</code> are such groups; a new nested shape needs one too.</p>
 <p class="docs-note" id="vocabulary-fixture-nothing-outside-this-repo-reads-the-fixture"><strong>Nothing outside this repo reads the fixture</strong> ⁅unverified 2026-12-08 · consumers live outside this repo⁆:
 it makes a rename deliberate and reviewable here and gives a consuming end one file to
 diff, but a consumer that decodes by hand meets a rename at runtime, not at build.</p>
