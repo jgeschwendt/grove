@@ -1,4 +1,5 @@
 [tools]
+"github:jgeschwendt/stele" = "0.4.0"
 # The PREBUILT nextest, not `cargo:cargo-nextest` — that backend is `cargo install`,
 # which compiles the runner from source on every cache miss, minutes CI spends
 # before it has run a single test of ours. nextest tags releases `cargo-nextest-<v>`
