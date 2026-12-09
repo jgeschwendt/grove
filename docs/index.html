@@ -97,9 +97,6 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
 <section class="docs-section" id="layout" data-component="layout">
   <header>
     <h2 class="h2">The root layout</h2>
-    <p class="docs-note">Two trees under <code class="code">$GROVE_HOME</code>, one entry per root in
-      each: <code class="code">roots/&lt;owner&gt;/&lt;repo&gt;/</code> holds everything grove owns,
-      <code class="code">code/&lt;owner&gt;/&lt;repo&gt;/</code> holds checkouts and only checkouts.</p>
   </header>
   <svg width="0" height="0" style="position: absolute" aria-hidden="true"><defs><marker id="fig-head" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path class="fig-head-mark" d="M0 1L9 5L0 9Z" /></marker></defs></svg>
   <figure class="figure">
@@ -197,8 +194,7 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
 <section class="docs-section" id="engine" data-component="engine">
   <header>
     <h2 class="h2">Engine lanes</h2>
-    <p class="docs-note">One engine per declared root drives convergence through that root's lane;
-      the watcher only discovers and announces. Events, never a clock. Detail: <a class="link" href="engine.html">engine</a>.</p>
+    <p class="docs-note">Detail: <a class="link" href="engine.html">engine</a>.</p>
   </header>
   <figure class="figure">
     <div class="fig-scroll">
@@ -288,9 +284,8 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
         </div>
       </div>
     </div>
-    <figcaption>Every git write for a root runs on its lane, one at a time, and different roots run
-      in parallel. <code class="code">grove-ops</code> does not enforce this: its
-      <code class="code">flock</code> serializes the manifest, deliberately not git.</figcaption>
+    <figcaption>Every git write for a root runs on its lane. <code class="code">grove-ops</code> does not enforce this: its
+      <code class="code">flock</code> serializes the manifest, not git.</figcaption>
   </figure>
 </section>
 
@@ -323,34 +318,33 @@ grove setup --remove  # ~/.grove stays</code></pre>
 <section class="docs-section" id="decisions" data-component="decisions">
   <header>
     <h2 class="h2">Decisions</h2>
-    <p class="docs-note">Shipped designs, the choice each made and why.</p>
   </header>
   <div class="stack">
     <h3 class="h3">hotswap installs and swaps <small>· 2026-11-17</small></h3>
     <p>grove ships as a packslip release; <code class="code">setup</code> and
       <code class="code">upgrade</code> are hotswap's tool contract, shared with sandman and routines,
-      and neither needs mise. The versions live in <code class="code">~/.local/share/hotswap/grove</code>,
-      outside <code class="code">$GROVE_HOME</code>, so the workspace holds nothing an install can
+      and neither needs mise. The versions live outside <code class="code">$GROVE_HOME</code>, so the
+      workspace holds nothing an install can
       delete; an install tree inside it is the doctor finding <code class="code">install_under_home</code>.
       Why: one install and swap path for every gigantic tool, on a machine with nothing else.</p>
 
     <h3 class="h3" id="stop-signals-drain">Every stop signal drains <small>· 2026-11-11</small></h3>
-    <p>SIGTERM, SIGINT and SIGHUP run the shutdown route's drain inside a budget that fits the
+    <p>SIGTERM, SIGINT and SIGHUP run the shutdown route's drain
+      (<a class="link" href="architecture.html#daemon-drain">architecture § Drain</a>) inside a budget that fits the
       server agent's <code class="code">ExitTimeOut</code> (10 s), then exit 0 with an exit line in
       <code class="code">serve.log</code>. A swap is one <code class="code">kickstart -k</code>, whose
       SIGTERM runs that drain; an agent launchd loaded at login carries a managed launch
       constraint (<code class="code">managed LWCR</code> in <code class="code">launchctl print</code>)
       that a kick after a binary change trips, so hotswap reloads it by
-      <code class="code">bootout</code> and <code class="code">bootstrap</code> from its plist instead.
+      <code class="code">bootout</code> and <code class="code">bootstrap</code> from its plist.
       A launchd-owned daemon stops by <code class="code">bootout</code>. Why: a separate drain raced
       <code class="code">KeepAlive</code>'s respawn and refused the swap on every tick.</p>
 
     <h3 class="h3">The trunk is a branch, named by that branch <small>· v0.2.0, ea9629a</small></h3>
     <p>Every checkout directory is <code class="code">worktrees::name_for(branch)</code>; the trunk is
       the worktree the manifest's optional <code class="code">trunk</code> key points at, else the
-      bare's <code class="code">HEAD</code>. The manifest key is desired state, the bare's
-      <code class="code">HEAD</code> actual state, and reconcile sets one from the other
-      (<code class="code">git::set_head</code>). Changing the trunk is a manifest edit: the new trunk
+      bare's <code class="code">HEAD</code> (<a class="link" href="worktrees.html#trunk">worktrees § The trunk</a>).
+      Changing the trunk is a manifest edit: the new trunk
       checkout is ensured, shares repoint, and the old trunk stays on disk as an ordinary worktree.
       Why: a hidden role-named <code class="code">.trunk</code>
       beside branch-named worktrees was two naming schemes, and some repos integrate on a branch other
@@ -360,24 +354,22 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <p><code class="code">realize</code> never clones into a directory it does not own: a root in any
       older layout is a <code class="code">Failed</code> outcome naming the generation and the remedy
       (<code class="code">grove doctor --fix</code>), and a code dir holding anything but
-      <code class="code">.DS_Store</code> is refused naming the entries. Migration happens only in
-      <code class="code">doctor --fix</code>, where the operator asked for it; the error reaches
-      <code class="code">RootView.error</code> and <code class="code">grove tree list</code>, and the
-      doctor route nudges a migrated root to re-derive. Why: a daemon booted over legacy roots
+      <code class="code">.DS_Store</code> is refused naming the entries
+      (<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). Migration happens only in
+      <code class="code">doctor --fix</code>, where the operator asked for it. Why: a daemon booted over legacy roots
       re-cloned each beside its old layout.</p>
 
     <h3 class="h3">A root holds checkouts and nothing else <small>· v0.3.0, 99b7299</small></h3>
-    <p>A <em>root</em> is a declared repo — <code class="code">[roots."o/r"]</code> in the manifest,
-      <code class="code">roots/o/r/</code> on disk (<code class="code">root_dir</code>) holding
-      <code class="code">bare/</code>, <code class="code">pool/slot-N</code> and the
-      <code class="code">cloning</code> marker; its <em>code dir</em> is
-      <code class="code">code/o/r/</code> (<code class="code">code_dir</code>).
+    <p>A root's <code class="code">roots/o/r/</code> holds everything grove owns and its code dir
+      <code class="code">code/o/r/</code> only checkouts
+      (<a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>).
       <code class="code">clone remove</code> deletes both, so nothing of a root survives elsewhere;
-      <code class="code">adopt</code> walks <code class="code">roots/</code>, and checkouts without a
+      checkouts without a
       root are the report-only finding <code class="code">orphan_code</code>. One detector
       (<code class="code">layout::legacy</code>) names all three layout generations and
       <code class="code">doctor --fix</code> migrates any of them to v3 idempotently, refusing a
-      half-moved root rather than guessing. The editor's view of every checkout is
+      half-moved root rather than guessing (<a class="link" href="api.html#doctor">api § Doctor</a>).
+      The editor's view of every checkout is
       <code class="code">grove workspace</code>, which writes <code class="code">grove.code-workspace</code>
       beside the manifest (or <code class="code">--out &lt;path&gt;</code>); <code class="code">tree add</code> and
       <code class="code">tree remove</code> say when it went stale. Why: grove's
@@ -385,10 +377,9 @@ grove setup --remove  # ~/.grove stays</code></pre>
       had to except them.</p>
 
     <h3 class="h3">A stopped engine writes nothing new <small>· <a class="link" href="https://github.com/jgeschwendt/grove/issues/2">#2</a></small></h3>
-    <p><code class="code">Engine::stop</code> raises a flag the reconcile lane job reads before
-      its clone-permit try, so a queued reconcile of a stopped engine never begins. grove-ops work
-      already running cannot be cancelled: a clone mid-transfer finishes and reports to a mailbox
-      nobody reads. The
+    <p><code class="code">Engine::stop</code> raises a flag a queued reconcile reads before it begins;
+      grove-ops work already running cannot be cancelled
+      (<a class="link" href="engine.html#nothing-blocking-runs-in-the-driver">engine § Nothing blocking runs in the driver</a>). The
       <code class="code">remove</code> ordering stays <code class="code">※ delete-before-undeclare</code>:
       undeclaring first would let <code class="code">adopt</code>, which runs off the lane, re-declare
       the still-present bare, while the window it was to close never reaches reconcile —
@@ -401,7 +392,6 @@ grove setup --remove  # ~/.grove stays</code></pre>
 <section class="docs-section" id="plan" data-component="plan">
   <header>
     <h2 class="h2">Next</h2>
-    <p class="docs-note">Open, in order.</p>
   </header>
   <ol id="next" class="steps">
     <li><strong>Bump hk 2.5.0 → 2.8.0.</strong></li>
@@ -462,7 +452,6 @@ grove setup --remove  # ~/.grove stays</code></pre>
 <section class="docs-section" id="reference" data-component="reference">
   <header>
     <h2 class="h2">Reference</h2>
-    <p class="docs-note">The mechanics; this page is the design and the plan.</p>
   </header>
   <div class="table-wrap">
     <table data-table>

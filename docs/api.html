@@ -68,20 +68,20 @@ serves them and the CLI decodes them, so neither end can drift from the other's 
 <pre class="snippet"><code>{"ok": true,  "data": &lt;T&gt;}
 {"ok": false, "error": {"code": &lt;ErrorCode&gt;, "message": &lt;string&gt;, "data": &lt;any&gt;?}}
 </code></pre>
-<p class="docs-note"><code class="code">grove_api::Envelope</code> writes it and <code class="code">grove_daemon::reply</code> turns it into an axum
+<p class="docs-note"><code class="code">grove_api::Envelope</code> alone writes <code class="code">{ok, …}</code>, and <code class="code">grove_daemon::reply</code> turns it into an axum
 response; a serialization failure answers a 500 envelope, not axum's bare text. The event
 stream's frames are bare <code class="code">Event</code> objects (<a class="link" href="#events">§ Events</a>).</p>
 <ul class="claims stack" role="list">
-<li id="envelope-tagged-on-ok"><strong>Tagged on <code class="code">ok</code>.</strong> The decoder reads the boolean, not which of <code class="code">data</code>/<code class="code">error</code> happens
-to be present. <code class="code">{"ok":true,"error":{…}}</code> and <code class="code">{"ok":false,"data":…}</code> are decode errors,
+<li><strong>Tagged on <code class="code">ok</code>.</strong> The decoder reads the boolean, not which of <code class="code">data</code>/<code class="code">error</code> is
+present. <code class="code">{"ok":true,"error":{…}}</code> and <code class="code">{"ok":false,"data":…}</code> are decode errors,
 and a body with no <code class="code">ok</code> is not an envelope at all.</li>
-<li id="envelope-error-data-is-carried"><strong><code class="code">error.data</code> is carried.</strong> It is route-specific detail — a slug, a reason, a boot
+<li><strong><code class="code">error.data</code> is carried.</strong> It is route-specific detail — a slug, a reason, a boot
 status — kept as raw JSON and read back typed with <code class="code">ApiError::data_as</code>, where an
 unexpected shape reads as absent, so an optional diagnostic never turns a reported failure
 into a decode failure.</li>
-<li id="envelope-status-code-travels-beside-the-envelope"><strong>The status code travels beside the envelope</strong>, not inside it.</li>
+<li><strong>The status code travels beside the envelope</strong>, not inside it.</li>
 </ul>
-<p class="docs-note">The CLI prints an error as <code class="code">code: message</code>, matching the table below, followed by
+<p class="docs-note">The CLI prints an error as <code class="code">code: message</code>, followed by
 <code class="code">ApiError::detail()</code>, the rendering of <code class="code">error.data</code>, when the route sent any:
 <code class="code">doctor_failed</code> and <code class="code">remove_failed</code> carry generic messages whose whole content is
 <code class="code">data.reason</code>.</p>
@@ -99,22 +99,19 @@ path parameter.</p>
 <table data-table>
 <thead><tr><th>method + path</th><th>request</th><th>200 <code class="code">data</code></th></tr></thead>
 <tbody>
-<tr><td><code class="code">GET /api/health</code></td><td>—</td><td><code class="code">{status: "ready", version, home}</code></td></tr>
+<tr><td><code class="code">GET /api/health</code></td><td>—</td><td><code class="code">{status: "ready", version, home}</code> — <code class="code">home</code> is identity (<a class="link" href="deployment.html#configuration">deployment § Configuration</a>)</td></tr>
 <tr><td><code class="code">GET /api/daemon/version</code></td><td>—</td><td><code class="code">{version, uptime_ms}</code> — uptime on the wall clock, sleep included</td></tr>
 <tr><td><code class="code">POST /api/daemon/shutdown</code></td><td>—</td><td><code class="code">{stopping: true}</code></td></tr>
 <tr><td><code class="code">POST /api/roots/reconcile</code></td><td>—</td><td><code class="code">{reconcile: "scheduled"}</code></td></tr>
 <tr><td><code class="code">POST /api/roots/sync</code></td><td><code class="code">{slug}</code></td><td><code class="code">{sync: "accepted"}</code></td></tr>
 <tr><td><code class="code">POST /api/roots/remove</code></td><td><code class="code">{slug, force?}</code></td><td><code class="code">{removed: &lt;slug&gt;}</code></td></tr>
 <tr><td><code class="code">POST /api/worktrees/remove</code></td><td><code class="code">{slug, name}</code></td><td><code class="code">{removed: &lt;name&gt;}</code></td></tr>
-<tr><td><code class="code">POST /api/doctor</code></td><td><code class="code">{slug?, dry_run?, fix?}</code></td><td>the doctor payload (below)</td></tr>
-<tr><td><code class="code">GET /api/roots</code></td><td>—</td><td>the snapshot (below)</td></tr>
+<tr><td><code class="code">POST /api/doctor</code></td><td><code class="code">{slug?, dry_run?, fix?}</code></td><td>the doctor payload (<a class="link" href="#doctor">§ Doctor</a>)</td></tr>
+<tr><td><code class="code">GET /api/roots</code></td><td>—</td><td>the snapshot (<a class="link" href="#snapshot">§ The snapshot</a>)</td></tr>
 <tr><td><code class="code">GET /api/events</code></td><td>—</td><td>an SSE stream of events</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">home</code> in <code class="code">GET /api/health</code> is identity: <code class="code">GROVE_HOME</code> and <code class="code">GROVE_BIND</code> resolve
-independently, so the CLI treats a daemon serving another home as absent and realizes
-in-process, rather than handing it a <code class="code">roots/remove</code> it would run against its own home.</p>
 <h3 class="h3" id="routes-failures">Failures</h3>
 <div class="table-wrap">
 <table data-table>
@@ -135,7 +132,7 @@ in-process, rather than handing it a <code class="code">roots/remove</code> it w
 <p class="docs-note"><code class="code">ErrorCode</code> decoding is <strong>strict</strong>: an unrecognized code is a decode failure, not a
 fallback onto <code class="code">error</code>.</p>
 <p class="docs-note">The HTTP codes classify the <em>request</em>; <code class="code">grove_ops::Error::code</code> classifies the
-<em>operation</em> (<a class="link" href="engine.html#terminal-vs-transient"><code class="code">engine.html</code> § Terminal vs transient</a>).
+<em>operation</em> (<a class="link" href="engine.html#terminal-vs-transient">engine § Terminal vs transient</a>).
 Neither maps onto the other: a <code class="code">*_failed</code> code carries the ops message in <code class="code">data.reason</code>
 and leaves its category out.</p>
 </div>
@@ -147,13 +144,15 @@ and leaves its category out.</p>
 </header>
 <div class="stack">
 <p class="docs-note">Middleware wraps every route in this order: host, readiness, mutation. Host runs first,
-so a rebound page learns nothing, not even that the daemon is draining.</p>
-<p class="docs-note" id="guards-host"><strong>Host</strong> refuses, 403 <code class="code">forbidden</code>, any request — GET and the event stream included — whose
+so a rebound page learns nothing, not even that the daemon is draining. With the loopback bind
+gate they are the compensating controls for an unauthenticated API
+(<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded">deployment § Posture</a>).</p>
+<p class="docs-note"><strong>Host</strong> refuses, 403 <code class="code">forbidden</code>, any request — GET and the event stream included — whose
 <code class="code">Host</code> names anything but <code class="code">localhost</code>, <code class="code">127.0.0.1</code>, <code class="code">::1</code> (port optional, IPv6
 bracketed) or the daemon's bind address; a missing or unparseable <code class="code">Host</code> is refused too.
 This is the read half of the DNS-rebinding defense: a rebound page's <code class="code">fetch("/api/roots")</code>
 carries no <code class="code">Origin</code>, but its <code class="code">Host</code> still names the attacker.</p>
-<p class="docs-note" id="guards-readiness"><strong>Readiness</strong> 503s every non-whitelisted <code class="code">/api</code> path while the boot state is <code class="code">stopping</code> or
+<p class="docs-note"><strong>Readiness</strong> 503s every <code class="code">/api</code> path while the boot state is <code class="code">stopping</code> or
 <code class="code">degraded</code>, except:</p>
 <pre class="snippet"><code>/api/health              # the state stays observable — grove upgrade's smoke reads it
 /api/daemon/shutdown     # a late, repeated or degraded-daemon stop is not refused
@@ -161,15 +160,12 @@ carries no <code class="code">Origin</code>, but its <code class="code">Host</co
 </code></pre>
 <p class="docs-note"><code class="code">booting</code> is not gated: it lasts from <code class="code">Daemon::bind</code> to the watcher's first
 roots read.</p>
-<p class="docs-note" id="guards-mutation"><strong>Mutation</strong> passes GET/HEAD/OPTIONS. Any other method passes only with <strong>no</strong>
+<p class="docs-note"><strong>Mutation</strong> passes GET/HEAD/OPTIONS. Any other method passes only with <strong>no</strong>
 <code class="code">Origin</code> (the CLI and every non-browser client) or an <code class="code">Origin</code> whose host is in the fixed
 set <code class="code">localhost</code>, <code class="code">127.0.0.1</code>, <code class="code">::1</code>; anything else is 403 <code class="code">forbidden</code>. The set is
-fixed, never the request's own <code class="code">Host</code>: a rebound page still sends
+never the request's own <code class="code">Host</code>: a rebound page still sends
 <code class="code">Origin: https://evil.example</code>, which fails the set where an origin-matches-<code class="code">Host</code> check
 would pass. An unparseable origin — <code class="code">null</code>, a bare host, userinfo — is refused.</p>
-<p class="docs-note">The guards and the loopback bind refusal are compensating controls for an
-unauthenticated API (<a class="link" href="deployment.html"><code class="code">deployment.html</code></a>): another app already on a
-loopback port can still present a loopback origin.</p>
 </div>
 </section>
 
@@ -212,7 +208,7 @@ polling UI and a streaming one see the same thing.</p>
 <li><code class="code">error</code> is the text of the reconcile failure behind a <code class="code">degraded</code> status, present only
 then and only while that root's engine runs: a refusal (a superseded layout, an occupied code
 dir) names the command that clears it, where <code class="code">degraded</code> alone reads as a broken clone
-(<a class="link" href="worktrees.html#root-realization"><code class="code">worktrees.html</code> § Root realization</a>). Disk does not record it, so a
+(<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). Disk does not record it, so a
 restarted daemon re-earns it on its next reconcile.</li>
 <li><code class="code">root</code> (<code class="code">roots/&lt;slug&gt;</code>: the bare, the warm pool, the in-flight-clone marker) and
 <code class="code">trunk</code> (the trunk checkout under <code class="code">code/&lt;slug&gt;</code>) are absolute, and both travel because
@@ -264,10 +260,10 @@ its <code class="code">data:</code> object carries the same name in its <code cl
 <p class="docs-note"><code class="code">kind</code> is <code class="code">reconcile | sync | fill</code>, the engine's background slot; foreground work
 (remove, doctor) answers on its own request and produces no frame. <code class="code">outcome</code> is
 <code class="code">ok | failed</code>, coarse because a consumer re-reads the root's status and sync note.</p>
-<p class="docs-note" id="events-level-triggered"><strong>Level-triggered.</strong> Every state event says <em>something changed, re-read it</em>, so a
+<p class="docs-note"><strong>Level-triggered.</strong> Every state event says <em>something changed, re-read it</em>, so a
 dropped one costs a stale view, never a divergent one, and the bus is a bounded broadcast
-that drops for a slow subscriber. A subscriber that fell behind receives <code class="code">resync</code>, a fresh
-snapshot, distinct from <code class="code">snapshot</code> so a client can tell "you lost your place" from "here is
+that drops for a slow subscriber. A subscriber that fell behind receives <code class="code">resync</code>,
+distinct from <code class="code">snapshot</code> so a client can tell "you lost your place" from "here is
 the start".</p>
 <p class="docs-note"><code class="code">log</code> rides a channel of its own, so a chatty minute cannot evict state events. A dropped
 line is gone, so a lag there is reported as a synthetic <code class="code">warn</code> line counting what this
@@ -276,8 +272,8 @@ whitelisted <code class="code">fields</code>, each through the userinfo redactor
 <code class="code">tracing</code> event is never published.</p>
 <p class="docs-note">On connect the route subscribes <em>before</em> building the snapshot: an event may arrive twice,
 folded into the snapshot and as its own frame, but never falls between them.</p>
-<p class="docs-note">A drain ends every open stream, within the bound <code class="code">Daemon::serve</code> puts on the whole drain,
-since a peer that stopped reading cannot be written to.</p>
+<p class="docs-note">A drain ends every open stream within its budget
+(<a class="link" href="architecture.html#daemon-drain">architecture § Drain</a>).</p>
 </div>
 </section>
 
@@ -286,11 +282,11 @@ since a peer that stopped reading cannot be written to.</p>
 <h2 class="h2">Sync</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">POST /api/roots/sync</code> takes <code class="code">{slug}</code> and is <strong>accept-only</strong>: it answers
-<code class="code">{"sync": "accepted"}</code> once the root's engine has recorded the request, never when the
+<p class="docs-note"><code class="code">POST /api/roots/sync</code> is <strong>accept-only</strong>: it answers
+once the root's engine has recorded the request, never when the
 fetch lands. Reconcile's <code class="code">scheduled</code> ack is a nudge over the whole home; <code class="code">accepted</code> names
 one root holding a pending sync, and neither decodes as the other. <strong>Completion is observed,
-never returned:</strong> <code class="code">root_sync_changed</code>, broadcast on accept and on completion, and the
+never returned:</strong> <code class="code">root_sync_changed</code> and the
 snapshot's <code class="code">syncing</code> and <code class="code">sync_note</code>. <code class="code">grove sync &lt;slug&gt;</code> prints the ack;
 <code class="code">grove tree list &lt;slug&gt;</code> shows the result.</p>
 <div class="table-wrap">
@@ -306,15 +302,15 @@ snapshot's <code class="code">syncing</code> and <code class="code">sync_note</c
 <p class="docs-note">The rows are decided in that order: declaredness is read off the manifest first, off any
 lane, so an undeclared slug is never told to retry. The no-engine case is a declare's first
 milliseconds, before the engine set starts its driver, or a daemon running no engines.</p>
-<p class="docs-note" id="sync-accepted-is-recorded-not-scheduled"><strong><code class="code">accepted</code> is recorded, not scheduled.</strong> The engine runs a pending sync only from
-<code class="code">ready</code> (<a class="link" href="engine.html#sync"><code class="code">engine.html</code> § Sync</a>), so a client reads <code class="code">syncing</code> as
+<p class="docs-note"><strong><code class="code">accepted</code> is recorded, not scheduled.</strong> The engine runs a pending sync only from
+<code class="code">ready</code>, so a client reads <code class="code">syncing</code> as
 <strong>"this root holds a sync request"</strong> and pairs it with <code class="code">status</code>: with <code class="code">ready</code>, work is running
 or about to; with <code class="code">cloning</code> or <code class="code">missing</code>, it runs after the reconcile; with <code class="code">degraded</code>, it
 waits for a reconcile — a manifest change or <code class="code">POST /api/roots/reconcile</code> — with no second
 <code class="code">root_sync_changed</code> until then. A spinner driven by <code class="code">syncing</code> alone spins forever on a
 degraded root.</p>
-<p class="docs-note">The route takes <strong>no lane</strong>: the engine dispatches under its single background slot, so
-a burst of requests coalesces into one fetch.</p>
+<p class="docs-note">The route takes <strong>no lane</strong>: the engine dispatches under its single background slot
+(<a class="link" href="engine.html#sync">engine § Sync</a>), so a burst of requests coalesces into one fetch.</p>
 </div>
 </section>
 
@@ -323,7 +319,7 @@ a burst of requests coalesces into one fetch.</p>
 <h2 class="h2">Doctor</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">POST /api/doctor</code> takes <code class="code">{slug?, dry_run?, fix?}</code>, every field defaulting: an <strong>empty
+<p class="docs-note">Every field of <code class="code">POST /api/doctor</code>'s body defaults: an <strong>empty
 body</strong> is a whole-home, non-dry, non-fixing run. An unknown field (a misspelt
 <code class="code">dry-run</code>) and a non-empty body not labelled <code class="code">application/json</code> are 422
 <code class="code">invalid_request</code>, never a silent default that turns a scoped dry run into a whole-home
@@ -363,9 +359,9 @@ reconciler already owns.</p>
 narrows the <em>roots</em> walked, and <code class="code">orphan_code</code> narrows its rows to that slug. The rest are
 per-root.</p>
 <p class="docs-note"><code class="code">legacy_layout</code> is the plumbing finding <code class="code">--fix</code> acts on, because a reconcile cannot:
-the content is there in the wrong place, and realization refuses such a root rather than
-cloning beside it (<a class="link" href="worktrees.html#root-realization"><code class="code">worktrees.html</code> § Root realization</a>). The detector
-knows these generations, and an interrupted migration leaves halves of more than one:</p>
+the content is there in the wrong place, and realization refuses such a root
+(<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). An interrupted migration
+leaves halves of more than one generation:</p>
 <div class="table-wrap">
 <table data-table>
 <thead><tr><th>generation</th><th>shape</th></tr></thead>
@@ -377,7 +373,7 @@ knows these generations, and an interrupted migration leaves halves of more than
 </table>
 </div>
 <p class="docs-note"><code class="code">grove_ops::layout::legacy(home, slug)</code> detects them and names every half it finds. The
-fix migrates any generation to the current one in one idempotent pass, so an interrupted
+fix migrates any generation to v3 in one idempotent pass, so an interrupted
 run resumes: create <code class="code">roots/&lt;slug&gt;/</code>, move the bare into
 <code class="code">bare/</code> and <code class="code">git worktree repair</code> every checkout's pointer onto it, move each slot into
 <code class="code">pool/</code> and repair those, then, for a v1 root, rename the trunk checkout to the directory
@@ -439,7 +435,7 @@ guarded by a test that walks every variant through <code class="code">name()</co
 <p class="docs-note">Each key set is one object deep: it reads only top-level field names, so a nested shape
 without its own group is pinned by nothing. <code class="code">git_status_keys</code> and
 <code class="code">log_field_keys</code> are such groups; a new nested shape needs one too.</p>
-<p class="docs-note" id="vocabulary-fixture-nothing-outside-this-repo-reads-the-fixture"><strong>Nothing outside this repo reads the fixture</strong> ⁅unverified 2026-12-08 · consumers live outside this repo⁆:
+<p class="docs-note"><strong>Nothing outside this repo reads the fixture</strong> ⁅unverified 2026-12-08 · consumers live outside this repo⁆:
 it makes a rename deliberate and reviewable here and gives a consuming end one file to
 diff, but a consumer that decodes by hand meets a rename at runtime, not at build.</p>
 <p class="docs-note">The fixture pins vocabulary; the byte-for-byte JSON — omitted optionals, event tags, empty

@@ -41,11 +41,11 @@
 <header class="stack">
   <p class="eyebrow">Roots and worktrees</p>
   <p class="lead docs-lead">A <strong>root</strong> is a declared repository: <code class="code">[roots."owner/name"]</code> in the manifest, and
-<code class="code">roots/owner/name/</code> on disk — the directory holding everything grove owns for it. Its
-<strong>code dir</strong> is <code class="code">code/owner/name/</code>, which holds checkouts and only checkouts. A
+<code class="code">roots/owner/name/</code> on disk, holding everything grove owns for it. Its
+<strong>code dir</strong> is <code class="code">code/owner/name/</code>, checkouts only. A
 <strong>worktree</strong> is a branch of that root checked out in the code dir, a direct sibling of
-the trunk. Roots and worktrees are <em>declared</em> in <code class="code">manifest.toml</code> and <em>realized</em> in git,
-and convergence between the two is two-way and additive.</p>
+the trunk. Both are <em>declared</em> in <code class="code">manifest.toml</code> and <em>realized</em> in git;
+convergence is two-way and additive.</p>
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#manifest">manifest</a>
     <a class="pill" href="#on-disk-layout">on-disk layout</a>
@@ -73,10 +73,9 @@ and convergence between the two is two-way and additive.</p>
 </header>
 <div class="stack">
 <p class="docs-note"><code class="code">$GROVE_HOME/manifest.toml</code> is desired state, and the only durable thing grove writes
-besides git itself. <code class="code">grove_ops::manifest</code> is its sole owner: it edits format-preservingly
+besides git itself. <code class="code">grove_ops::manifest</code>, its sole owner, edits it format-preservingly
 through <code class="code">toml_edit</code> under an exclusive advisory <code class="code">flock</code> on a sibling <code class="code">manifest.toml.lock</code>
-(never the manifest itself, which every write replaces by rename), so grove's writes never
-clobber a human's comments.</p>
+(never the manifest itself, which every write replaces by rename).</p>
 <pre class="snippet"><code># my repos                              # comments survive every grove write
 
 [roots."owner/name"]
@@ -87,22 +86,18 @@ trunk = "canary"                        # integrates here; absent → the remote
 size = 2                                # warm slots to keep ready; default 0
 
 [roots."owner/name".env]
-_.symlink = [".env"]                    # shared live into every worktree
+_.symlink = [".env", "config/app.json"] # shared live into every worktree
 _.copy = ["config/local.json"]          # seeded once per worktree
 
 [roots."owner/name".worktrees.feature-x]
 branch = "feature/x"
 base = "canary"                         # absent for worktrees adopted from git
 </code></pre>
-<p class="docs-note"><code class="code">trunk</code> names the branch grove integrates on: the one its checkout is named after, the one
-<code class="code">sync</code> fast-forwards, and the one every share reads through. Absent — the common case — it
+<p class="docs-note">Absent — the common case — <code class="code">trunk</code>
 is the remote's <code class="code">HEAD</code>, whatever the clone landed on.</p>
 <p class="docs-note"><code class="code">base</code> is where a <em>new</em> branch forks from. <code class="code">grove tree add</code> without <code class="code">--base</code> records
 the trunk branch, not git's default of the bare's <code class="code">HEAD</code>, which lags a <code class="code">trunk</code> edit until
 reconcile applies it. For a root not yet on disk the base stays unset, for the realizer to fill.</p>
-<p class="docs-note"><code class="code">_.symlink</code>/<code class="code">_.copy</code> are TOML <em>dotted keys</em> nesting as <code class="code">env</code> → <code class="code">_</code> → <code class="code">symlink</code>, not
-literal <code class="code">"_.symlink"</code> keys — mise's <code class="code">_</code> directive-namespace convention. <code class="code">_.setup</code>, a
-per-worktree setup command, is reserved and not implemented.</p>
 <p class="docs-note">Structure and spacing are canonicalized on every write and on every hand-edit the watcher
 sees: roots as standalone <code class="code">[roots."slug"]</code> tables sorted by slug, each root's sub-tables
 regrouped, worktrees sorted by name, one blank line between tables. Canonicalization is write-if-changed, so it does not loop on its own
@@ -129,17 +124,15 @@ is a doctor finding, not a refusal: it resolves against the realizer's cwd.
 that differs from a declared slug only in ASCII case (<code class="code">Foo/bar</code> beside <code class="code">foo/bar</code>), naming the
 declared one: on a case-insensitive filesystem, APFS's default, the two name one directory.
 It refuses a slug that nests with a declared one at a segment boundary, in either direction
-and either case (<code class="code">o/r/bare</code> or <code class="code">o</code> beside <code class="code">o/r</code>; never <code class="code">o/rr</code>), since one
-root's directories would sit inside the other's: <code class="code">o/r/bare</code>'s root dir is <code class="code">o/r</code>'s bare.
+and either case (<code class="code">o/r/bare</code> or <code class="code">o</code> beside <code class="code">o/r</code>; never <code class="code">o/rr</code>):
+<code class="code">o/r/bare</code>'s root dir is <code class="code">o/r</code>'s bare.
 Re-declaring a slug already declared updates its URL, even beside a case twin a hand edit
 left.</p>
-<p class="docs-note" id="manifest-dot-rule"><strong>The dot rule.</strong> Git refuses a ref component beginning with a dot, so no branch — and
-therefore no directory <code class="code">worktrees::name_for</code> derives from one — is ever spelled that way.
+<p class="docs-note"><strong>The dot rule.</strong> Git refuses a ref component beginning with a dot, so no branch — and
+no directory <code class="code">worktrees::name_for</code> derives from one — is spelled that way.
 A dotted entry in a code dir is somebody else's artefact: grove neither declares nor
 adopts it (<code class="code">worktrees::is_reserved</code>), and a dotted <em>declaration</em> is rejected because no
 adoption could read it back as a checkout.</p>
-<p class="docs-note">The share-path gate is the <em>string</em> half of a two-gate posture; the filesystem half is the
-<code class="code">O_NOFOLLOW</code> descent in <a class="link" href="#environment">§ The worktree environment</a>.</p>
 </div>
 </section>
 
@@ -166,24 +159,22 @@ adoption could read it back as a checkout.</p>
 <p class="docs-note"><code class="code">roots::root_dir</code> and <code class="code">roots::code_dir</code> are the published definition of the two joins,
 <code class="code">roots::bare_dir</code> of the bare, <code class="code">pool::pool_dir</code> of the pool and <code class="code">roots::trunk</code> of the
 trunk; nothing else in the tree recomputes them.</p>
-<p class="docs-note" id="on-disk-layout-a-code-dir-holds-checkouts-and-only-checkouts"><strong>A code dir holds checkouts and only checkouts.</strong> Every entry is a git worktree of the
-root's bare; the one tolerated stranger is Finder's <code class="code">.DS_Store</code>, the only name
-<code class="code">roots::foreign_entries</code> skips.</p>
-<p class="docs-note" id="on-disk-layout-one-root-one-directory"><strong>One root, one directory.</strong> The bare, the warm pool and the in-flight-clone marker all
+<p class="docs-note"><strong>Every code-dir entry is a git worktree of the root's bare.</strong> The one tolerated
+stranger is Finder's <code class="code">.DS_Store</code>, the only name <code class="code">roots::foreign_entries</code> skips.</p>
+<p class="docs-note"><strong>One root, one directory.</strong> The bare, the warm pool and the in-flight-clone marker all
 live under <code class="code">roots/&lt;slug&gt;/</code>, so a removal deletes a root completely by deleting two paths. The bare is
 the subdirectory <code class="code">bare/</code>, never <code class="code">roots/&lt;slug&gt;</code> itself: a bare repository at the root
 directory would make that directory look like a repository to every tool that walks
 upward, so <code class="code">git status</code> under it errors and an editor opened there sees no working tree.</p>
-<p class="docs-note" id="on-disk-layout-checkout-depth-is-load-bearing"><strong>Checkout depth is load-bearing.</strong> Every checkout — the trunk included — is a <em>direct</em>
-child of the code dir, and shares materialize only at that canonical depth.
+<p class="docs-note"><strong>Checkout depth is load-bearing.</strong> Every checkout — the trunk included — is a <em>direct</em>
+child of the code dir, and shares materialize only at that depth (<a class="link" href="#environment-depth">§ Depth</a>).
 <code class="code">worktrees::name_for</code> folds a branch name's <code class="code">/</code> to <code class="code">-</code> (<code class="code">feature/x</code> → <code class="code">feature-x</code>),
 the one branch-to-directory rule in grove: <code class="code">grove tree add</code>,
 the trunk and share targets all read it. <code class="code">worktrees::adoptable_name</code> refuses anything more
-than one segment below the code dir. A warm-pool slot sits outside the code tree and
-materializes nothing until promote moves it in (<a class="link" href="#environment-depth">§ Depth</a>).</p>
+than one segment below the code dir.</p>
 <p class="docs-note">A root on an earlier layout generation is doctor's <code class="code">legacy_layout</code> finding, and
 <code class="code">grove doctor --fix</code> migrates it in place
-(<a class="link" href="api.html#doctor"><code class="code">api.html</code> § Doctor</a>).</p>
+(<a class="link" href="api.html#doctor">api § Doctor</a>).</p>
 </div>
 </section>
 
@@ -192,13 +183,13 @@ materializes nothing until promote moves it in (<a class="link" href="#environme
 <h2 class="h2">The trunk</h2>
 </header>
 <div class="stack">
-<p class="docs-note">The trunk is the checkout of the branch a root integrates on, named by <code class="code">worktrees::name_for(branch)</code> exactly as every other checkout is
-(<code class="code">canary</code> → <code class="code">canary/</code>, <code class="code">release/2</code> → <code class="code">release-2/</code>), and what tells it apart from its
+<p class="docs-note">The trunk's checkout is named by <code class="code">worktrees::name_for(branch)</code> like every other
+(<code class="code">canary</code> → <code class="code">canary/</code>, <code class="code">release/2</code> → <code class="code">release-2/</code>); what tells it apart from its
 siblings is that the manifest points at it.</p>
 <p class="docs-note"><code class="code">roots::trunk(home, slug) -&gt; Trunk { branch, name, dir }</code> is the one resolution, and
 nothing else spells the trunk's path. Desired state is read first — the root's <code class="code">trunk</code> key
 when it declares one — else the bare's <code class="code">HEAD</code>, which reconcile sets from that same
-declaration, so an adopted root has a trunk too and a fresh <code class="code">trunk</code> edit resolves before
+declaration (<code class="code">git::set_head</code>), so an adopted root has a trunk too and a fresh <code class="code">trunk</code> edit resolves before
 convergence runs. A manifest that cannot be read is an error, never a fall-back to
 <code class="code">HEAD</code> (<code class="code">trunk_reads_the_declaration_and_falls_back_to_the_bares_head</code>).</p>
 <p class="docs-note"><code class="code">roots::trunk_dir</code> is the same lookup for a caller with nowhere to put a failure — a
@@ -214,18 +205,18 @@ a no-op once it has run:</p>
 where a <code class="code">tree remove</code> deletes it;</li>
 <li>the trunk's checkout is <strong>created</strong> when nothing is there, an ordinary <code class="code">git worktree add</code>
 from the bare;</li>
-<li><code class="code">HEAD</code> is <strong>moved</strong> onto the trunk branch, so actual state answers the declaration —
+<li><code class="code">HEAD</code> is <strong>moved</strong> onto the trunk branch —
 after a share pass, since <code class="code">HEAD</code> is the one record of which links went through the old
 trunk, and only once that pass carried every share without an error
 (<a class="link" href="#environment-never-clobber">§ Never clobber</a>).</li>
 </ul>
-<p class="docs-note" id="trunk-no-trunk-is-ever-deleted-by-a-trunk-change"><strong>No trunk is ever deleted by a trunk change.</strong> The previous trunk stays checked out where
+<p class="docs-note"><strong>No trunk is ever deleted by a trunk change.</strong> The previous trunk stays checked out where
 it is, and the worktree reconcile that follows adopts it into <code class="code">worktrees.&lt;name&gt;</code> — an
 ordinary worktree from then on.
 <code class="code">a_trunk_change_creates_the_new_checkout_and_adopts_the_old_one</code> and
 <code class="code">a_declared_worktree_on_the_new_trunk_branch_becomes_the_trunk</code> pin the two directions.</p>
 <p class="docs-note">The branch is proved to exist before anything is written, so a typo'd <code class="code">trunk</code> leaves the
-root exactly as it was rather than minting the typo as a branch. A <em>declared</em> worktree
+root as it was rather than minting the typo as a branch. A <em>declared</em> worktree
 already occupying the new trunk's directory on a different branch is two checkouts asking
 for one path: reconcile refuses, naming both.</p>
 </div>
@@ -238,28 +229,27 @@ for one path: reconcile refuses, naming both.</p>
 <div class="stack">
 <p class="docs-note"><code class="code">worktrees::reconcile(home, slug)</code> converges declared against actual and <strong>never deletes</strong>:</p>
 <ul class="claims stack" role="list">
-<li id="reconcile-is-two-way-and-additive-declared-not-in-git"><strong>declared, not in git</strong> → <code class="code">git worktree add</code> at <code class="code">&lt;code&gt;/&lt;name&gt;</code> on the declared branch
+<li><strong>declared, not in git</strong> → <code class="code">git worktree add</code> at <code class="code">&lt;code&gt;/&lt;name&gt;</code> on the declared branch
 (from <code class="code">base</code> when the declaration records one). A recreate git refuses is reported as
 <code class="code">failed</code> with git's reason, not silently dropped.</li>
-<li id="reconcile-is-two-way-and-additive-in-git-not-declared"><strong>in git, not declared</strong> → written into the manifest as <code class="code">adopted</code>, with no <code class="code">base</code>
+<li><strong>in git, not declared</strong> → written into the manifest as <code class="code">adopted</code>, with no <code class="code">base</code>
 (the fork point is unknown).</li>
-<li id="reconcile-is-two-way-and-additive-both"><strong>both</strong> → nothing.</li>
+<li><strong>both</strong> → nothing.</li>
 </ul>
 <p class="docs-note">The trunk is never one of the three: <code class="code">worktrees::adoptable_name</code> excludes the root's own
-checkout by name, so it is neither adopted into <code class="code">worktrees</code> nor recreated as one. The
-checkout a trunk change left behind is not the trunk any more, so it <em>is</em> adopted, like any
-other undeclared branch-carrying checkout.</p>
+checkout by name. The
+checkout a trunk change left behind is not the trunk any more, so it <em>is</em> adopted.</p>
 <p class="docs-note">Git-level ghosts are pruned first. A worktree directory removed out of band leaves a
 <code class="code">prunable</code> registration that makes git report it as still present (masking the
 declared-but-missing case, so the recreate never fires) and refuses a re-<code class="code">add</code> at that path.
-Pruning clears both, and deletes nothing real — the working tree is already gone.</p>
+Pruning clears both, and deletes nothing real.</p>
 <p class="docs-note">Adoption needs a branch to record, so a <strong>detached</strong> checkout is never adopted. A <em>declared</em>
-detached worktree is left entirely alone: present, so no recreate; branchless, so no
+detached worktree is left alone: present, so no recreate; branchless, so no
 adoption. <code class="code">worktrees::actual</code> retains detached checkouts with <code class="code">branch: None</code>.</p>
 <p class="docs-note"><code class="code">worktrees::list</code> is the declared ⋈ actual join a UI draws: every declared worktree with
 whether git has it, plus every undeclared branch-carrying one, each with its own
 <code class="code">git status</code> drift. <code class="code">branch</code> is what the manifest declares; <code class="code">status.branch</code> is what is
-actually checked out, and the two disagreeing is drift a dashboard flags and doctor reports
+checked out, and the two disagreeing is drift a dashboard flags and doctor reports
 as a <code class="code">worktree</code>/<code class="code">mismatch</code> check. A <code class="code">git status</code> that fails is swallowed to <code class="code">None</code> — one
 wedged checkout must not blank the whole list.</p>
 </div>
@@ -279,34 +269,33 @@ then materialize its shares. A <code class="code">present</code> root re-reconci
 <code class="code">grove_ops::apply</code> (the offline <code class="code">grove apply</code>) relies on that to report a failed root
 beside its healthy neighbours.</p>
 <p class="docs-note">A root that nests with another declared root — a hand edit <code class="code">add_root</code> never saw —
-is <code class="code">failed</code> naming the other before anything is claimed, created or deleted, since its
-directories are the other's: a clone would write into the other's bare and a failed
+is <code class="code">failed</code> naming the other before anything is claimed, created or deleted:
+a clone would write into the other's bare and a failed
 realize's cleanup would delete it.</p>
 <p class="docs-note">A root that is not already present is decided by reading <em>both</em> of its directories, not
-the manifest: a bare that is not at <code class="code">roots/&lt;slug&gt;/bare</code> is not the same as nothing being
-there. Four answers, least destructive first; only the last two write:</p>
+the manifest. Four answers, least destructive first; only the last two write:</p>
 <ol class="steps">
-<li id="root-realization-refuse-a-root-on-an-earlier-layout-generation"><strong>Refuse a root on an earlier layout generation.</strong> Its bare sits inside the code dir,
+<li><strong>Refuse a root on an earlier layout generation.</strong> Its bare sits inside the code dir,
 so every probe the clone arm makes reads <em>missing</em> against it and a clone would lay a
 second root beside the first. The outcome is <code class="code">failed</code> with "run <code class="code">grove doctor --fix</code>
 to migrate it in place". <code class="code">grove_ops::layout</code> is the one spelling of the superseded names,
 read by both doctor's <code class="code">legacy_layout</code> finding and the realizer.</li>
-<li id="root-realization-refuse-an-occupied-code-dir"><strong>Refuse an occupied code dir.</strong> A code dir holds checkouts and only checkouts, so
-anything already in it is somebody's and a clone would interleave grove's layout with
+<li><strong>Refuse an occupied code dir.</strong> Anything already in it is somebody's, and a clone
+would interleave grove's layout with
 theirs: the outcome is <code class="code">failed</code> naming the entries. Occupied means <em>anything</em> but
 <code class="code">.DS_Store</code>. The legacy check comes first because a legacy root's own entries would trip
 this one with the less useful answer.</li>
-<li id="root-realization-re-add-the-trunk"><strong>Re-add the trunk</strong> when the bare is there and its checkout is gone — it vanished out
+<li><strong>Re-add the trunk</strong> when the bare is there and its checkout is gone — it vanished out
 of band (a stray <code class="code">rm</code>, a <code class="code">git worktree prune</code>), or a clone crashed between the bare and the trunk.
 Prune, then <code class="code">git worktree add</code> from the bare, touching nothing else under the root. It is <strong>refused</strong> when the bare carries other live
 worktrees — a user's checkouts, possibly with uncommitted work — as <code class="code">failed</code> with
 "recreate it, or <code class="code">grove clone remove</code> the root". That check fails safe: if
-<code class="code">git worktree list</code> errors at all, grove assumes worktrees may exist and refuses. Two
+<code class="code">git worktree list</code> errors, grove assumes worktrees may exist and refuses. Two
 exclusions keep the count honest, and they need different tests: the trunk being
 recovered, matched by the basename that names it in the code dir, and the warm-pool
 slots, matched by path — a slot is registered under <code class="code">roots/&lt;slug&gt;/pool/</code>, where its
 <code class="code">slot-N</code> basename names nothing in the code dir.</li>
-<li id="root-realization-clone"><strong>Clone</strong>, which is a root's first realization and, when the bare cannot produce a
+<li><strong>Clone</strong>, which is a root's first realization and, when the bare cannot produce a
 worktree at all, its re-clone. A re-clone deletes both of the root's directories first,
 so it happens <strong>only if the code dir holds nothing but <code class="code">.DS_Store</code></strong> and the bare
 holds no branch it cannot prove pushed (a bare without remote-tracking refs proves none) and no
@@ -315,8 +304,9 @@ holds no branch it cannot prove pushed (a bare without remote-tracking refs prov
 </ol>
 <p class="docs-note">A refusal is an <code class="code">Applied</code> carrying its reason, so it reads the same on both realizers:
 <code class="code">grove apply</code> prints <code class="code">failed  &lt;slug&gt;: &lt;reason&gt;</code> beside the roots that converged, and the
-daemon degrades that root until an operator acts; after <code class="code">grove doctor --fix</code> the engine
-re-derives it as <code class="code">ready</code> on the next event.</p>
+daemon degrades that root, its reason on <code class="code">RootView.error</code> and in <code class="code">grove tree list</code>, until an
+operator acts; after <code class="code">grove doctor --fix</code>, whose route nudges a migrated root, the engine
+re-derives it as <code class="code">ready</code>.</p>
 <p class="docs-note">A clone in flight writes a <code class="code">cloning</code> marker at <code class="code">roots/&lt;slug&gt;/cloning</code> for the length of
 the clone and the worktree and share passes after it: <code class="code">gix</code> materializes the bare with its <code class="code">origin</code> before a byte of the
 transfer lands, and adoption must not read that as a discovery, or an operator's undeclare
@@ -328,8 +318,8 @@ under it, removing the marker once the root is whole; a marker grove cannot open
 <code class="code">failed</code> naming the file. Re-adding a missing trunk claims a marker too, so two realizers
 never repair one root together, and a lock counts only while the marker's path still names
 the inode it was taken on.</p>
-<p class="docs-note">Worktree reconcile and share materialization are best-effort inside <code class="code">reconcile_one</code> — a
-share hiccup must not fail the root — but a worktree the reconcile <em>cannot</em> recreate is
+<p class="docs-note">Worktree reconcile and share materialization are best-effort inside <code class="code">reconcile_one</code>,
+but a worktree the reconcile <em>cannot</em> recreate is
 surfaced on stderr (the CLI prints it, the daemon's log pipeline picks it up).</p>
 </div>
 </section>
@@ -339,8 +329,9 @@ surfaced on stderr (the CLI prints it, the daemon's log pipeline picks it up).</
 <h2 class="h2">Adoption</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Adoption is discovery, and it <strong>never clones</strong>.</p>
-<p class="docs-note"><code class="code">roots::adopt(home)</code> walks <code class="code">$GROVE_HOME/roots/&lt;org&gt;/&lt;repo&gt;</code> — the tree grove owns, never
+<p class="docs-note">Adoption is discovery, and it <strong>never clones</strong>: the watcher runs it
+(<a class="link" href="architecture.html#daemon-watcher">architecture § Watcher</a>) and the engines do the realizing.</p>
+<p class="docs-note"><code class="code">roots::adopt(home)</code> walks <code class="code">$GROVE_HOME/roots/&lt;org&gt;/&lt;repo&gt;</code> — never
 the code tree — and declares any slug whose <code class="code">bare/</code> has an <code class="code">origin</code> remote and is not
 already declared. It:</p>
 <ul class="claims stack" role="list">
@@ -351,15 +342,13 @@ so it is never minted;</li>
 <li>skips a repo with no <code class="code">origin</code> (no URL to record);</li>
 <li>skips a root whose <code class="code">cloning</code> marker is there, lock held or not — a clone in flight, its
 passes, or either crashed;</li>
-<li id="adoption-never-overwrites-a-declared-url"><strong>never overwrites a declared URL</strong>;</li>
+<li><strong>never overwrites a declared URL</strong>;</li>
 <li>is best-effort per repo — one failure does not abort the rest;</li>
 <li>canonicalizes the manifest at the end, so a pure hand-edit reorder is normalized even
 when the pass declared nothing.</li>
 </ul>
-<p class="docs-note">The watcher runs <code class="code">adopt</code> on every manifest save and at boot, then publishes
-<code class="code">roots_changed</code>. The engines do the realizing.</p>
 <p class="docs-note">A code dir with no root directory behind it is <strong>not</strong> adoptable — no bare, no URL.
-<code class="code">grove doctor</code> reports it as <code class="code">orphan_code</code>, report-only (<a class="link" href="api.html#doctor"><code class="code">api.html</code> § Doctor</a>).</p>
+<code class="code">grove doctor</code> reports it as <code class="code">orphan_code</code> (<a class="link" href="api.html#doctor">api § Doctor</a>).</p>
 </div>
 </section>
 
@@ -385,8 +374,8 @@ on the route).</p>
 <code class="code">add_root</code>'s refusal — naming the other and telling the operator to undeclare one in the
 manifest. <code class="code">--force</code> discards the operator's own unsaved work, never another root's tree.</p>
 <p class="docs-note">Past every guard it deletes <strong>both</strong> of the root's directories — <code class="code">roots/&lt;slug&gt;</code> and
-<code class="code">code/&lt;slug&gt;</code> — and <em>then</em> removes the manifest entry. Both, because nothing of a root may
-survive either tree. Each is deleted only if it is there, since a declared-but-unrealized root has
+<code class="code">code/&lt;slug&gt;</code> — and <em>then</em> removes the manifest entry.
+Each is deleted only if it is there, since a declared-but-unrealized root has
 neither. <code class="code">remove_undeclares_and_deletes</code> pins both halves gone.</p>
 <p class="docs-note">Undeclaring first would let the watcher's <code class="code">adopt</code> re-declare the still-present bare
 and the engine re-clone it. A partial <code class="code">remove_dir_all</code> failure propagates before the undeclare,
@@ -395,9 +384,8 @@ so doctor and reconcile report a broken root rather than adopt bringing it back.
 <strong>git first, then undeclare</strong>. Removing the manifest entry first would let the next reconcile
 re-adopt the still-registered worktree. When the directory is already gone out of band,
 grove prunes the stale git registration so the removal is git-visible before the undeclare.
-The git remove is never forced, and git counts shares as untracked files, so <code class="code">env::unlay</code>
-first takes back what grove laid there (<a class="link" href="#environment-removal">§ Removal</a>); a
-user's untracked file still refuses it, and the shares are laid again.</p>
+The git remove is never forced, so <code class="code">env::unlay</code>
+first takes back the shares grove laid there (<a class="link" href="#environment-removal">§ Removal</a>).</p>
 <p class="docs-note">Removing a root through the API pokes the watcher afterwards: a removed root's engine is
 torn down by the reconcile pass that follows, never by an explicit stop call. Removing a
 worktree sends no nudge — a worktree has no engine.</p>
@@ -415,7 +403,7 @@ tracking ref, prune warm-pool slots stranded at a pre-sync tip, and report.</p>
 <p class="docs-note">The branch is the manifest's trunk, not the bare's <code class="code">HEAD</code>, so a sync between a
 <code class="code">trunk</code> edit and its reconcile fetches the new one
 (<code class="code">sync_fetches_and_fast_forwards_the_declared_trunk</code>).</p>
-<p class="docs-note" id="sync-it-never-forces"><strong>It never forces.</strong> A trunk follows its remote unless it carries local commits; uncommitted edits ride across the fast-forward, and only one an incoming commit would overwrite stops it. Either is a
+<p class="docs-note"><strong>It never forces.</strong> A trunk follows its remote unless it carries local commits; uncommitted edits ride across the fast-forward, and only one an incoming commit would overwrite stops it. Either is a
 <em>reported</em> outcome, not a reset: <code class="code">SyncReport::trunk</code> is <code class="code">updated</code>, <code class="code">already_current</code>,
 <code class="code">diverged</code>, or <code class="code">dirty</code>, and the daemon turns the latter two into the snapshot's <code class="code">sync_note</code>.
 Syncing a root with nothing on disk is <code class="code">not_ready</code> — a transient code, so the engine retries
@@ -437,7 +425,7 @@ observed count is <code class="code">worktrees::pool_count</code>, which counts 
 sits <em>strictly</em> under <code class="code">pool::pool_dir</code> — strictly, because a worktree registered at the
 pool directory itself would otherwise count as a slot and, being the lowest path, be the
 one <code class="code">promote</code> picked up and moved.</p>
-<p class="docs-note" id="warm-pool-who-claims-a-slot"><strong>Who claims a slot:</strong> the realizer, not a caller. <code class="code">worktrees::create</code> (the offline
+<p class="docs-note"><strong>Who claims a slot:</strong> the realizer, not a caller. <code class="code">worktrees::create</code> (the offline
 <code class="code">grove tree add</code>) and <code class="code">worktrees::reconcile</code> (what the engine runs after a
 declare-and-nudge, and over a hand-edited manifest) both try <code class="code">pool::promote</code> first and
 cold-create on <code class="code">Cold</code>, so every entry point redeems the pool.</p>
@@ -449,7 +437,7 @@ ghosts first, since a slot directory removed out of band leaves a <code class="c
 that would fail every future add at that path. A missing bare is an error: the engine only
 fills a <code class="code">ready</code> root.</p>
 <p class="docs-note">Slots get <strong>no shares</strong> (<a class="link" href="#environment-depth">§ Depth</a>). <code class="code">worktrees::actual</code>'s path-based
-exclusion keeps slots out of the declared set entirely, regardless of branch or
+exclusion keeps slots out of the declared set, regardless of branch or
 detachment: a slot path does not strip under the code dir, so no basename of it is ever
 read as a checkout.</p>
 <p class="docs-note"><code class="code">pool::promote(home, slug, name, branch, base)</code>:</p>
@@ -463,14 +451,14 @@ strip git's gitdir pointers; worktree pointers are absolute, so crossing from
 <li>declares it in the manifest;</li>
 <li>materializes the root's shares, now that it is at canonical depth.</li>
 </ol>
-<p class="docs-note" id="warm-pool-attach-before-move"><strong>Attach before move</strong> is what makes promote convergent under interruption. Any worktree
+<p class="docs-note"><strong>Attach before move</strong> is what makes promote convergent under interruption. Any worktree
 that ever reaches <code class="code">&lt;code&gt;/&lt;name&gt;</code> already carries a branch, so a moved-but-undeclared one
 is adopted by <code class="code">worktrees::reconcile</code> — there is no window in which a <em>detached</em> orphan is
 stranded at the user path, which reconcile could neither adopt nor recreate. An attach
 failure (the branch is checked out elsewhere) leaves the slot cleanly detached and reusable.</p>
-<p class="docs-note">A promote never clobbers an existing <code class="code">&lt;code&gt;/&lt;name&gt;</code>: that is <code class="code">Promotion::Cold(Conflict)</code>.
-An empty pool is <code class="code">Promotion::Cold(Empty)</code>. Neither is an error — both tell the realizer to
-cold-create.</p>
+<p class="docs-note"><code class="code">Promotion::Cold</code> is not a failure but the signal to cold-create, so no caller chooses
+between warm and cold: <code class="code">Promotion::Cold(Conflict)</code> when <code class="code">&lt;code&gt;/&lt;name&gt;</code> exists — a promote
+never clobbers it — and <code class="code">Promotion::Cold(Empty)</code> for an empty pool.</p>
 </div>
 </section>
 
@@ -481,7 +469,7 @@ cold-create.</p>
 <div class="stack">
 <p class="docs-note"><code class="code">grove-ops</code> serializes the manifest, not git: one git writer per root is the caller's to
 supply, and in the daemon it is that root's lane
-(<a class="link" href="architecture.html#daemon-lanes"><code class="code">architecture.html</code> § Lanes</a>).</p>
+(<a class="link" href="architecture.html#daemon-lanes">architecture § Lanes</a>).</p>
 </div>
 </section>
 
@@ -504,14 +492,12 @@ sync, remove — is <code class="code">crates/grove-daemon/tests/scenario.rs</co
 <p class="docs-note">A root's worktrees are separate checkouts of one repository, so each starts without the
 untracked files a developer's trunk accumulated — <code class="code">.env</code>, a local config, a credentials
 file. <strong>Shares</strong> close that gap: a root declares files it wants present in every worktree,
-and grove materializes them.</p>
-<p class="docs-note"><code class="code">grove_ops::env</code> is the sole owner of share filesystem mutation. Nothing else in the tree
-creates, repoints, or removes a share.</p>
+and grove materializes them. <code class="code">grove_ops::env</code> is the sole owner of share filesystem mutation.</p>
 <h3 class="h3" id="environment-declaring">Declaring</h3>
-<pre class="snippet"><code>[roots."owner/name".env]
-_.symlink = [".env", "config/app.json"]   # live: a link to the trunk's copy
-_.copy    = ["config/local.json"]         # seeded once: an independent real file
-</code></pre>
+<p class="docs-note"><code class="code">_.symlink</code>/<code class="code">_.copy</code> under <code class="code">[roots."owner/name".env]</code> are TOML <em>dotted keys</em>
+nesting as <code class="code">env</code> → <code class="code">_</code> → <code class="code">symlink</code>, not
+literal <code class="code">"_.symlink"</code> keys — mise's <code class="code">_</code> directive-namespace convention. <code class="code">_.setup</code>, a
+per-worktree setup command, is reserved and not implemented.</p>
 <div class="table-wrap">
 <table data-table>
 <thead><tr><th></th><th><code class="code">_.symlink</code></th><th><code class="code">_.copy</code></th></tr></thead>
@@ -532,15 +518,13 @@ is never overwritten and never collected.</p>
 <code class="code">_.symlink</code> precedence.</p>
 <h3 class="h3" id="environment-source-is-the-trunk">The source is the trunk</h3>
 <p class="docs-note">Every share's source is <code class="code">&lt;trunk&gt;/&lt;p&gt;</code> — the trunk checkout, resolved once per pass through
-<code class="code">roots::trunk</code> and named by its branch like every other checkout in the code dir (see
-<a class="link" href="#trunk">§ The trunk</a>). That is what makes a symlink share <em>live</em>: the worktree
+<code class="code">roots::trunk</code>. That is what makes a symlink share <em>live</em>: the worktree
 link and the operator's own trunk copy are the same file.</p>
 <p class="docs-note">A source pass runs first, per declared share, and creates <code class="code">&lt;trunk&gt;/&lt;p&gt;</code> empty when it is
 missing. A real file or a pre-made directory already there <strong>is</strong> the source and is left
 alone.</p>
-<p class="docs-note" id="environment-d5"><strong>A user symlink at the source is read through, never replaced.</strong> A symlink where the
-source belongs is the user's own choice of source (<code class="code">&lt;trunk&gt;/.env → ~/secrets/env</code>), and
-grove respects it: a <code class="code">_.symlink</code> share reads <em>through</em> it (worktree → <code class="code">&lt;trunk&gt;/&lt;p&gt;</code> → the
+<p class="docs-note"><strong>A user symlink at the source is read through, never replaced.</strong> It is the user's own
+choice of source (<code class="code">&lt;trunk&gt;/.env → ~/secrets/env</code>): a <code class="code">_.symlink</code> share reads <em>through</em> it (worktree → <code class="code">&lt;trunk&gt;/&lt;p&gt;</code> → the
 user's target), and a <code class="code">_.copy</code> share's <code class="code">NOFOLLOW</code> source open refuses it downstream, so the
 copy is reported per worktree rather than silently following a redirect. Only a non-file,
 non-dir, non-symlink oddity (a fifo, a socket) is replaced, and only because it sits inside
@@ -576,7 +560,7 @@ before and after, as <code class="code">--dry-run</code> promises and
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">--fix</code> has no bearing on a copy. A copy that would be seeded from a source that is no regular
+<p class="docs-note">A copy that would be seeded from a source that is no regular
 file is an <code class="code">error</code> row in the plan, so <code class="code">diagnose</code> reports it as <code class="code">materialize</code> does.</p>
 <h4 class="h3" id="environment-gc-on-undeclare">GC on undeclare</h4>
 <p class="docs-note">A worktree top-level entry that is a symlink to <code class="code">../&lt;trunk&gt;/&lt;name&gt;</code> for a <code class="code">&lt;name&gt;</code> no longer
@@ -584,8 +568,8 @@ declared is an orphan and is removed (<code class="code">gc</code>). <code class
 target. A real file — including a <code class="code">_.copy</code>'s seeded file — or a symlink pointing anywhere
 else is left alone. GC is top-level only; nested-share GC is not implemented.</p>
 <h4 class="h3" id="environment-removal">Removal</h4>
-<p class="docs-note"><code class="code">worktrees::remove</code> never forces <code class="code">git worktree remove</code>, which refuses over untracked files —
-and a share the repo does not ignore is one. <code class="code">env::unlay</code> first takes back, at each declared
+<p class="docs-note"><code class="code">git worktree remove</code> refuses over untracked files,
+and a share the repo does not ignore is one. So <code class="code">env::unlay</code> first takes back, at each declared
 share path, a grove-shaped link or a real file byte-identical to its trunk source: both are
 data-free. A path git tracks in that worktree (one <code class="code">git ls-files</code> for all share paths) is
 git's, never taken — in a clean worktree it always equals the trunk's, and unlinking it
@@ -626,23 +610,22 @@ is a <code class="code">conflict</code>, never repointed into whatever occupies 
 (<code class="code">a_refused_trunk_change_leaves_links_through_the_old_trunk_alone</code>); and while the change
 is pending — <code class="code">HEAD</code> off the declared trunk — a source missing from the new trunk is an
 error row, its missing parents uncreated, never created empty for the next <code class="code">carry</code> to take as real.</p>
-<p class="docs-note">A real file, a directory, or a foreign symlink is reported as <code class="code">conflict</code> and left exactly
-as it was. <code class="code">grove doctor</code> exits <strong>5</strong> on any unresolved conflict, which makes it a usable
+<p class="docs-note">A real file, a directory, or a foreign symlink is reported as <code class="code">conflict</code> and left
+as it was. <code class="code">grove doctor</code> exits <strong>5</strong> on any unresolved conflict, a usable
 CI gate even under <code class="code">--dry-run</code>.</p>
-<p class="docs-note"><code class="code">--fix</code> is the operator's explicit override, and it still does not destroy anything: the
+<p class="docs-note"><code class="code">--fix</code> is the operator's explicit override, and it still destroys nothing: the
 real file is <code class="code">renameat</code>'d to the first free <code class="code">&lt;leaf&gt;.grove-bak</code>, <code class="code">&lt;leaf&gt;.grove-bak-1</code>, …
-(never over a prior backup), and only then is the link created.</p>
-<p class="docs-note">The backup rename runs unlocked; the root's lane serializes it.</p>
+(never over a prior backup), and only then is the link created.
+The backup rename runs unlocked; the root's lane serializes it.</p>
 <h3 class="h3" id="environment-security-posture">Security posture</h3>
 <p class="docs-note">Two independent gates, string and filesystem.</p>
-<p class="docs-note" id="environment-string-gate"><strong>The string gate</strong> is <code class="code">manifest::validate_share_path</code>, applied at <code class="code">list_shares</code>, so only
-canonical, traversal-free paths reach the materializer: relative, <code class="code">Normal</code> components only,
-no segment beginning with <code class="code">-</code>, no <code class="code">.</code>/empty/trailing-<code class="code">/</code> segments, and no dotted first
-segment once the path nests — the dot rule (<a class="link" href="#manifest-validation">§ Validation</a>), which keeps
+<p class="docs-note"><strong>The string gate</strong> is <code class="code">manifest::validate_share_path</code>
+(<a class="link" href="#manifest-validation">§ Validation</a>), applied at <code class="code">list_shares</code>, so only
+canonical, traversal-free paths reach the materializer. Its dot rule keeps
 a share from reaching down into a dotted directory while leaving <code class="code">.env</code> a share like any
 other. Canonicality matters beyond traversal: the link pass and the GC pass derive paths
 differently, so a non-canonical stored string would let them disagree about the same share.</p>
-<p class="docs-note" id="environment-filesystem-gate"><strong>The filesystem gate</strong> is a dirfd-pinned <code class="code">O_NOFOLLOW</code> descent. Every component of a share
+<p class="docs-note"><strong>The filesystem gate</strong> is a dirfd-pinned <code class="code">O_NOFOLLOW</code> descent. Every component of a share
 path <em>within</em> the worktree is opened with <code class="code">openat(NOFOLLOW)</code> from a pinned dirfd, so a
 symlinked parent (<code class="code">config → /etc</code>) trips <code class="code">ELOOP</code> and can never redirect a write outside the
 worktree. <code class="code">open_dir_nofollow</code> is the only place a parent component is opened — the one place
@@ -650,8 +633,7 @@ worktree. <code class="code">open_dir_nofollow</code> is the only place a parent
 lstat → create TOCTOU, and the leaf write is a relative-target temp plus a same-dir
 <code class="code">rename(2)</code> on that fd. The base worktree and trunk directories themselves sit under the
 grove-controlled <code class="code">$GROVE_HOME</code> and are opened <code class="code">NOFOLLOW</code> on their final component.</p>
-<p class="docs-note">No <code class="code">unsafe</code>, no <code class="code">libc</code> — the syscalls come from <code class="code">rustix</code>, and the workspace forbids
-<code class="code">unsafe_code</code>.</p>
+<p class="docs-note">No <code class="code">unsafe</code>, no <code class="code">libc</code>: the syscalls come from <code class="code">rustix</code>.</p>
 <p class="docs-note"><code class="code">materialize_refuses_a_destination_under_a_symlinked_parent</code>,
 <code class="code">copy_refuses_a_destination_under_a_symlinked_parent</code> and
 <code class="code">ensure_source_refuses_a_symlink_redirect_in_the_trunk</code> are the regression guards.</p>
@@ -660,8 +642,7 @@ grove-controlled <code class="code">$GROVE_HOME</code> and are opened <code clas
 the trunk. The link target is built as one <code class="code">..</code> per path component plus <code class="code">&lt;trunk&gt;/&lt;p&gt;</code>,
 which is correct exactly one level under the code dir.</p>
 <p class="docs-note">Warm-pool slots get no shares: under <code class="code">roots/&lt;slug&gt;/pool/slot-N</code> the target resolves
-inside the pool. <code class="code">pool::promote</code> materializes after the move into the code dir
-(<code class="code">fill_materializes_no_shares_in_slots</code>).</p>
+inside the pool (<code class="code">fill_materializes_no_shares_in_slots</code>).</p>
 <h3 class="h3" id="environment-where-materialization-is-wired">Where materialization is wired</h3>
 <div class="table-wrap">
 <table data-table>
@@ -674,19 +655,18 @@ inside the pool. <code class="code">pool::promote</code> materializes after the 
 </tbody>
 </table>
 </div>
-<p class="docs-note">The pass is best-effort: one bad share or unopenable worktree is an <code class="code">error</code> row, never
+<p class="docs-note">Best-effort: one bad share or unopenable worktree is an <code class="code">error</code> row, never
 an aborted batch, a failed checkout or a failed reconcile; doctor and the next reconcile retry it.</p>
 <p class="docs-note">Only <strong>present</strong> worktrees are visited (<code class="code">worktrees::list</code>, filtered on <code class="code">present</code>), and the
-trunk — the share <em>source</em> — is never treated as one of them. A root whose trunk is missing
+trunk — the share <em>source</em> — is never one of them. A root whose trunk is missing
 contributes a single <code class="code">error</code> row — "trunk missing — clone/realize the root first" — rather
 than a per-share pile.</p>
 <h3 class="h3" id="environment-report">The report</h3>
 <p class="docs-note"><code class="code">ShareOutcome { slug, worktree?, path, status, reason? }</code> is one row per share per
 location; <code class="code">worktree</code> is absent for a source-level row. It is the <code class="code">report</code> array of
-<code class="code">POST /api/doctor</code> and of the offline <code class="code">grove doctor</code>, and <code class="code">reason</code> carries the prose for a
+<code class="code">POST /api/doctor</code> and of the offline <code class="code">grove doctor</code>, whose exit verdict comes from it alone
+(<a class="link" href="api.html#doctor">api § Doctor</a>); <code class="code">reason</code> carries the prose for a
 conflict or an error.</p>
-<p class="docs-note"><code class="code">grove doctor</code>'s exit verdict comes from this report alone
-(<a class="link" href="api.html#doctor"><code class="code">api.html</code> § Doctor</a>).</p>
 </div>
 </section>
 

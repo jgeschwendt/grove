@@ -41,10 +41,7 @@
 <header class="stack">
   <p class="eyebrow">Architecture</p>
   <!-- ※ doc-gate -->
-  <p class="lead docs-lead">Grove cultivates git worktrees. <code class="code">manifest.toml</code> declares desired state, git on disk is
-actual state, and grove converges actual toward desired — additively, never destroying a
-human's or an agent's work.</p>
-  <p class="docs-note">One Rust workspace, one shipped executable. <code class="code">grove serve</code> <em>is</em> the daemon; every other
+  <p class="lead docs-lead">One Rust workspace, one shipped executable: <code class="code">grove serve</code> <em>is</em> the daemon, and every other
 subcommand is the CLI.</p>
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#four-crates">four crates</a>
@@ -79,7 +76,7 @@ subcommand is the CLI.</p>
 </code></pre>
 <p class="docs-note">Dependencies run one way: <code class="code">grove-ops</code> ← <code class="code">grove-api</code> ← <code class="code">grove-daemon</code> ← <code class="code">grove</code>. <code class="code">grove</code>
 also depends on <code class="code">grove-ops</code> and <code class="code">grove-api</code> directly, so the offline realizer and the
-API client speak the same types the daemon serves. Edition 2024, resolver 3,
+API client speak the types the daemon serves. Edition 2024, resolver 3,
 <code class="code">unsafe_code = "forbid"</code> workspace-wide, <code class="code">clippy::pedantic</code> warn-by-default with named
 opt-outs (<code class="code">Cargo.toml</code>).</p>
 </div>
@@ -90,22 +87,15 @@ opt-outs (<code class="code">Cargo.toml</code>).</p>
 <h2 class="h2">Files are authoritative</h2>
 </header>
 <div class="stack">
-<p class="docs-note">There is no database. Everything the daemon holds in memory is a cache:</p>
-<ul class="claims stack" role="list">
-<li>a root's engine status (<code class="code">unknown | missing | ready | degraded | cloning | unavailable</code>)
-is re-derived from disk on every roots-changed event, and from scratch on restart;</li>
-<li>the warm-pool count is a hint — <code class="code">pool.fill</code> re-observes disk before it mutates, so a
-stale hint costs at most one no-op fill;</li>
-<li>the log ring is a bounded tail of what this process said, not a record.</li>
-</ul>
-<p class="docs-note">A daemon may be killed and restarted with only the filesystem intact; an abandoned clone is
-re-derived from disk on the next boot.</p>
+<p class="docs-note">There is no database: everything the daemon holds in memory — engine status, the warm-pool
+count, the log ring — is a cache
+(<a class="link" href="index.html#layout">the root layout</a>).</p>
 <p class="docs-note">A root's actual state is both of its directories: <code class="code">roots/&lt;slug&gt;/</code>, everything grove
 owns, and <code class="code">code/&lt;slug&gt;/</code>, checkouts only. Realization reads both and refuses, rather than
 clones beside, a legacy layout or an occupied code dir
-(<a class="link" href="worktrees.html#root-realization"><code class="code">worktrees.html</code> § Root realization</a>).
+(<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>).
 <code class="code">grove_ops::manifest</code> owns the manifest; the CLI edits it offline and the daemon in-process
-(<a class="link" href="worktrees.html#manifest"><code class="code">worktrees.html</code> § The manifest</a>).</p>
+(<a class="link" href="worktrees.html#manifest">worktrees § The manifest</a>).</p>
 </div>
 </section>
 
@@ -115,7 +105,7 @@ clones beside, a legacy layout or an occupied code dir
 </header>
 <div class="stack">
 <p class="docs-note">Declaration is universal — the manifest is written by whoever runs the command.
-Realization is not: it belongs to a running daemon whenever one answers, and to the CLI
+Realization belongs to a running daemon whenever one answers, and to the CLI
 only when none does.</p>
 <p class="docs-note">Every command that <em>delegates</em> a state change probes <code class="code">GET /api/health</code> first and reads
 the answer three ways (<code class="code">grove::api::Reachability</code>):</p>
@@ -136,8 +126,7 @@ the answer three ways (<code class="code">grove::api::Reachability</code>):</p>
 error, means something is there and slow; realizing in-process against it would race
 that daemon into a dual clone. A destructive op has no declare-only form, so <code class="code">Busy</code>
 refuses it.</p>
-<p class="docs-note"><code class="code">sync</code> is a git write on the root, so it has nothing to declare and refuses on <code class="code">Busy</code>
-like a remove. On <code class="code">Up</code> the daemon only accepts it, so the outcome is read from
+<p class="docs-note"><code class="code">sync</code> is a git write on the root, so it has nothing to declare and <code class="code">Busy</code> refuses it too. On <code class="code">Up</code> the outcome is read from
 <code class="code">grove tree list</code> or the event stream; offline it prints the report. A diverged or dirty
 trunk is a report, exit 0, on both arms.</p>
 <p class="docs-note"><code class="code">tree list</code> never fails on the daemon's account: a read has no realizer to race, so a
@@ -190,13 +179,7 @@ completion however long its caller waits.</p>
 registry lock, so no job reaches a lane that has decided to die. <code class="code">Lanes::quiesced</code> counts
 accepted-and-unfinished jobs, so a drain can ask whether a git write is still in flight.</p>
 <h3 class="h3" id="daemon-engine">Engine — one driver per declared root</h3>
-<p class="docs-note">One task per root, owning that root's status cache, its single background slot, and its
-pool hint. At most one of reconcile / sync / fill is in flight, chosen in that priority
-order, every condition re-evaluated as level-triggered state on each completion. No
-timers: a failure degrades one root and waits for the next event
-(<a class="link" href="engine.html"><code class="code">engine.html</code></a>).
-<code class="code">engine::RootSet</code> maps declared slugs to running engines and reconciles the map on every
-<code class="code">roots_changed</code>.</p>
+<p class="docs-note">Its own page: <a class="link" href="engine.html">engine</a>.</p>
 <h3 class="h3" id="daemon-watcher">Watcher — discover and announce</h3>
 <p class="docs-note">One task, three triggers, one job. The triggers are the HTTP nudge
 (<code class="code">POST /api/roots/reconcile</code>, and the poke a root removal sends after itself), an optional
@@ -210,33 +193,26 @@ on in <code class="code">Config::from_env</code> unless <code class="code">GROVE
 logs a warning and never fails the boot.</p>
 <h3 class="h3" id="daemon-events-and-logs">Events and logs — two channels, one wire</h3>
 <p class="docs-note"><code class="code">events::EventBus</code> is a bounded (256) tokio <code class="code">broadcast</code> carrying the four <strong>state</strong> events:
-<code class="code">roots_changed</code>, <code class="code">root_sync_changed</code>, <code class="code">task_started</code>, <code class="code">task_finished</code>. Every one is
-level-triggered — "something changed, re-read it" — so a subscriber that falls behind
-loses freshness, never correctness: it is told it lagged and answers by re-reading the
-world. <code class="code">EventBus::publish</code> debug-asserts <code class="code">Event::is_state</code>, so a snapshot or a log line
+<code class="code">roots_changed</code>, <code class="code">root_sync_changed</code>, <code class="code">task_started</code>, <code class="code">task_finished</code>.
+<code class="code">EventBus::publish</code> debug-asserts <code class="code">Event::is_state</code>, so a snapshot or a log line
 cannot reach the bus.</p>
 <p class="docs-note"><code class="code">logs::LogRing</code> is a separate channel: a bounded ring of the last 500 lines plus a
-broadcast of each as it lands, fed by a <code class="code">tracing</code> layer the <em>process</em> installs. A log line
-is not level-triggered (a dropped one is gone), so on the bus a chatty minute would evict
-pending state events. The layer records level, target and message plus whitelisted fields,
-each through a redactor that strips URL userinfo, and drops anything else. Capture level is
+broadcast of each as it lands, fed by a <code class="code">tracing</code> layer the <em>process</em> installs. Its capture level is
 <code class="code">GROVE_LOG_RING</code>, separate from <code class="code">GROVE_LOG</code>
-(<a class="link" href="deployment.html#configuration"><code class="code">deployment.html</code> § Configuration</a>).</p>
-<p class="docs-note"><code class="code">stream</code> is the read surface: <code class="code">snapshot()</code> assembles the one <code class="code">Snapshot</code> shape served both
-as <code class="code">GET /api/roots</code> and as the opening frame of <code class="code">GET /api/events</code>, and <code class="code">pump</code> produces the
-stream — snapshot, then every state event, every log line, and a heartbeat comment every
-15 s of silence, read off the clock seam.</p>
+(<a class="link" href="deployment.html#configuration">deployment § Configuration</a>).</p>
+<p class="docs-note"><code class="code">stream</code> is the read surface: <code class="code">snapshot()</code> assembles the <code class="code">Snapshot</code> and <code class="code">pump</code> the
+stream, its heartbeat read off the clock seam; what both channels put on the wire is
+<a class="link" href="api.html#events">api § Events</a>.</p>
 <h3 class="h3" id="daemon-boot-state-and-guards">Boot state and guards</h3>
 <p class="docs-note"><code class="code">booting → ready → stopping</code>, with a sticky <code class="code">degraded(reason)</code> beside it. The
 watcher's roots read drives it: the first success lifts <code class="code">booting</code>, a failure (a
 <code class="code">manifest.toml</code> that will not parse) degrades with <code class="code">roots unreadable: …</code>, and a later
 success clears that degrade and no other. <code class="code">mark_ready</code> never clears a degrade, so a
 fault recorded during boot survives the ready signal and fails <code class="code">grove upgrade</code>'s health
-smoke (<code class="code">※ boot-degrade-sticky</code>). <code class="code">mark_stopping</code> overrides a degrade.
-<code class="code">uptime_ms</code> is wall-clock, so it counts time asleep.</p>
+smoke (<code class="code">※ boot-degrade-sticky</code>). <code class="code">mark_stopping</code> overrides a degrade.</p>
 <p class="docs-note">Three middleware layers (host, readiness, mutation) wrap every route; with
 <code class="code">config::guard_loopback</code> they are the controls in
-<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded"><code class="code">deployment.html</code> § Posture</a>.</p>
+<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded">deployment § Posture</a>.</p>
 <h3 class="h3" id="daemon-drain">Drain</h3>
 <p class="docs-note"><code class="code">POST /api/daemon/shutdown</code> marks stopping <em>before</em> it answers, then schedules the accept
 loop to stop after a 100 ms grace so the acknowledgement reaches the client; a stop signal
@@ -255,10 +231,9 @@ launches the grove binary detached as <code class="code">&lt;launcher&gt; serve<
 <code class="code">$GROVE_HOME/grove.pid</code>, and gates readiness on <code class="code">GET /api/health</code>. <code class="code">grove off</code> drains over
 the API, then escalates SIGTERM → SIGKILL; the drain goes only to a listener that speaks
 grove for <em>this</em> home. A pid is re-verified (liveness plus a start-time identity token)
-before every escalation signal, so a recycled pid reads as stale. <code class="code">grove reboot</code> is off then
-on. When the launchd agent is loaded for this home, launchd owns the process and off/reboot
+before every escalation signal, so a recycled pid reads as stale. When the launchd agent is loaded for this home, launchd owns the process and off/reboot
 go through <code class="code">launchctl</code>, never a drain raced against <code class="code">KeepAlive</code>'s respawn
-(<a class="link" href="deployment.html#running-it"><code class="code">deployment.html</code> § Running it</a>).</p>
+(<a class="link" href="deployment.html#running-it">deployment § Running it</a>).</p>
 <p class="docs-note">When the daemon's health names another version than the CLI's, one stderr line names both
 and the fix (<code class="code">grove reboot</code>), and the command carries on. A request that failed to connect
 is sent again, up to three sends 100 then 200 ms apart, so a respawning daemon answers it; a
@@ -273,18 +248,10 @@ daemon and got no answer is exit 7, outcome unknown, and never resent.</p>
 </header>
 <div class="stack">
 <p class="docs-note"><code class="code">grove-api</code> is the one place the HTTP shape is written down, and both ends compile against
-it:</p>
-<ol class="steps">
-<li id="wire-contract-one-serializer"><strong>One serializer.</strong> <code class="code">Envelope</code> is the only thing that writes <code class="code">{ok, …}</code>.</li>
-<li id="wire-contract-discrimination-on-ok"><strong>Discrimination on <code class="code">ok</code>.</strong> The envelope is tagged on its boolean, not on which of
-<code class="code">data</code>/<code class="code">error</code> happens to be present, and a body that disagrees with its own tag is a
-decode error.</li>
-<li id="wire-contract-typed-vocabularies"><strong>Typed vocabularies.</strong> Error codes, root status, sync notes, boot status, event names
-and the engine's policy curations are enums, declared through the <code class="code">wire_enum!</code> macro so
-the variant list, the serde spelling and the <code class="code">ALL</code> array are one piece of text.</li>
-</ol>
-<p class="docs-note"><code class="code">contracts/wire-vocab.json</code> pins every vocabulary and payload key set, derived from the
-producing types (<a class="link" href="api.html#vocabulary-fixture"><code class="code">api.html</code> § The vocabulary fixture</a>).</p>
+it: the envelope (<a class="link" href="api.html#envelope">api § The envelope</a>) and the typed vocabularies — error
+codes, root status, sync notes, boot status, event names and the engine's policy curations —
+which <code class="code">contracts/wire-vocab.json</code> pins beside every payload key set
+(<a class="link" href="api.html#vocabulary-fixture">api § The vocabulary fixture</a>).</p>
 </div>
 </section>
 
@@ -313,7 +280,7 @@ an <code class="code">Instant::now()</code> appears outside <code class="code">c
 <code class="code">GROVE_TELEMETRY</code> is set <em>and</em> <code class="code">GROVE_OTLP_TRACES_ENDPOINT</code> names a collector: there is
 no default destination, and either missing yields a no-op handle. Spans carry
 <code class="code">grove.slug</code>; <code class="code">redact_url</code> strips credentials from any URL before it becomes an attribute.</p>
-<p class="docs-note" id="telemetry-wired"><code class="code">grove serve</code> calls <code class="code">telemetry::init</code> after its
+<p class="docs-note"><code class="code">grove serve</code> calls <code class="code">telemetry::init</code> after its
 subscriber and holds the handle until the runtime has drained, so the last batch is flushed. A batch
 processor posts OTLP/HTTP with a JSON body from its own thread, never an op's or the runtime's,
 with an <code class="code">Origin</code> of the endpoint's own origin, under the service name <code class="code">grove</code>. The lane
@@ -332,8 +299,14 @@ error with the failure's message. Snapshot reads emit no span.</p>
 <p class="docs-note"><code class="code">mise run check</code> is format plus lint; <code class="code">mise run test</code> is <code class="code">cargo nextest run --workspace</code>
 plus <code class="code">cargo test --doc --workspace</code>. CI runs exactly those two, plus the
 stele graph gate below.</p>
-<p class="docs-note">Two tiers, by naming convention: a test whose name begins with <code class="code">slow_</code> is excluded by the
+<p class="docs-note">Two tiers, by name: a test whose name begins with <code class="code">slow_</code> is excluded by the
 default nextest profile and included by <code class="code">NEXTEST_PROFILE=ci</code> (<code class="code">.config/nextest.toml</code>).</p>
+<p class="docs-note"><code class="code">crates/grove-ops/tests/harness_meta.rs</code> keeps the harness honest: every test file is
+reachable from <code class="code">mise run test</code>, CI runs the same gate as local, the slow tier is configured
+and inhabited, every wall-clock read goes through the seam, no scratch directory sits in a
+<code class="code">static</code>, and no test hides behind <code class="code">#[ignore]</code>. It reads the committed tree via
+<code class="code">git ls-files</code> through <code class="code">grove_ops::git::git_command</code>, so an inherited <code class="code">GIT_DIR</code> cannot
+redirect it.</p>
 </div>
 </section>
 
@@ -359,12 +332,6 @@ stele build         # recompile the lock and re-stamp each claim's `verified` ma
 neither: it re-stamps freshness, so a gate that ran it would launder staleness. When
 <code class="code">check</code> reports a stale claim, re-read the anchored code, then <code class="code">stele build</code> and commit
 the lock with the change that staled it.</p>
-<p class="docs-note"><code class="code">crates/grove-ops/tests/harness_meta.rs</code> keeps the harness honest: every test file is
-reachable from <code class="code">mise run test</code>, CI runs the same gate as local, the slow tier is configured
-and inhabited, every wall-clock read goes through the seam, no scratch directory sits in a
-<code class="code">static</code>, and no test hides behind <code class="code">#[ignore]</code>. It reads the committed tree via
-<code class="code">git ls-files</code> through <code class="code">grove_ops::git::git_command</code>, so an inherited <code class="code">GIT_DIR</code> cannot
-redirect it.</p>
 </div>
 </section>
 
