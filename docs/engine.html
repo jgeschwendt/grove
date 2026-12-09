@@ -6,14 +6,12 @@
 <title>grove — engine</title>
 <link rel="stylesheet" href="https://gigantic.dev/ui/ui.css" />
 <link rel="stylesheet" href="https://gigantic.dev/ui/docs.css" />
+<script src="https://gigantic.dev/ui/theme.js"></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23476349'/%3E%3Cpath d='M8 3v10M8 7l-3-2M8 9l3-2' stroke='white' stroke-width='1.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
 </head>
 <body data-page="engine">
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
 <!-- Phosphor Icons (regular), MIT (c) 2023 Phosphor Icons — via jgeschwendt/ui icons/ -->
-<symbol id="ph-circle-half" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm8,16.37a86.4,86.4,0,0,1,16,3V212.67a86.4,86.4,0,0,1-16,3Zm32,9.26a87.810,87.810,0,0,1,16,10.54V195.830a87.810,87.810,0,0,1-16,10.54ZM40,128a88.11,88.11,0,0,1,80-87.63V215.63A88.11,88.11,0,0,1,40,128Zm160,50.54V77.46a87.82,87.82,0,0,1,0,101.08Z"/></symbol>
-<symbol id="ph-moon" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.090,103.090,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></symbol>
-<symbol id="ph-sun" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></symbol>
 <symbol id="ph-tree" viewBox="0 0 256 256" fill="currentColor"><path d="M198.1,62.6a76,76,0,0,0-140.2,0A72.27,72.27,0,0,0,16,127.8C15.89,166.62,47.36,199,86.14,200A71.68,71.68,0,0,0,120,192.49V232a8,8,0,0,0,16,0V192.49A71.45,71.45,0,0,0,168,200l1.86,0c38.78-1,70.25-33.36,70.14-72.18A72.26,72.26,0,0,0,198.1,62.6ZM169.45,184a55.61,55.61,0,0,1-32.52-9.4q-.47-.3-.93-.57V132.94l43.58-21.78a8,8,0,1,0-7.16-14.32L136,115.06V88a8,8,0,0,0-16,0v51.06L83.58,120.84a8,8,0,1,0-7.16,14.32L120,156.94V174q-.47.27-.93.57A55.7,55.7,0,0,1,86.55,184a56,56,0,0,1-22-106.86,15.9,15.9,0,0,0,8.05-8.33,60,60,0,0,1,110.7,0,15.9,15.9,0,0,0,8.05,8.33,56,56,0,0,1-22,106.86Z"/></symbol>
 </svg>
 
@@ -23,27 +21,16 @@
     grove <small>· engine</small>
   </h1>
   <span class="spacer"></span>
-  <div class="segmented" role="group" aria-label="theme">
-    <button type="button" data-theme-set="light" aria-pressed="false" title="light">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-sun" /></svg>light
-    </button>
-    <button type="button" data-theme-set="auto" aria-pressed="true" title="follow the system">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-circle-half" /></svg>auto
-    </button>
-    <button type="button" data-theme-set="dark" aria-pressed="false" title="dark">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-moon" /></svg>dark
-    </button>
-  </div>
 </header>
 
 <main class="docs-shell" data-container>
 
 <header class="stack">
   <p class="eyebrow">The engine</p>
-  <p class="lead docs-lead">One driver task per declared root (<code class="code">crates/grove-daemon/src/engine/</code>), owning that root's
+  <p class="lead docs-lead">One driver task per declared root (<code>crates/grove-daemon/src/engine/</code>), owning that root's
 status cache, its single background slot and its warm-pool hint.</p>
   <p class="docs-note">Status is a cache, never persisted, re-derived from disk on restart; a running engine adds
-only the transients <code class="code">cloning</code> and <code class="code">degraded</code>, which disk cannot say.</p>
+only the transients <code>cloning</code> and <code>degraded</code>, which disk cannot say.</p>
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#status">status</a>
     <a class="pill" href="#transition-table">transition table</a>
@@ -69,25 +56,25 @@ only the transients <code class="code">cloning</code> and <code class="code">deg
 <h2 class="h2">Status</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">grove_api::RootStatus</code>, pinned in <code class="code">contracts/wire-vocab.json</code> as <code class="code">root_status</code>:</p>
+<p class="docs-note"><code>grove_api::RootStatus</code>, pinned in <code>contracts/wire-vocab.json</code> as <code>root_status</code>:</p>
 <div class="table-wrap">
 <table data-table>
 <thead><tr><th>status</th><th>means</th></tr></thead>
 <tbody>
-<tr><td><code class="code">ready</code></td><td>the bare clone <strong>and</strong> the trunk checkout are both on disk, no failure recorded</td></tr>
-<tr><td><code class="code">cloning</code></td><td>a reconcile has been dispatched for a root not yet on disk</td></tr>
-<tr><td><code class="code">degraded</code></td><td>a terminal failure stopped the engine; it waits for an operator or a change</td></tr>
-<tr><td><code class="code">missing</code></td><td>declared, nothing on disk yet</td></tr>
-<tr><td><code class="code">unknown</code></td><td>no engine has run for this root yet</td></tr>
-<tr><td><code class="code">unavailable</code></td><td><strong>a reader's verdict</strong>, never a state an engine enters: the engine or the lane did not answer inside the reader's budget</td></tr>
+<tr><td><code>ready</code></td><td>the bare clone <strong>and</strong> the trunk checkout are both on disk, no failure recorded</td></tr>
+<tr><td><code>cloning</code></td><td>a reconcile has been dispatched for a root not yet on disk</td></tr>
+<tr><td><code>degraded</code></td><td>a terminal failure stopped the engine; it waits for an operator or a change</td></tr>
+<tr><td><code>missing</code></td><td>declared, nothing on disk yet</td></tr>
+<tr><td><code>unknown</code></td><td>no engine has run for this root yet</td></tr>
+<tr><td><code>unavailable</code></td><td><strong>a reader's verdict</strong>, never a state an engine enters: the engine or the lane did not answer inside the reader's budget</td></tr>
 </tbody>
 </table>
 </div>
 <p class="docs-note">Its readers:</p>
 <ul class="claims stack" role="list">
-<li><code class="code">stream::view</code> — a root whose lane job of git reads missed <code class="code">SNAPSHOT_BUDGET</code> (3 s) or
+<li><code>stream::view</code> — a root whose lane job of git reads missed <code>SNAPSHOT_BUDGET</code> (3 s) or
 was shed (<a class="link" href="api.html#snapshot">api § Snapshot</a>).</li>
-<li><code class="code">engine::set</code> — a status read that missed <code class="code">STATUS_BUDGET</code> (5 s). A driver only awaits
+<li><code>engine::set</code> — a status read that missed <code>STATUS_BUDGET</code> (5 s). A driver only awaits
 its mailbox, so this guards a whole-home doctor against one wedged engine.</li>
 </ul>
 </div>
@@ -98,40 +85,40 @@ its mailbox, so this guards a whole-home doctor against one wedged engine.</li>
 <h2 class="h2">The transition table</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Every status change goes through <code class="code">engine::status::next_status(current, transition)</code>,
+<p class="docs-note">Every status change goes through <code>engine::status::next_status(current, transition)</code>,
 which decides: <em>preserve the driver's transient, or trust disk?</em> Trusting disk too eagerly
-reads a root mid-clone as <code class="code">missing</code> and dispatches a second clone; preserving too eagerly
-leaves a finished clone <code class="code">cloning</code> forever.</p>
-<p class="docs-note"><code class="code">disk_status(home, slug)</code> is the engine's one filesystem read: <code class="code">Ready</code> when the bare
-(<code class="code">roots::bare_dir</code>, <code class="code">roots/&lt;slug&gt;/bare</code>) <strong>and</strong> the trunk checkout
-(<code class="code">roots::trunk_dir</code>, under <code class="code">code/&lt;slug&gt;</code>) are both directories, else <code class="code">Missing</code>: a bare
+reads a root mid-clone as <code>missing</code> and dispatches a second clone; preserving too eagerly
+leaves a finished clone <code>cloning</code> forever.</p>
+<p class="docs-note"><code>disk_status(home, slug)</code> is the engine's one filesystem read: <code>Ready</code> when the bare
+(<code>roots::bare_dir</code>, <code>roots/&lt;slug&gt;/bare</code>) <strong>and</strong> the trunk checkout
+(<code>roots::trunk_dir</code>, under <code>code/&lt;slug&gt;</code>) are both directories, else <code>Missing</code>: a bare
 without its trunk is the half-realized state reconcile finishes.</p>
 <div class="table-wrap">
 <table data-table>
-<thead><tr><th>current ↓ / transition →</th><th><code class="code">ReconcileDispatched</code></th><th><code class="code">Derive(Ready)</code></th><th><code class="code">Derive(Missing)</code></th><th><code class="code">ReconcileError(Ready)</code></th><th><code class="code">ReconcileError(Missing)</code></th></tr></thead>
+<thead><tr><th>current ↓ / transition →</th><th><code>ReconcileDispatched</code></th><th><code>Derive(Ready)</code></th><th><code>Derive(Missing)</code></th><th><code>ReconcileError(Ready)</code></th><th><code>ReconcileError(Missing)</code></th></tr></thead>
 <tbody>
-<tr><td><code class="code">unknown</code></td><td><code class="code">cloning</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td></tr>
-<tr><td><code class="code">missing</code></td><td><code class="code">cloning</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td></tr>
-<tr><td><code class="code">cloning</code></td><td><code class="code">cloning</code></td><td><code class="code">ready</code></td><td><strong><code class="code">cloning</code></strong></td><td><code class="code">ready</code></td><td><strong><code class="code">missing</code></strong></td></tr>
-<tr><td><code class="code">ready</code></td><td><code class="code">ready</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td></tr>
-<tr><td><code class="code">degraded</code></td><td><code class="code">cloning</code></td><td><code class="code">ready</code></td><td><strong><code class="code">degraded</code></strong></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td></tr>
-<tr><td><code class="code">unavailable</code></td><td><code class="code">unavailable</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td><td><code class="code">ready</code></td><td><code class="code">missing</code></td></tr>
+<tr><td><code>unknown</code></td><td><code>cloning</code></td><td><code>ready</code></td><td><code>missing</code></td><td><code>ready</code></td><td><code>missing</code></td></tr>
+<tr><td><code>missing</code></td><td><code>cloning</code></td><td><code>ready</code></td><td><code>missing</code></td><td><code>ready</code></td><td><code>missing</code></td></tr>
+<tr><td><code>cloning</code></td><td><code>cloning</code></td><td><code>ready</code></td><td><strong><code>cloning</code></strong></td><td><code>ready</code></td><td><strong><code>missing</code></strong></td></tr>
+<tr><td><code>ready</code></td><td><code>ready</code></td><td><code>ready</code></td><td><code>missing</code></td><td><code>ready</code></td><td><code>missing</code></td></tr>
+<tr><td><code>degraded</code></td><td><code>cloning</code></td><td><code>ready</code></td><td><strong><code>degraded</code></strong></td><td><code>ready</code></td><td><code>missing</code></td></tr>
+<tr><td><code>unavailable</code></td><td><code>unavailable</code></td><td><code>ready</code></td><td><code>missing</code></td><td><code>ready</code></td><td><code>missing</code></td></tr>
 </tbody>
 </table>
 </div>
 <ul class="claims stack" role="list">
-<li><strong><code class="code">ReconcileDispatched</code></strong> — a root not yet on disk (<code class="code">missing</code>, <code class="code">unknown</code>, or a
-<code class="code">degraded</code> root retrying its clone) surfaces <code class="code">cloning</code>, the <em>intent</em> to clone, without
+<li><strong><code>ReconcileDispatched</code></strong> — a root not yet on disk (<code>missing</code>, <code>unknown</code>, or a
+<code>degraded</code> root retrying its clone) surfaces <code>cloning</code>, the <em>intent</em> to clone, without
 reading disk; anything else is unchanged.</li>
-<li><strong><code class="code">Derive</code></strong> — disk <code class="code">ready</code> always wins upward: a completed clone is
-authoritative. Otherwise a driver-owned transient (<code class="code">cloning</code>, <code class="code">degraded</code>) is preserved
-rather than masked as <code class="code">missing</code>, and everything else takes the disk verdict.</li>
-<li><strong><code class="code">ReconcileError</code></strong> — the attempt is over, so trust disk <em>plainly</em>: unlike
-<code class="code">Derive</code>, it does not preserve <code class="code">cloning</code>, which nothing would then clear.</li>
+<li><strong><code>Derive</code></strong> — disk <code>ready</code> always wins upward: a completed clone is
+authoritative. Otherwise a driver-owned transient (<code>cloning</code>, <code>degraded</code>) is preserved
+rather than masked as <code>missing</code>, and everything else takes the disk verdict.</li>
+<li><strong><code>ReconcileError</code></strong> — the attempt is over, so trust disk <em>plainly</em>: unlike
+<code>Derive</code>, it does not preserve <code>cloning</code>, which nothing would then clear.</li>
 </ul>
-<p class="docs-note">The tests pin (<code class="code">engine/status.rs</code>): the table is total over the cross
-product and never leaves the published vocabulary; it never returns <code class="code">unknown</code> (an entry
-state only); it never <em>invents</em> <code class="code">unavailable</code>; and re-deriving against an unchanged disk
+<p class="docs-note">The tests pin (<code>engine/status.rs</code>): the table is total over the cross
+product and never leaves the published vocabulary; it never returns <code>unknown</code> (an entry
+state only); it never <em>invents</em> <code>unavailable</code>; and re-deriving against an unchanged disk
 is a fixed point, so a burst of manifest events costs nothing.</p>
 </div>
 </section>
@@ -143,30 +130,30 @@ is a fixed point, so a burst of manifest events costs nothing.</p>
 <div class="stack">
 <p class="docs-note">At most one of reconcile / sync / fill is in flight per root, chosen in that priority
 order. Every condition is level-triggered state, re-evaluated on each completion
-(<code class="code">Driver::drive</code>):</p>
+(<code>Driver::drive</code>):</p>
 <ol class="steps">
 <li>a background op is in flight ⇒ do nothing; the next op is picked when this one lands;</li>
-<li><code class="code">reconcile_pending</code> ⇒ mark <code class="code">ReconcileDispatched</code> and dispatch <code class="code">reconcile</code>;</li>
-<li><code class="code">sync_pending</code> <strong>and</strong> status is <code class="code">ready</code> ⇒ dispatch <code class="code">sync</code>;</li>
-<li>status is <code class="code">ready</code> and the pool hint is off the declared target ⇒ dispatch <code class="code">fill</code>,
+<li><code>reconcile_pending</code> ⇒ mark <code>ReconcileDispatched</code> and dispatch <code>reconcile</code>;</li>
+<li><code>sync_pending</code> <strong>and</strong> status is <code>ready</code> ⇒ dispatch <code>sync</code>;</li>
+<li>status is <code>ready</code> and the pool hint is off the declared target ⇒ dispatch <code>fill</code>,
 which adds a slot below target and reclaims the highest one above it. A converge
-that <em>fails</em> latches (<code class="code">fill_blocked</code>) until the next real event, because the level
+that <em>fails</em> latches (<code>fill_blocked</code>) until the next real event, because the level
 condition it failed on is still true — without the latch the root re-dispatches into
 the same failure as fast as git can run.</li>
 </ol>
-<p class="docs-note">The slot is taken <em>synchronously in <code class="code">dispatch</code></em>, before the task that will do the work
+<p class="docs-note">The slot is taken <em>synchronously in <code>dispatch</code></em>, before the task that will do the work
 exists, so a second trigger one line later sees it occupied: a double clone is
 unrepresentable.</p>
-<p class="docs-note"><code class="code">reconcile_pending</code> is set at start and on every <code class="code">roots_changed</code>, realized roots
+<p class="docs-note"><code>reconcile_pending</code> is set at start and on every <code>roots_changed</code>, realized roots
 included: the op is idempotent and worktrees may have changed out of band.</p>
-<p class="docs-note">A reconcile reads the pool — declared <code class="code">pool.size</code> and observed slot count — in the same
-lane job as <code class="code">roots::reconcile_one</code>, and the two results apply separately, so a good read
+<p class="docs-note">A reconcile reads the pool — declared <code>pool.size</code> and observed slot count — in the same
+lane job as <code>roots::reconcile_one</code>, and the two results apply separately, so a good read
 lands beside a failed reconcile. The observed count replaces the hint rather than adjusting
 it, because a reconcile is where a declared worktree claims a slot
 (<a class="link" href="#promote">§ Promote</a>).</p>
-<p class="docs-note"><code class="code">task_started</code> is published from <em>inside</em> the lane job, so a reconcile queued on its lane
-or deferred for a clone permit is not reported as running; its <code class="code">cloning</code> status says it
-exists. The driver publishes <code class="code">task_finished</code> when the outcome lands
+<p class="docs-note"><code>task_started</code> is published from <em>inside</em> the lane job, so a reconcile queued on its lane
+or deferred for a clone permit is not reported as running; its <code>cloning</code> status says it
+exists. The driver publishes <code>task_finished</code> when the outcome lands
 (<a class="link" href="api.html#events">api § Events</a>).</p>
 </div>
 </section>
@@ -181,14 +168,14 @@ is the retry. The engine has no retry timer, poll or periodic sweep; the daemon'
 (request budgets, the lane's idle reap, the watcher's debounce) bound work on an event, and
 the stream heartbeat only paces an idle connection.</p>
 <p class="docs-note">One failure's next event is not a manifest change. A reconcile that backs off another
-realizer's clone in flight (an offline CLI holding the <code class="code">cloning</code> marker's lock through the
+realizer's clone in flight (an offline CLI holding the <code>cloning</code> marker's lock through the
 clone and its worktree and share passes) degrades the root, and the end of that clone
 touches nothing the watcher sees. So the driver waits on the marker
-(<code class="code">roots::await_clone</code>, on a detached thread) and re-runs <code class="code">roots_changed</code> once the lock
+(<code>roots::await_clone</code>, on a detached thread) and re-runs <code>roots_changed</code> once the lock
 is released or the marker is gone. A marker nobody holds — its CLI crashed — wakes the retry
 too, which claims the leftover. Every in-flight refusal comes from a held lock, so no spin
 follows.</p>
-<p class="docs-note"><code class="code">grove doctor</code> prints non-<code class="code">ready</code> engine statuses and under-filled pools, since nothing
+<p class="docs-note"><code>grove doctor</code> prints non-<code>ready</code> engine statuses and under-filled pools, since nothing
 retries them on a clock.</p>
 </div>
 </section>
@@ -198,25 +185,25 @@ retries them on a clock.</p>
 <h2 class="h2">Terminal vs transient</h2>
 </header>
 <div class="stack">
-<p class="docs-note">An op failure carries a stable code from <code class="code">grove_ops::Error::code</code>;
-<code class="code">grove_api::policy::classify_error</code> partitions them:</p>
+<p class="docs-note">An op failure carries a stable code from <code>grove_ops::Error::code</code>;
+<code>grove_api::policy::classify_error</code> partitions them:</p>
 <ul class="claims stack" role="list">
-<li><strong>Terminal</strong> — <code class="code">conflict</code>, <code class="code">invalid_input</code>. Retrying cannot help until a human
+<li><strong>Terminal</strong> — <code>conflict</code>, <code>invalid_input</code>. Retrying cannot help until a human
 edits the manifest, and that edit is the event that re-drives the engine, so the root goes
-<code class="code">degraded</code>, where doctor sees it.</li>
-<li><strong>Transient</strong> — <code class="code">not_declared</code>, <code class="code">not_ready</code>, <code class="code">network</code>, <code class="code">git</code>, <code class="code">io</code>. The engine
-takes <code class="code">ReconcileError(disk)</code> and waits for the next event.</li>
+<code>degraded</code>, where doctor sees it.</li>
+<li><strong>Transient</strong> — <code>not_declared</code>, <code>not_ready</code>, <code>network</code>, <code>git</code>, <code>io</code>. The engine
+takes <code>ReconcileError(disk)</code> and waits for the next event.</li>
 </ul>
-<p class="docs-note">The classifier matches the <code class="code">Error</code> enum without a catch-all, so a new category stops the
-build until classified, and <code class="code">policy::terminal_error_codes()</code> reads its strings off real
-<code class="code">Error</code> values. The CLI's exit-code map partitions the same codes differently
-(<code class="code">not_ready</code>/<code class="code">conflict</code> exit 5; <code class="code">invalid_input</code>/<code class="code">network</code>/<code class="code">git</code>/<code class="code">io</code> exit 1);
+<p class="docs-note">The classifier matches the <code>Error</code> enum without a catch-all, so a new category stops the
+build until classified, and <code>policy::terminal_error_codes()</code> reads its strings off real
+<code>Error</code> values. The CLI's exit-code map partitions the same codes differently
+(<code>not_ready</code>/<code>conflict</code> exit 5; <code>invalid_input</code>/<code>network</code>/<code>git</code>/<code>io</code> exit 1);
 both partitions are contract.</p>
-<p class="docs-note">A clone <em>failure</em> arrives as <code class="code">Applied { status: Failed }</code>, not an <code class="code">Err</code>;
-<code class="code">policy::classify_reconcile</code> maps it to <code class="code">degraded</code> and <code class="code">cloned</code>/<code class="code">present</code> to
-<code class="code">ready</code>, again with no catch-all.</p>
-<p class="docs-note">A background task that returns nothing (<code class="code">BgOutcome::Crashed</code>) degrades <strong>that root
-only</strong> for a reconcile, leaves a <code class="code">failed</code> sync note for a sync, and latches <code class="code">fill_blocked</code> for a fill.</p>
+<p class="docs-note">A clone <em>failure</em> arrives as <code>Applied { status: Failed }</code>, not an <code>Err</code>;
+<code>policy::classify_reconcile</code> maps it to <code>degraded</code> and <code>cloned</code>/<code>present</code> to
+<code>ready</code>, again with no catch-all.</p>
+<p class="docs-note">A background task that returns nothing (<code>BgOutcome::Crashed</code>) degrades <strong>that root
+only</strong> for a reconcile, leaves a <code>failed</code> sync note for a sync, and latches <code>fill_blocked</code> for a fill.</p>
 </div>
 </section>
 
@@ -225,42 +212,42 @@ only</strong> for a reconcile, leaves a <code class="code">failed</code> sync no
 <h2 class="h2">The clone bound</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">Deps::clones</code> is a global <code class="code">ClonePermits</code> with <code class="code">DEFAULT_CLONE_LIMIT</code> (4) permits,
-overridden by <code class="code">GROVE_CLONE_LIMIT</code>, so a cold boot does
+<p class="docs-note"><code>Deps::clones</code> is a global <code>ClonePermits</code> with <code>DEFAULT_CLONE_LIMIT</code> (4) permits,
+overridden by <code>GROVE_CLONE_LIMIT</code>, so a cold boot does
 not fan out one fetch per declared root.</p>
 <p class="docs-note">Only a reconcile of a root disk says is unrealized takes a permit: every manifest event
 re-arms reconcile on every root ahead of sync and fill, so a ready root needing one would
 starve its syncs and fills behind other roots' clones
-(<code class="code">a_ready_roots_reconcile_and_sync_run_while_other_clones_hold_every_permit</code>).</p>
+(<code>a_ready_roots_reconcile_and_sync_run_while_other_clones_hold_every_permit</code>).</p>
 <p class="docs-note">The permit is <strong>tried at the head of the root's own lane, never waited for</strong>, because
 both alternatives fail:</p>
 <ul class="claims stack" role="list">
 <li>Acquiring dispatch-side, then awaiting the lane, holds a permit while waiting out
 a foreground op, and a whole-home doctor occupies every lane at once
-(<code class="code">a_reconcile_parked_on_a_busy_lane_holds_no_clone_permit</code>).</li>
+(<code>a_reconcile_parked_on_a_busy_lane_holds_no_clone_permit</code>).</li>
 <li>Blocking inside the lane job holds the lane: once stalled clones (a silent peer, a
 dropped VPN, a slept laptop's socket) hold every permit, every other root's snapshot read
-sheds as <code class="code">unavailable</code> while <code class="code">/api/health</code> still says <code class="code">ready</code>.</li>
+sheds as <code>unavailable</code> while <code>/api/health</code> still says <code>ready</code>.</li>
 </ul>
 <p class="docs-note">Failing the try, the job returns at once, freeing the lane, and the reconcile is re-armed;
-the driver parks its mailbox in <code class="code">ClonePermits</code>' shared registry, holding nothing
-(<code class="code">a_reconcile_without_a_clone_permit_frees_its_lane_and_resumes_when_one_lands</code>).</p>
+the driver parks its mailbox in <code>ClonePermits</code>' shared registry, holding nothing
+(<code>a_reconcile_without_a_clone_permit_frees_its_lane_and_resumes_when_one_lands</code>).</p>
 <p class="docs-note">A freed permit <strong>pokes</strong> the driver at the front of the registry, which re-dispatches
 into the same try. A poke is a wake-up, not a claim, and ends exactly once: consumed by the
 try, or dropped (the driver is gone, busy, or no longer needs a clone), which pokes the next
-parked driver (<code class="code">a_poke_a_driver_cannot_use_is_declined_to_the_next_parked_root</code>). Pokes in
+parked driver (<code>a_poke_a_driver_cannot_use_is_declined_to_the_next_parked_root</code>). Pokes in
 flight never fall below free permits while a driver is parked, so a release wakes one
 driver, not every waiter: forty missing roots against one permit converge within 2×40 pokes
-(<code class="code">slow_a_cold_boot_contending_for_one_permit_pokes_once_per_release</code>).</p>
+(<code>slow_a_cold_boot_contending_for_one_permit_pokes_once_per_release</code>).</p>
 <p class="docs-note">The registry is not a fair queue: a fresh dispatch may take a permit freed for a poked
 driver, which then fails its try and re-parks at the back. A driver parks when its deferral
 lands, not inside the lane job, so a poke never finds its slot busy, and the park itself
 pokes for a permit freed in between; a parked driver keeps one entry however often it
 defers. A poked reconcile queued behind foreground work on its own lane holds its poke until
 admitted, so the next parked root waits meanwhile.</p>
-<p class="docs-note">The permit is dropped <em>after</em> <code class="code">task_finished</code>, so a cloning reconcile's
+<p class="docs-note">The permit is dropped <em>after</em> <code>task_finished</code>, so a cloning reconcile's
 started/finished pair brackets the held permit and the bound is observable on the event
-stream. <code class="code">cloning</code> is set at dispatch, not when a permit is reached.</p>
+stream. <code>cloning</code> is set at dispatch, not when a permit is reached.</p>
 </div>
 </section>
 
@@ -269,15 +256,15 @@ stream. <code class="code">cloning</code> is set at dispatch, not when a permit 
 <h2 class="h2">Sync</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">Engine::sync</code> is <strong>accept-only</strong>: it returns once the request is recorded, and a
-re-request while one is pending or in flight coalesces into it. <code class="code">root_sync_changed</code> is
+<p class="docs-note"><code>Engine::sync</code> is <strong>accept-only</strong>: it returns once the request is recorded, and a
+re-request while one is pending or in flight coalesces into it. <code>root_sync_changed</code> is
 broadcast on accept and again on completion. What that means to a client is
 <a class="link" href="api.html#sync">api § Sync</a>, whose route is the one caller.</p>
-<p class="docs-note"><code class="code">roots::sync</code> (<a class="link" href="worktrees.html#sync">worktrees § Sync</a>) prunes warm-pool
-slots stranded at a pre-sync tip, which the driver subtracts from its pool hint. <code class="code">SyncNote::of</code> maps
-<code class="code">git::FastForward</code> to the snapshot's
-<code class="code">sync_note</code> — <code class="code">diverged</code>, <code class="code">dirty</code>, or none for <code class="code">updated</code>/<code class="code">already_current</code> — and
-<code class="code">failed</code> marks a sync that errored or never returned. The next clean sync clears it.</p>
+<p class="docs-note"><code>roots::sync</code> (<a class="link" href="worktrees.html#sync">worktrees § Sync</a>) prunes warm-pool
+slots stranded at a pre-sync tip, which the driver subtracts from its pool hint. <code>SyncNote::of</code> maps
+<code>git::FastForward</code> to the snapshot's
+<code>sync_note</code> — <code>diverged</code>, <code>dirty</code>, or none for <code>updated</code>/<code>already_current</code> — and
+<code>failed</code> marks a sync that errored or never returned. The next clean sync clears it.</p>
 </div>
 </section>
 
@@ -287,7 +274,7 @@ slots stranded at a pre-sync tip, which the driver subtracts from its pool hint.
 </header>
 <div class="stack">
 <p class="docs-note">Promote has no route and no engine call: the realizer claims a warm slot while realizing a
-declared worktree, and cold-creates on <code class="code">Promotion::Cold</code>
+declared worktree, and cold-creates on <code>Promotion::Cold</code>
 (<a class="link" href="worktrees.html#warm-pool">worktrees § The warm pool</a>). The next reconcile's pool read
 tells the engine what the claim cost, and it refills from there.</p>
 </div>
@@ -298,9 +285,9 @@ tells the engine what the claim cost, and it refills from there.</p>
 <h2 class="h2">Nothing blocking runs in the driver</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Every <code class="code">grove-ops</code> call leaves the driver as a task on the root's lane and returns as a
-message; the driver only awaits its mailbox, so <code class="code">status</code> answers while a clone runs.</p>
-<p class="docs-note"><code class="code">Engine::stop</code> is explicit, because a background task holds a sender to report its
+<p class="docs-note">Every <code>grove-ops</code> call leaves the driver as a task on the root's lane and returns as a
+message; the driver only awaits its mailbox, so <code>status</code> answers while a clone runs.</p>
+<p class="docs-note"><code>Engine::stop</code> is explicit, because a background task holds a sender to report its
 outcome and would keep an undeclared root's driver alive. It raises a flag a queued
 reconcile reads at the head of the lane, before its clone-permit try, so one not yet begun never takes a permit or
 clones; work already running is not cancelled — a clone mid-transfer finishes — and reports to a mailbox nobody reads.</p>
@@ -312,12 +299,12 @@ clones; work already running is not cancelled — a clone mid-transfer finishes 
 <h2 class="h2">The engine set</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">engine::RootSet</code> is one task owning the slug → engine map. On every
-<code class="code">roots_changed</code> it starts the declared-minus-running
+<p class="docs-note"><code>engine::RootSet</code> is one task owning the slug → engine map. On every
+<code>roots_changed</code> it starts the declared-minus-running
 and stops the running-minus-declared, a set difference, and an undeclare → redeclare
 cannot race: both passes are the same task.</p>
 <p class="docs-note">It cold-boots by reading the declared set itself, since the boot-time
-<code class="code">roots_changed</code> can be published before it subscribes; after that the event bus drives it,
+<code>roots_changed</code> can be published before it subscribes; after that the event bus drives it,
 never the watcher directly.</p>
 </div>
 </section>
@@ -327,36 +314,14 @@ never the watcher directly.</p>
 <h2 class="h2">Tests</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">crates/grove-daemon/tests/engine.rs</code> is the behavioural gate; the HTTP half of sync is
-<code class="code">tests/observe.rs</code> and <code class="code">tests/http_contract.rs</code>; the transition table's tests sit beside
-it in <code class="code">engine/status.rs</code>; and <code class="code">tests/scenario.rs</code> runs declare → realize → claim a warm
+<p class="docs-note"><code>crates/grove-daemon/tests/engine.rs</code> is the behavioural gate; the HTTP half of sync is
+<code>tests/observe.rs</code> and <code>tests/http_contract.rs</code>; the transition table's tests sit beside
+it in <code>engine/status.rs</code>; and <code>tests/scenario.rs</code> runs declare → realize → claim a warm
 slot → sync → remove.</p>
 </div>
 </section>
 
 </main>
 
-<script>
-/* The theme contract of jgeschwendt/ui theme.js — same localStorage key, so a
-   theme chosen on the ui pages is the theme this one opens in. */
-const THEME_KEY = "ui-theme";
-function applyTheme(mode) {
-  const root = document.documentElement;
-  if (mode === "auto") {
-    root.removeAttribute("data-theme");
-    localStorage.removeItem(THEME_KEY);
-  } else {
-    root.dataset.theme = mode;
-    localStorage.setItem(THEME_KEY, mode);
-  }
-  for (const b of document.querySelectorAll("[data-theme-set]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.themeSet === mode));
-  }
-}
-for (const b of document.querySelectorAll("[data-theme-set]")) {
-  b.addEventListener("click", () => applyTheme(b.dataset.themeSet));
-}
-applyTheme(localStorage.getItem(THEME_KEY) || "auto");
-</script>
 </body>
 </html>

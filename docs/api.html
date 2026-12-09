@@ -6,14 +6,12 @@
 <title>grove — api</title>
 <link rel="stylesheet" href="https://gigantic.dev/ui/ui.css" />
 <link rel="stylesheet" href="https://gigantic.dev/ui/docs.css" />
+<script src="https://gigantic.dev/ui/theme.js"></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23476349'/%3E%3Cpath d='M8 3v10M8 7l-3-2M8 9l3-2' stroke='white' stroke-width='1.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
 </head>
 <body data-page="api">
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
 <!-- Phosphor Icons (regular), MIT (c) 2023 Phosphor Icons — via jgeschwendt/ui icons/ -->
-<symbol id="ph-circle-half" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm8,16.37a86.4,86.4,0,0,1,16,3V212.67a86.4,86.4,0,0,1-16,3Zm32,9.26a87.810,87.810,0,0,1,16,10.54V195.830a87.810,87.810,0,0,1-16,10.54ZM40,128a88.11,88.11,0,0,1,80-87.63V215.63A88.11,88.11,0,0,1,40,128Zm160,50.54V77.46a87.82,87.82,0,0,1,0,101.08Z"/></symbol>
-<symbol id="ph-moon" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.090,103.090,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></symbol>
-<symbol id="ph-sun" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></symbol>
 <symbol id="ph-tree" viewBox="0 0 256 256" fill="currentColor"><path d="M198.1,62.6a76,76,0,0,0-140.2,0A72.27,72.27,0,0,0,16,127.8C15.89,166.62,47.36,199,86.14,200A71.68,71.68,0,0,0,120,192.49V232a8,8,0,0,0,16,0V192.49A71.45,71.45,0,0,0,168,200l1.86,0c38.78-1,70.25-33.36,70.14-72.18A72.26,72.26,0,0,0,198.1,62.6ZM169.45,184a55.61,55.61,0,0,1-32.52-9.4q-.47-.3-.93-.57V132.94l43.58-21.78a8,8,0,1,0-7.16-14.32L136,115.06V88a8,8,0,0,0-16,0v51.06L83.58,120.84a8,8,0,1,0-7.16,14.32L120,156.94V174q-.47.27-.93.57A55.7,55.7,0,0,1,86.55,184a56,56,0,0,1-22-106.86,15.9,15.9,0,0,0,8.05-8.33,60,60,0,0,1,110.7,0,15.9,15.9,0,0,0,8.05,8.33,56,56,0,0,1-22,106.86Z"/></symbol>
 </svg>
 
@@ -23,24 +21,13 @@
     grove <small>· api</small>
   </h1>
   <span class="spacer"></span>
-  <div class="segmented" role="group" aria-label="theme">
-    <button type="button" data-theme-set="light" aria-pressed="false" title="light">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-sun" /></svg>light
-    </button>
-    <button type="button" data-theme-set="auto" aria-pressed="true" title="follow the system">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-circle-half" /></svg>auto
-    </button>
-    <button type="button" data-theme-set="dark" aria-pressed="false" title="dark">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-moon" /></svg>dark
-    </button>
-  </div>
 </header>
 
 <main class="docs-shell" data-container>
 
 <header class="stack">
   <p class="eyebrow">The HTTP API</p>
-  <p class="lead docs-lead">The daemon's loopback HTTP surface. <code class="code">grove-api</code> holds its types: the daemon
+  <p class="lead docs-lead">The daemon's loopback HTTP surface. <code>grove-api</code> holds its types: the daemon
 serves them and the CLI decodes them, so neither end can drift from the other's spelling.</p>
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#envelope">envelope</a>
@@ -64,27 +51,27 @@ serves them and the CLI decodes them, so neither end can drift from the other's 
 <h2 class="h2">The envelope</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Every route but <code class="code">GET /api/events</code>, guard refusals and framework fallbacks included:</p>
+<p class="docs-note">Every route but <code>GET /api/events</code>, guard refusals and framework fallbacks included:</p>
 <pre class="snippet"><code>{"ok": true,  "data": &lt;T&gt;}
 {"ok": false, "error": {"code": &lt;ErrorCode&gt;, "message": &lt;string&gt;, "data": &lt;any&gt;?}}
 </code></pre>
-<p class="docs-note"><code class="code">grove_api::Envelope</code> alone writes <code class="code">{ok, …}</code>, and <code class="code">grove_daemon::reply</code> turns it into an axum
+<p class="docs-note"><code>grove_api::Envelope</code> alone writes <code>{ok, …}</code>, and <code>grove_daemon::reply</code> turns it into an axum
 response; a serialization failure answers a 500 envelope, not axum's bare text. The event
-stream's frames are bare <code class="code">Event</code> objects (<a class="link" href="#events">§ Events</a>).</p>
+stream's frames are bare <code>Event</code> objects (<a class="link" href="#events">§ Events</a>).</p>
 <ul class="claims stack" role="list">
-<li><strong>Tagged on <code class="code">ok</code>.</strong> The decoder reads the boolean, not which of <code class="code">data</code>/<code class="code">error</code> is
-present. <code class="code">{"ok":true,"error":{…}}</code> and <code class="code">{"ok":false,"data":…}</code> are decode errors,
-and a body with no <code class="code">ok</code> is not an envelope at all.</li>
-<li><strong><code class="code">error.data</code> is carried.</strong> It is route-specific detail — a slug, a reason, a boot
-status — kept as raw JSON and read back typed with <code class="code">ApiError::data_as</code>, where an
+<li><strong>Tagged on <code>ok</code>.</strong> The decoder reads the boolean, not which of <code>data</code>/<code>error</code> is
+present. <code>{"ok":true,"error":{…}}</code> and <code>{"ok":false,"data":…}</code> are decode errors,
+and a body with no <code>ok</code> is not an envelope at all.</li>
+<li><strong><code>error.data</code> is carried.</strong> It is route-specific detail — a slug, a reason, a boot
+status — kept as raw JSON and read back typed with <code>ApiError::data_as</code>, where an
 unexpected shape reads as absent, so an optional diagnostic never turns a reported failure
 into a decode failure.</li>
 <li><strong>The status code travels beside the envelope</strong>, not inside it.</li>
 </ul>
-<p class="docs-note">The CLI prints an error as <code class="code">code: message</code>, followed by
-<code class="code">ApiError::detail()</code>, the rendering of <code class="code">error.data</code>, when the route sent any:
-<code class="code">doctor_failed</code> and <code class="code">remove_failed</code> carry generic messages whose whole content is
-<code class="code">data.reason</code>.</p>
+<p class="docs-note">The CLI prints an error as <code>code: message</code>, followed by
+<code>ApiError::detail()</code>, the rendering of <code>error.data</code>, when the route sent any:
+<code>doctor_failed</code> and <code>remove_failed</code> carry generic messages whose whole content is
+<code>data.reason</code>.</p>
 </div>
 </section>
 
@@ -93,47 +80,47 @@ into a decode failure.</li>
 <h2 class="h2">Routes</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Slugs contain <code class="code">/</code>, so every route that names one is a body-carrying POST rather than a
+<p class="docs-note">Slugs contain <code>/</code>, so every route that names one is a body-carrying POST rather than a
 path parameter.</p>
 <div class="table-wrap">
 <table data-table>
-<thead><tr><th>method + path</th><th>request</th><th>200 <code class="code">data</code></th></tr></thead>
+<thead><tr><th>method + path</th><th>request</th><th>200 <code>data</code></th></tr></thead>
 <tbody>
-<tr><td><code class="code">GET /api/health</code></td><td>—</td><td><code class="code">{status: "ready", version, home}</code> — <code class="code">home</code> is identity (<a class="link" href="deployment.html#configuration">deployment § Configuration</a>)</td></tr>
-<tr><td><code class="code">GET /api/daemon/version</code></td><td>—</td><td><code class="code">{version, uptime_ms}</code> — uptime on the wall clock, sleep included</td></tr>
-<tr><td><code class="code">POST /api/daemon/shutdown</code></td><td>—</td><td><code class="code">{stopping: true}</code></td></tr>
-<tr><td><code class="code">POST /api/roots/reconcile</code></td><td>—</td><td><code class="code">{reconcile: "scheduled"}</code></td></tr>
-<tr><td><code class="code">POST /api/roots/sync</code></td><td><code class="code">{slug}</code></td><td><code class="code">{sync: "accepted"}</code></td></tr>
-<tr><td><code class="code">POST /api/roots/remove</code></td><td><code class="code">{slug, force?}</code></td><td><code class="code">{removed: &lt;slug&gt;}</code></td></tr>
-<tr><td><code class="code">POST /api/worktrees/remove</code></td><td><code class="code">{slug, name}</code></td><td><code class="code">{removed: &lt;name&gt;}</code></td></tr>
-<tr><td><code class="code">POST /api/doctor</code></td><td><code class="code">{slug?, dry_run?, fix?}</code></td><td>the doctor payload (<a class="link" href="#doctor">§ Doctor</a>)</td></tr>
-<tr><td><code class="code">GET /api/roots</code></td><td>—</td><td>the snapshot (<a class="link" href="#snapshot">§ The snapshot</a>)</td></tr>
-<tr><td><code class="code">GET /api/events</code></td><td>—</td><td>an SSE stream of events</td></tr>
+<tr><td><code>GET /api/health</code></td><td>—</td><td><code>{status: "ready", version, home}</code> — <code>home</code> is identity (<a class="link" href="deployment.html#configuration">deployment § Configuration</a>)</td></tr>
+<tr><td><code>GET /api/daemon/version</code></td><td>—</td><td><code>{version, uptime_ms}</code> — uptime on the wall clock, sleep included</td></tr>
+<tr><td><code>POST /api/daemon/shutdown</code></td><td>—</td><td><code>{stopping: true}</code></td></tr>
+<tr><td><code>POST /api/roots/reconcile</code></td><td>—</td><td><code>{reconcile: "scheduled"}</code></td></tr>
+<tr><td><code>POST /api/roots/sync</code></td><td><code>{slug}</code></td><td><code>{sync: "accepted"}</code></td></tr>
+<tr><td><code>POST /api/roots/remove</code></td><td><code>{slug, force?}</code></td><td><code>{removed: &lt;slug&gt;}</code></td></tr>
+<tr><td><code>POST /api/worktrees/remove</code></td><td><code>{slug, name}</code></td><td><code>{removed: &lt;name&gt;}</code></td></tr>
+<tr><td><code>POST /api/doctor</code></td><td><code>{slug?, dry_run?, fix?}</code></td><td>the doctor payload (<a class="link" href="#doctor">§ Doctor</a>)</td></tr>
+<tr><td><code>GET /api/roots</code></td><td>—</td><td>the snapshot (<a class="link" href="#snapshot">§ The snapshot</a>)</td></tr>
+<tr><td><code>GET /api/events</code></td><td>—</td><td>an SSE stream of events</td></tr>
 </tbody>
 </table>
 </div>
 <h3 class="h3" id="routes-failures">Failures</h3>
 <div class="table-wrap">
 <table data-table>
-<thead><tr><th>status</th><th><code class="code">error.code</code></th><th>when</th><th><code class="code">error.data</code></th></tr></thead>
+<thead><tr><th>status</th><th><code>error.code</code></th><th>when</th><th><code>error.data</code></th></tr></thead>
 <tbody>
-<tr><td>503</td><td><code class="code">degraded</code></td><td><code class="code">GET /api/health</code> while boot state is degraded</td><td><code class="code">{status: "degraded", reason}</code></td></tr>
-<tr><td>503</td><td><code class="code">unavailable</code></td><td>health while booting or stopping; any non-whitelisted route behind the readiness gate; a root's lane at its queue bound; a sync for a declared root no engine is driving</td><td><code class="code">{status}</code> for health; <code class="code">{slug}</code> for a saturated lane and for a sync with no engine</td></tr>
-<tr><td>403</td><td><code class="code">forbidden</code></td><td>the host guard refused a non-loopback <code class="code">Host</code>, or the mutation guard a cross-origin state-changing request</td><td>—</td></tr>
-<tr><td>404</td><td><code class="code">not_found</code></td><td>the slug or worktree named is not declared</td><td><code class="code">{slug}</code> / <code class="code">{slug, name}</code></td></tr>
-<tr><td>422</td><td><code class="code">invalid_request</code></td><td>a missing or malformed body parameter</td><td>—</td></tr>
-<tr><td>422</td><td><code class="code">sync_failed</code></td><td>a sync request the daemon could not decide on — the manifest would not read</td><td><code class="code">{reason}</code></td></tr>
-<tr><td>422</td><td><code class="code">remove_failed</code></td><td>a remove reached the ops layer and failed there — including a guarded root remove refusing over unsaved work</td><td><code class="code">{reason}</code></td></tr>
-<tr><td>422</td><td><code class="code">doctor_failed</code></td><td>a doctor run failed</td><td><code class="code">{reason}</code></td></tr>
-<tr><td>404/405/500</td><td><code class="code">error</code></td><td>no such route, wrong method, or an ops task that panicked</td><td>—</td></tr>
+<tr><td>503</td><td><code>degraded</code></td><td><code>GET /api/health</code> while boot state is degraded</td><td><code>{status: "degraded", reason}</code></td></tr>
+<tr><td>503</td><td><code>unavailable</code></td><td>health while booting or stopping; any non-whitelisted route behind the readiness gate; a root's lane at its queue bound; a sync for a declared root no engine is driving</td><td><code>{status}</code> for health; <code>{slug}</code> for a saturated lane and for a sync with no engine</td></tr>
+<tr><td>403</td><td><code>forbidden</code></td><td>the host guard refused a non-loopback <code>Host</code>, or the mutation guard a cross-origin state-changing request</td><td>—</td></tr>
+<tr><td>404</td><td><code>not_found</code></td><td>the slug or worktree named is not declared</td><td><code>{slug}</code> / <code>{slug, name}</code></td></tr>
+<tr><td>422</td><td><code>invalid_request</code></td><td>a missing or malformed body parameter</td><td>—</td></tr>
+<tr><td>422</td><td><code>sync_failed</code></td><td>a sync request the daemon could not decide on — the manifest would not read</td><td><code>{reason}</code></td></tr>
+<tr><td>422</td><td><code>remove_failed</code></td><td>a remove reached the ops layer and failed there — including a guarded root remove refusing over unsaved work</td><td><code>{reason}</code></td></tr>
+<tr><td>422</td><td><code>doctor_failed</code></td><td>a doctor run failed</td><td><code>{reason}</code></td></tr>
+<tr><td>404/405/500</td><td><code>error</code></td><td>no such route, wrong method, or an ops task that panicked</td><td>—</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">ErrorCode</code> decoding is <strong>strict</strong>: an unrecognized code is a decode failure, not a
-fallback onto <code class="code">error</code>.</p>
-<p class="docs-note">The HTTP codes classify the <em>request</em>; <code class="code">grove_ops::Error::code</code> classifies the
+<p class="docs-note"><code>ErrorCode</code> decoding is <strong>strict</strong>: an unrecognized code is a decode failure, not a
+fallback onto <code>error</code>.</p>
+<p class="docs-note">The HTTP codes classify the <em>request</em>; <code>grove_ops::Error::code</code> classifies the
 <em>operation</em> (<a class="link" href="engine.html#terminal-vs-transient">engine § Terminal vs transient</a>).
-Neither maps onto the other: a <code class="code">*_failed</code> code carries the ops message in <code class="code">data.reason</code>
+Neither maps onto the other: a <code>*_failed</code> code carries the ops message in <code>data.reason</code>
 and leaves its category out.</p>
 </div>
 </section>
@@ -147,25 +134,25 @@ and leaves its category out.</p>
 so a rebound page learns nothing, not even that the daemon is draining. With the loopback bind
 gate they are the compensating controls for an unauthenticated API
 (<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded">deployment § Posture</a>).</p>
-<p class="docs-note"><strong>Host</strong> refuses, 403 <code class="code">forbidden</code>, any request — GET and the event stream included — whose
-<code class="code">Host</code> names anything but <code class="code">localhost</code>, <code class="code">127.0.0.1</code>, <code class="code">::1</code> (port optional, IPv6
-bracketed) or the daemon's bind address; a missing or unparseable <code class="code">Host</code> is refused too.
-This is the read half of the DNS-rebinding defense: a rebound page's <code class="code">fetch("/api/roots")</code>
-carries no <code class="code">Origin</code>, but its <code class="code">Host</code> still names the attacker.</p>
-<p class="docs-note"><strong>Readiness</strong> 503s every <code class="code">/api</code> path while the boot state is <code class="code">stopping</code> or
-<code class="code">degraded</code>, except:</p>
+<p class="docs-note"><strong>Host</strong> refuses, 403 <code>forbidden</code>, any request — GET and the event stream included — whose
+<code>Host</code> names anything but <code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code> (port optional, IPv6
+bracketed) or the daemon's bind address; a missing or unparseable <code>Host</code> is refused too.
+This is the read half of the DNS-rebinding defense: a rebound page's <code>fetch("/api/roots")</code>
+carries no <code>Origin</code>, but its <code>Host</code> still names the attacker.</p>
+<p class="docs-note"><strong>Readiness</strong> 503s every <code>/api</code> path while the boot state is <code>stopping</code> or
+<code>degraded</code>, except:</p>
 <pre class="snippet"><code>/api/health              # the state stays observable — grove upgrade's smoke reads it
 /api/daemon/shutdown     # a late, repeated or degraded-daemon stop is not refused
 /api/roots/reconcile     # a daemon degraded by an unreadable manifest can be told it was fixed
 </code></pre>
-<p class="docs-note"><code class="code">booting</code> is not gated: it lasts from <code class="code">Daemon::bind</code> to the watcher's first
+<p class="docs-note"><code>booting</code> is not gated: it lasts from <code>Daemon::bind</code> to the watcher's first
 roots read.</p>
 <p class="docs-note"><strong>Mutation</strong> passes GET/HEAD/OPTIONS. Any other method passes only with <strong>no</strong>
-<code class="code">Origin</code> (the CLI and every non-browser client) or an <code class="code">Origin</code> whose host is in the fixed
-set <code class="code">localhost</code>, <code class="code">127.0.0.1</code>, <code class="code">::1</code>; anything else is 403 <code class="code">forbidden</code>. The set is
-never the request's own <code class="code">Host</code>: a rebound page still sends
-<code class="code">Origin: https://evil.example</code>, which fails the set where an origin-matches-<code class="code">Host</code> check
-would pass. An unparseable origin — <code class="code">null</code>, a bare host, userinfo — is refused.</p>
+<code>Origin</code> (the CLI and every non-browser client) or an <code>Origin</code> whose host is in the fixed
+set <code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>; anything else is 403 <code>forbidden</code>. The set is
+never the request's own <code>Host</code>: a rebound page still sends
+<code>Origin: https://evil.example</code>, which fails the set where an origin-matches-<code>Host</code> check
+would pass. An unparseable origin — <code>null</code>, a bare host, userinfo — is refused.</p>
 </div>
 </section>
 
@@ -174,7 +161,7 @@ would pass. An unparseable origin — <code class="code">null</code>, a bare hos
 <h2 class="h2">The snapshot</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">GET /api/roots</code> answers <code class="code">Snapshot</code>, the same type <code class="code">GET /api/events</code> opens with, so a
+<p class="docs-note"><code>GET /api/roots</code> answers <code>Snapshot</code>, the same type <code>GET /api/events</code> opens with, so a
 polling UI and a streaming one see the same thing.</p>
 <pre class="snippet"><code>{
   "roots": [{
@@ -202,34 +189,34 @@ polling UI and a streaming one see the same thing.</p>
   "logs": [{"at_ms": 0, "level": "info", "target": "…", "message": "…", "fields": [...]}]
 }
 </code></pre>
-<p class="docs-note">Absent optionals are <strong>omitted, never <code class="code">null</code></strong>, pinned byte for byte by
-<code class="code">a_snapshot_serializes_the_shape_a_dashboard_renders</code>.</p>
+<p class="docs-note">Absent optionals are <strong>omitted, never <code>null</code></strong>, pinned byte for byte by
+<code>a_snapshot_serializes_the_shape_a_dashboard_renders</code>.</p>
 <ul class="claims stack" role="list">
-<li><code class="code">error</code> is the text of the reconcile failure behind a <code class="code">degraded</code> status, present only
+<li><code>error</code> is the text of the reconcile failure behind a <code>degraded</code> status, present only
 then and only while that root's engine runs: a refusal (a superseded layout, an occupied code
-dir) names the command that clears it, where <code class="code">degraded</code> alone reads as a broken clone
+dir) names the command that clears it, where <code>degraded</code> alone reads as a broken clone
 (<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). Disk does not record it, so a
 restarted daemon re-earns it on its next reconcile.</li>
-<li><code class="code">root</code> (<code class="code">roots/&lt;slug&gt;</code>: the bare, the warm pool, the in-flight-clone marker) and
-<code class="code">trunk</code> (the trunk checkout under <code class="code">code/&lt;slug&gt;</code>) are absolute, and both travel because
-neither derives the other. <code class="code">grove tree list --verbose</code> prints <code class="code">root</code>; the default listing
+<li><code>root</code> (<code>roots/&lt;slug&gt;</code>: the bare, the warm pool, the in-flight-clone marker) and
+<code>trunk</code> (the trunk checkout under <code>code/&lt;slug&gt;</code>) are absolute, and both travel because
+neither derives the other. <code>grove tree list --verbose</code> prints <code>root</code>; the default listing
 does not.</li>
-<li><code class="code">trunk_branch</code> travels because the checkout's name folds <code class="code">/</code> to <code class="code">-</code> and cannot be
+<li><code>trunk_branch</code> travels because the checkout's name folds <code>/</code> to <code>-</code> and cannot be
 un-folded; it also marks which checkout is the trunk. It is the one required field
 defaulted on decode, so a body without it still renders.</li>
-<li><code class="code">branch</code> and <code class="code">status.branch</code> both travel because their disagreement is the drift doctor
+<li><code>branch</code> and <code>status.branch</code> both travel because their disagreement is the drift doctor
 reports.</li>
-<li><code class="code">logs</code> is the daemon's log ring (500 lines, oldest first), so a late viewer sees what it
+<li><code>logs</code> is the daemon's log ring (500 lines, oldest first), so a late viewer sees what it
 missed.</li>
-<li>A row whose <code class="code">status</code> is <code class="code">unavailable</code> missed its read budget and carries empty git-derived
-fields; a consumer treats it as <em>no answer</em>, and <code class="code">grove tree list</code> falls through to disk.</li>
+<li>A row whose <code>status</code> is <code>unavailable</code> missed its read budget and carries empty git-derived
+fields; a consumer treats it as <em>no answer</em>, and <code>grove tree list</code> falls through to disk.</li>
 </ul>
-<p class="docs-note">Every served string — each envelope and each <code class="code">/api/events</code> frame, <code class="code">url</code> and <code class="code">error</code>
-included — passes through the userinfo redactor: <code class="code">https://user:token@host/…</code> travels as
-<code class="code">https://***@host/…</code>. The manifest keeps the URL whole. Pinned by
-<code class="code">a_rows_url_and_error_carry_no_userinfo</code> and <code class="code">userinfo_is_redacted_in_every_frame</code>.</p>
+<p class="docs-note">Every served string — each envelope and each <code>/api/events</code> frame, <code>url</code> and <code>error</code>
+included — passes through the userinfo redactor: <code>https://user:token@host/…</code> travels as
+<code>https://***@host/…</code>. The manifest keeps the URL whole. Pinned by
+<code>a_rows_url_and_error_carry_no_userinfo</code> and <code>userinfo_is_redacted_in_every_frame</code>.</p>
 <p class="docs-note">Assembly: per root, in-memory engine reads plus <strong>one</strong> lane job carrying every git read
-the row needs, on the lane's read tier under a 3 s budget (<code class="code">SNAPSHOT_BUDGET</code>). Roots are
+the row needs, on the lane's read tier under a 3 s budget (<code>SNAPSHOT_BUDGET</code>). Roots are
 read concurrently; rows return in declared order.</p>
 </div>
 </section>
@@ -239,37 +226,37 @@ read concurrently; rows return in declared order.</p>
 <h2 class="h2">Events</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">GET /api/events</code> is Server-Sent Events. A frame's <code class="code">event:</code> line names the event and
-its <code class="code">data:</code> object carries the same name in its <code class="code">event</code> field, so
-<code class="code">addEventListener</code> and <code class="code">onmessage</code> both work. A comment frame (<code class="code">: beat</code>) follows
-15 s of silence (<code class="code">HEARTBEAT</code>).</p>
+<p class="docs-note"><code>GET /api/events</code> is Server-Sent Events. A frame's <code>event:</code> line names the event and
+its <code>data:</code> object carries the same name in its <code>event</code> field, so
+<code>addEventListener</code> and <code>onmessage</code> both work. A comment frame (<code>: beat</code>) follows
+15 s of silence (<code>HEARTBEAT</code>).</p>
 <div class="table-wrap">
 <table data-table>
 <thead><tr><th>event</th><th>payload</th><th>source</th></tr></thead>
 <tbody>
-<tr><td><code class="code">snapshot</code></td><td>the whole <code class="code">Snapshot</code></td><td>synthesized per connection — always the first frame</td></tr>
-<tr><td><code class="code">resync</code></td><td>the whole <code class="code">Snapshot</code></td><td>synthesized when this subscriber fell behind the bus</td></tr>
-<tr><td><code class="code">roots_changed</code></td><td><code class="code">{roots: [slug]}</code> — the full declared set, not a delta</td><td>the watcher</td></tr>
-<tr><td><code class="code">root_sync_changed</code></td><td><code class="code">{slug}</code></td><td>an engine, on sync accept and on completion</td></tr>
-<tr><td><code class="code">task_started</code></td><td><code class="code">{slug, kind}</code></td><td>inside the lane job, when the work actually begins</td></tr>
-<tr><td><code class="code">task_finished</code></td><td><code class="code">{slug, kind, outcome}</code></td><td>the engine driver</td></tr>
-<tr><td><code class="code">log</code></td><td>one <code class="code">LogLine</code></td><td>the daemon's log ring</td></tr>
+<tr><td><code>snapshot</code></td><td>the whole <code>Snapshot</code></td><td>synthesized per connection — always the first frame</td></tr>
+<tr><td><code>resync</code></td><td>the whole <code>Snapshot</code></td><td>synthesized when this subscriber fell behind the bus</td></tr>
+<tr><td><code>roots_changed</code></td><td><code>{roots: [slug]}</code> — the full declared set, not a delta</td><td>the watcher</td></tr>
+<tr><td><code>root_sync_changed</code></td><td><code>{slug}</code></td><td>an engine, on sync accept and on completion</td></tr>
+<tr><td><code>task_started</code></td><td><code>{slug, kind}</code></td><td>inside the lane job, when the work actually begins</td></tr>
+<tr><td><code>task_finished</code></td><td><code>{slug, kind, outcome}</code></td><td>the engine driver</td></tr>
+<tr><td><code>log</code></td><td>one <code>LogLine</code></td><td>the daemon's log ring</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">kind</code> is <code class="code">reconcile | sync | fill</code>, the engine's background slot; foreground work
-(remove, doctor) answers on its own request and produces no frame. <code class="code">outcome</code> is
-<code class="code">ok | failed</code>, coarse because a consumer re-reads the root's status and sync note.</p>
+<p class="docs-note"><code>kind</code> is <code>reconcile | sync | fill</code>, the engine's background slot; foreground work
+(remove, doctor) answers on its own request and produces no frame. <code>outcome</code> is
+<code>ok | failed</code>, coarse because a consumer re-reads the root's status and sync note.</p>
 <p class="docs-note"><strong>Level-triggered.</strong> Every state event says <em>something changed, re-read it</em>, so a
 dropped one costs a stale view, never a divergent one, and the bus is a bounded broadcast
-that drops for a slow subscriber. A subscriber that fell behind receives <code class="code">resync</code>,
-distinct from <code class="code">snapshot</code> so a client can tell "you lost your place" from "here is
+that drops for a slow subscriber. A subscriber that fell behind receives <code>resync</code>,
+distinct from <code>snapshot</code> so a client can tell "you lost your place" from "here is
 the start".</p>
-<p class="docs-note"><code class="code">log</code> rides a channel of its own, so a chatty minute cannot evict state events. A dropped
-line is gone, so a lag there is reported as a synthetic <code class="code">warn</code> line counting what this
-connection missed. A line carries <code class="code">at_ms</code>, <code class="code">level</code>, <code class="code">target</code>, <code class="code">message</code> and only the
-whitelisted <code class="code">fields</code>, each through the userinfo redactor, so a stray field on a
-<code class="code">tracing</code> event is never published.</p>
+<p class="docs-note"><code>log</code> rides a channel of its own, so a chatty minute cannot evict state events. A dropped
+line is gone, so a lag there is reported as a synthetic <code>warn</code> line counting what this
+connection missed. A line carries <code>at_ms</code>, <code>level</code>, <code>target</code>, <code>message</code> and only the
+whitelisted <code>fields</code>, each through the userinfo redactor, so a stray field on a
+<code>tracing</code> event is never published.</p>
 <p class="docs-note">On connect the route subscribes <em>before</em> building the snapshot: an event may arrive twice,
 folded into the snapshot and as its own frame, but never falls between them.</p>
 <p class="docs-note">A drain ends every open stream within its budget
@@ -282,32 +269,32 @@ folded into the snapshot and as its own frame, but never falls between them.</p>
 <h2 class="h2">Sync</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">POST /api/roots/sync</code> is <strong>accept-only</strong>: it answers
+<p class="docs-note"><code>POST /api/roots/sync</code> is <strong>accept-only</strong>: it answers
 once the root's engine has recorded the request, never when the
-fetch lands. Reconcile's <code class="code">scheduled</code> ack is a nudge over the whole home; <code class="code">accepted</code> names
+fetch lands. Reconcile's <code>scheduled</code> ack is a nudge over the whole home; <code>accepted</code> names
 one root holding a pending sync, and neither decodes as the other. <strong>Completion is observed,
-never returned:</strong> <code class="code">root_sync_changed</code> and the
-snapshot's <code class="code">syncing</code> and <code class="code">sync_note</code>. <code class="code">grove sync &lt;slug&gt;</code> prints the ack;
-<code class="code">grove tree list &lt;slug&gt;</code> shows the result.</p>
+never returned:</strong> <code>root_sync_changed</code> and the
+snapshot's <code>syncing</code> and <code>sync_note</code>. <code>grove sync &lt;slug&gt;</code> prints the ack;
+<code>grove tree list &lt;slug&gt;</code> shows the result.</p>
 <div class="table-wrap">
 <table data-table>
 <thead><tr><th>the daemon finds</th><th>answer</th></tr></thead>
 <tbody>
-<tr><td>the slug is not declared</td><td>404 <code class="code">not_found</code>, <code class="code">{slug}</code></td></tr>
-<tr><td>declared, no engine driving it</td><td>503 <code class="code">unavailable</code>, <code class="code">{slug}</code></td></tr>
-<tr><td>declared, engine running</td><td>200 <code class="code">{"sync": "accepted"}</code></td></tr>
+<tr><td>the slug is not declared</td><td>404 <code>not_found</code>, <code>{slug}</code></td></tr>
+<tr><td>declared, no engine driving it</td><td>503 <code>unavailable</code>, <code>{slug}</code></td></tr>
+<tr><td>declared, engine running</td><td>200 <code>{"sync": "accepted"}</code></td></tr>
 </tbody>
 </table>
 </div>
 <p class="docs-note">The rows are decided in that order: declaredness is read off the manifest first, off any
 lane, so an undeclared slug is never told to retry. The no-engine case is a declare's first
 milliseconds, before the engine set starts its driver, or a daemon running no engines.</p>
-<p class="docs-note"><strong><code class="code">accepted</code> is recorded, not scheduled.</strong> The engine runs a pending sync only from
-<code class="code">ready</code>, so a client reads <code class="code">syncing</code> as
-<strong>"this root holds a sync request"</strong> and pairs it with <code class="code">status</code>: with <code class="code">ready</code>, work is running
-or about to; with <code class="code">cloning</code> or <code class="code">missing</code>, it runs after the reconcile; with <code class="code">degraded</code>, it
-waits for a reconcile — a manifest change or <code class="code">POST /api/roots/reconcile</code> — with no second
-<code class="code">root_sync_changed</code> until then. A spinner driven by <code class="code">syncing</code> alone spins forever on a
+<p class="docs-note"><strong><code>accepted</code> is recorded, not scheduled.</strong> The engine runs a pending sync only from
+<code>ready</code>, so a client reads <code>syncing</code> as
+<strong>"this root holds a sync request"</strong> and pairs it with <code>status</code>: with <code>ready</code>, work is running
+or about to; with <code>cloning</code> or <code>missing</code>, it runs after the reconcile; with <code>degraded</code>, it
+waits for a reconcile — a manifest change or <code>POST /api/roots/reconcile</code> — with no second
+<code>root_sync_changed</code> until then. A spinner driven by <code>syncing</code> alone spins forever on a
 degraded root.</p>
 <p class="docs-note">The route takes <strong>no lane</strong>: the engine dispatches under its single background slot
 (<a class="link" href="engine.html#sync">engine § Sync</a>), so a burst of requests coalesces into one fetch.</p>
@@ -319,10 +306,10 @@ degraded root.</p>
 <h2 class="h2">Doctor</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Every field of <code class="code">POST /api/doctor</code>'s body defaults: an <strong>empty
+<p class="docs-note">Every field of <code>POST /api/doctor</code>'s body defaults: an <strong>empty
 body</strong> is a whole-home, non-dry, non-fixing run. An unknown field (a misspelt
-<code class="code">dry-run</code>) and a non-empty body not labelled <code class="code">application/json</code> are 422
-<code class="code">invalid_request</code>, never a silent default that turns a scoped dry run into a whole-home
+<code>dry-run</code>) and a non-empty body not labelled <code>application/json</code> are 422
+<code>invalid_request</code>, never a silent default that turns a scoped dry run into a whole-home
 converge.</p>
 <pre class="snippet"><code>{
   "report":   [ /* ShareOutcome — see docs/worktrees.html#environment-report */ ],
@@ -332,33 +319,33 @@ converge.</p>
                  "name": "feat", "detail": "checked out on `main`, declared `feature/x`"} ]
 }
 </code></pre>
-<p class="docs-note"><code class="code">report</code> is required; the other three default to empty.</p>
-<p class="docs-note"><code class="code">statuses</code> carries every running engine's status, with the snapshot row's <code class="code">error</code>
-beside a <code class="code">degraded</code> one; <code class="code">cloning</code> and <code class="code">degraded</code> are not derivable from disk, so the
-offline CLI reports only <code class="code">ready</code>/<code class="code">missing</code>. A daemon with no engines reports none.</p>
-<p class="docs-note"><code class="code">checks</code> is the git-plumbing pass, <strong>report-only</strong>: <code class="code">fix</code> acts on shares and the
-<code class="code">legacy_layout</code> migration alone, since every other finding is a human's edit or a job the
+<p class="docs-note"><code>report</code> is required; the other three default to empty.</p>
+<p class="docs-note"><code>statuses</code> carries every running engine's status, with the snapshot row's <code>error</code>
+beside a <code>degraded</code> one; <code>cloning</code> and <code>degraded</code> are not derivable from disk, so the
+offline CLI reports only <code>ready</code>/<code>missing</code>. A daemon with no engines reports none.</p>
+<p class="docs-note"><code>checks</code> is the git-plumbing pass, <strong>report-only</strong>: <code>fix</code> acts on shares and the
+<code>legacy_layout</code> migration alone, since every other finding is a human's edit or a job the
 reconciler already owns.</p>
 <div class="table-wrap">
 <table data-table>
-<thead><tr><th><code class="code">check</code></th><th>asks</th></tr></thead>
+<thead><tr><th><code>check</code></th><th>asks</th></tr></thead>
 <tbody>
-<tr><td><code class="code">manifest</code></td><td>does <code class="code">manifest.toml</code> parse, does every declaration pass the validators, and does no slug nest with another (one <code class="code">invalid</code> row per pair, on the later slug, naming the other)</td></tr>
-<tr><td><code class="code">install_under_home</code></td><td>is an install tree (<code class="code">current</code>, <code class="code">versions/</code>) sitting in the workspace; its detail names the removal</td></tr>
-<tr><td><code class="code">legacy_layout</code></td><td>is this root on a superseded layout generation, and which one</td></tr>
-<tr><td><code class="code">orphan_code</code></td><td>which code dirs hold something with no root directory behind them</td></tr>
-<tr><td><code class="code">root</code></td><td>only ever a finding: this root's pass did not answer inside its budget</td></tr>
-<tr><td><code class="code">bare</code></td><td>is the root's <code class="code">bare/</code> there</td></tr>
-<tr><td><code class="code">trunk</code></td><td>is the trunk checkout there — the directory this root's trunk branch names</td></tr>
-<tr><td><code class="code">worktree</code></td><td>is a declared worktree realized, and on the branch it declares</td></tr>
-<tr><td><code class="code">drift</code></td><td>what does git know about that the manifest does not</td></tr>
+<tr><td><code>manifest</code></td><td>does <code>manifest.toml</code> parse, does every declaration pass the validators, and does no slug nest with another (one <code>invalid</code> row per pair, on the later slug, naming the other)</td></tr>
+<tr><td><code>install_under_home</code></td><td>is an install tree (<code>current</code>, <code>versions/</code>) sitting in the workspace; its detail names the removal</td></tr>
+<tr><td><code>legacy_layout</code></td><td>is this root on a superseded layout generation, and which one</td></tr>
+<tr><td><code>orphan_code</code></td><td>which code dirs hold something with no root directory behind them</td></tr>
+<tr><td><code>root</code></td><td>only ever a finding: this root's pass did not answer inside its budget</td></tr>
+<tr><td><code>bare</code></td><td>is the root's <code>bare/</code> there</td></tr>
+<tr><td><code>trunk</code></td><td>is the trunk checkout there — the directory this root's trunk branch names</td></tr>
+<tr><td><code>worktree</code></td><td>is a declared worktree realized, and on the branch it declares</td></tr>
+<tr><td><code>drift</code></td><td>what does git know about that the manifest does not</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">manifest</code>, <code class="code">install_under_home</code> and <code class="code">orphan_code</code> are whole-home checks: a slug
-narrows the <em>roots</em> walked, and <code class="code">orphan_code</code> narrows its rows to that slug. The rest are
+<p class="docs-note"><code>manifest</code>, <code>install_under_home</code> and <code>orphan_code</code> are whole-home checks: a slug
+narrows the <em>roots</em> walked, and <code>orphan_code</code> narrows its rows to that slug. The rest are
 per-root.</p>
-<p class="docs-note"><code class="code">legacy_layout</code> is the plumbing finding <code class="code">--fix</code> acts on, because a reconcile cannot:
+<p class="docs-note"><code>legacy_layout</code> is the plumbing finding <code>--fix</code> acts on, because a reconcile cannot:
 the content is there in the wrong place, and realization refuses such a root
 (<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). An interrupted migration
 leaves halves of more than one generation:</p>
@@ -366,53 +353,53 @@ leaves halves of more than one generation:</p>
 <table data-table>
 <thead><tr><th>generation</th><th>shape</th></tr></thead>
 <tbody>
-<tr><td>v1</td><td>the bare at <code class="code">.git</code> and the trunk checkout at <code class="code">.trunk</code>, both inside the code dir</td></tr>
-<tr><td>v2</td><td>the bare at <code class="code">.bare</code> and the warm pool at <code class="code">.pool</code>, both inside the code dir</td></tr>
-<tr><td>v3</td><td><code class="code">roots/&lt;slug&gt;/{bare,pool}</code> beside a code dir of checkouts — the current layout</td></tr>
+<tr><td>v1</td><td>the bare at <code>.git</code> and the trunk checkout at <code>.trunk</code>, both inside the code dir</td></tr>
+<tr><td>v2</td><td>the bare at <code>.bare</code> and the warm pool at <code>.pool</code>, both inside the code dir</td></tr>
+<tr><td>v3</td><td><code>roots/&lt;slug&gt;/{bare,pool}</code> beside a code dir of checkouts — the current layout</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note"><code class="code">grove_ops::layout::legacy(home, slug)</code> detects them and names every half it finds. The
+<p class="docs-note"><code>grove_ops::layout::legacy(home, slug)</code> detects them and names every half it finds. The
 fix migrates any generation to v3 in one idempotent pass, so an interrupted
-run resumes: create <code class="code">roots/&lt;slug&gt;/</code>, move the bare into
-<code class="code">bare/</code> and <code class="code">git worktree repair</code> every checkout's pointer onto it, move each slot into
-<code class="code">pool/</code> and repair those, then, for a v1 root, rename the trunk checkout to the directory
+run resumes: create <code>roots/&lt;slug&gt;/</code>, move the bare into
+<code>bare/</code> and <code>git worktree repair</code> every checkout's pointer onto it, move each slot into
+<code>pool/</code> and repair those, then, for a v1 root, rename the trunk checkout to the directory
 its branch names, rewrite the registration that points back at it, and set the bare's
-<code class="code">HEAD</code>. The share pass that follows repoints every link laid through the old trunk name. It
-verifies with a <code class="code">git status</code> in the trunk before reporting <code class="code">fixed</code>, and refuses a
-half-moved root: one carrying a <code class="code">roots/&lt;slug&gt;/bare</code> <em>and</em> a bare in its code dir.</p>
-<p class="docs-note"><code class="code">orphan_code</code> mirrors adoption: it walks <code class="code">code/</code> by the rules adoption walks
-<code class="code">roots/</code> and names every slug whose code dir holds anything but <code class="code">.DS_Store</code> while its
-<code class="code">roots/&lt;slug&gt;</code> is absent. Adoption cannot see it and reconcile refuses an occupied dir, so
-the row is <code class="code">mismatch</code>, never <code class="code">undeclared</code>, and its detail says to declare the root or move
+<code>HEAD</code>. The share pass that follows repoints every link laid through the old trunk name. It
+verifies with a <code>git status</code> in the trunk before reporting <code>fixed</code>, and refuses a
+half-moved root: one carrying a <code>roots/&lt;slug&gt;/bare</code> <em>and</em> a bare in its code dir.</p>
+<p class="docs-note"><code>orphan_code</code> mirrors adoption: it walks <code>code/</code> by the rules adoption walks
+<code>roots/</code> and names every slug whose code dir holds anything but <code>.DS_Store</code> while its
+<code>roots/&lt;slug&gt;</code> is absent. Adoption cannot see it and reconcile refuses an occupied dir, so
+the row is <code>mismatch</code>, never <code>undeclared</code>, and its detail says to declare the root or move
 the directory aside.</p>
 <div class="table-wrap">
 <table data-table>
-<thead><tr><th><code class="code">status</code></th><th>means</th></tr></thead>
+<thead><tr><th><code>status</code></th><th>means</th></tr></thead>
 <tbody>
-<tr><td><code class="code">ok</code></td><td>the check ran and passed</td></tr>
-<tr><td><code class="code">missing</code></td><td>declared, and not on disk / not in git</td></tr>
-<tr><td><code class="code">mismatch</code></td><td>present, but not what was declared — another branch, or detached</td></tr>
-<tr><td><code class="code">invalid</code></td><td>the declaration is rejected by the validators, so it can never realize</td></tr>
-<tr><td><code class="code">undeclared</code></td><td>on disk and undeclared; additive reconcile adopts these</td></tr>
-<tr><td><code class="code">unavailable</code></td><td>the check could not run — git would not answer, or the root exceeded its budget</td></tr>
+<tr><td><code>ok</code></td><td>the check ran and passed</td></tr>
+<tr><td><code>missing</code></td><td>declared, and not on disk / not in git</td></tr>
+<tr><td><code>mismatch</code></td><td>present, but not what was declared — another branch, or detached</td></tr>
+<tr><td><code>invalid</code></td><td>the declaration is rejected by the validators, so it can never realize</td></tr>
+<tr><td><code>undeclared</code></td><td>on disk and undeclared; additive reconcile adopts these</td></tr>
+<tr><td><code>unavailable</code></td><td>the check could not run — git would not answer, or the root exceeded its budget</td></tr>
 </tbody>
 </table>
 </div>
 <p class="docs-note">Execution: each root's share converge, pool read and plumbing checks run as
 <strong>one</strong> job on <strong>that root's own</strong> lane (foreground tier) under a 30 s budget
-(<code class="code">DOCTOR_BUDGET</code>), concurrently across roots, reports concatenated in declared order.
-The whole-home checks (<code class="code">grove_ops::doctor::home_checks</code>) run once per request after
+(<code>DOCTOR_BUDGET</code>), concurrently across roots, reports concatenated in declared order.
+The whole-home checks (<code>grove_ops::doctor::home_checks</code>) run once per request after
 them, off any lane, so they answer even when every root is wedged and read the home a
-<code class="code">fix</code> left; their rows lead <code class="code">checks</code>, as offline.</p>
+<code>fix</code> left; their rows lead <code>checks</code>, as offline.</p>
 <p class="docs-note">A named slug must be a declared root before it keys a lane or builds a path: an invalid,
-non-canonical (<code class="code">o/r/</code>) or undeclared one is <code class="code">doctor_failed</code>, offline too. A root that
-misses its budget contributes a <code class="code">root</code>/<code class="code">unavailable</code> check in the whole-home form; a
-request that <strong>named</strong> it gets <code class="code">doctor_failed</code>, since an empty report would read as
+non-canonical (<code>o/r/</code>) or undeclared one is <code>doctor_failed</code>, offline too. A root that
+misses its budget contributes a <code>root</code>/<code>unavailable</code> check in the whole-home form; a
+request that <strong>named</strong> it gets <code>doctor_failed</code>, since an empty report would read as
 "nothing wrong".</p>
-<p class="docs-note">The CLI's exit verdict comes from <code class="code">report</code> alone: any <code class="code">error</code> row exits 1, else
+<p class="docs-note">The CLI's exit verdict comes from <code>report</code> alone: any <code>error</code> row exits 1, else
 unresolved conflicts exit 5, else 0. The plumbing checks are exit-neutral, so
-<code class="code">grove doctor</code> can gate CI without failing on transient drift.</p>
+<code>grove doctor</code> can gate CI without failing on transient drift.</p>
 </div>
 </section>
 
@@ -421,53 +408,31 @@ unresolved conflicts exit 5, else 0. The plumbing checks are exit-neutral, so
 <h2 class="h2">The vocabulary fixture</h2>
 </header>
 <div class="stack">
-<p class="docs-note"><code class="code">contracts/wire-vocab.json</code> pins every status string, error code, event name and
-payload field name on the wire. It is generated from the producing types — <code class="code">grove-ops</code> for
-the operation vocabularies, <code class="code">grove-api</code> for the HTTP ones — and never hand-edited.
-<code class="code">crates/grove-api/tests/wire_vocab.rs</code> snapshots it from <code class="code">grove-api</code>, the crate that sees
-every producer: a rename fails <code class="code">cargo test -p grove-api</code> until re-blessed with
-<code class="code">BLESS_WIRE=1 cargo test -p grove-api</code>.</p>
-<p class="docs-note">No variant can be left out. Unit vocabularies come from the <code class="code">wire_enum!</code> macro, which
-emits the enum, its serde spelling and its <code class="code">ALL</code> array from one <code class="code">Variant =&gt; "spelling"</code>
-line each. <code class="code">Event</code>, whose variants carry payloads, keeps a hand-written <code class="code">NAMES</code> list,
-guarded by a test that walks every variant through <code class="code">name()</code>, the serde tag and
-<code class="code">NAMES</code>.</p>
+<p class="docs-note"><code>contracts/wire-vocab.json</code> pins every status string, error code, event name and
+payload field name on the wire. It is generated from the producing types — <code>grove-ops</code> for
+the operation vocabularies, <code>grove-api</code> for the HTTP ones — and never hand-edited.
+<code>crates/grove-api/tests/wire_vocab.rs</code> snapshots it from <code>grove-api</code>, the crate that sees
+every producer: a rename fails <code>cargo test -p grove-api</code> until re-blessed with
+<code>BLESS_WIRE=1 cargo test -p grove-api</code>.</p>
+<p class="docs-note">No variant can be left out. Unit vocabularies come from the <code>wire_enum!</code> macro, which
+emits the enum, its serde spelling and its <code>ALL</code> array from one <code>Variant =&gt; "spelling"</code>
+line each. <code>Event</code>, whose variants carry payloads, keeps a hand-written <code>NAMES</code> list,
+guarded by a test that walks every variant through <code>name()</code>, the serde tag and
+<code>NAMES</code>.</p>
 <p class="docs-note">Each key set is one object deep: it reads only top-level field names, so a nested shape
-without its own group is pinned by nothing. <code class="code">git_status_keys</code> and
-<code class="code">log_field_keys</code> are such groups; a new nested shape needs one too.</p>
+without its own group is pinned by nothing. <code>git_status_keys</code> and
+<code>log_field_keys</code> are such groups; a new nested shape needs one too.</p>
 <p class="docs-note"><strong>Nothing outside this repo reads the fixture</strong> ⁅unverified 2026-12-08 · consumers live outside this repo⁆:
 it makes a rename deliberate and reviewable here and gives a consuming end one file to
 diff, but a consumer that decodes by hand meets a rename at runtime, not at build.</p>
 <p class="docs-note">The fixture pins vocabulary; the byte-for-byte JSON — omitted optionals, event tags, empty
-bodies — is pinned by the round-trip tests beside the types in <code class="code">grove-api</code>, and the live
-behaviour by <code class="code">crates/grove-daemon/tests/http_contract.rs</code> and <code class="code">observe.rs</code> against a
+bodies — is pinned by the round-trip tests beside the types in <code>grove-api</code>, and the live
+behaviour by <code>crates/grove-daemon/tests/http_contract.rs</code> and <code>observe.rs</code> against a
 real daemon.</p>
 </div>
 </section>
 
 </main>
 
-<script>
-/* The theme contract of jgeschwendt/ui theme.js — same localStorage key, so a
-   theme chosen on the ui pages is the theme this one opens in. */
-const THEME_KEY = "ui-theme";
-function applyTheme(mode) {
-  const root = document.documentElement;
-  if (mode === "auto") {
-    root.removeAttribute("data-theme");
-    localStorage.removeItem(THEME_KEY);
-  } else {
-    root.dataset.theme = mode;
-    localStorage.setItem(THEME_KEY, mode);
-  }
-  for (const b of document.querySelectorAll("[data-theme-set]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.themeSet === mode));
-  }
-}
-for (const b of document.querySelectorAll("[data-theme-set]")) {
-  b.addEventListener("click", () => applyTheme(b.dataset.themeSet));
-}
-applyTheme(localStorage.getItem(THEME_KEY) || "auto");
-</script>
 </body>
 </html>

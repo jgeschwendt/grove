@@ -6,14 +6,12 @@
 <title>grove — deployment</title>
 <link rel="stylesheet" href="https://gigantic.dev/ui/ui.css" />
 <link rel="stylesheet" href="https://gigantic.dev/ui/docs.css" />
+<script src="https://gigantic.dev/ui/theme.js"></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23476349'/%3E%3Cpath d='M8 3v10M8 7l-3-2M8 9l3-2' stroke='white' stroke-width='1.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
 </head>
 <body data-page="deployment">
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
 <!-- Phosphor Icons (regular), MIT (c) 2023 Phosphor Icons — via jgeschwendt/ui icons/ -->
-<symbol id="ph-circle-half" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm8,16.37a86.4,86.4,0,0,1,16,3V212.67a86.4,86.4,0,0,1-16,3Zm32,9.26a87.810,87.810,0,0,1,16,10.54V195.830a87.810,87.810,0,0,1-16,10.54ZM40,128a88.11,88.11,0,0,1,80-87.63V215.63A88.11,88.11,0,0,1,40,128Zm160,50.54V77.46a87.82,87.82,0,0,1,0,101.08Z"/></symbol>
-<symbol id="ph-moon" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.090,103.090,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></symbol>
-<symbol id="ph-sun" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></symbol>
 <symbol id="ph-tree" viewBox="0 0 256 256" fill="currentColor"><path d="M198.1,62.6a76,76,0,0,0-140.2,0A72.27,72.27,0,0,0,16,127.8C15.89,166.62,47.36,199,86.14,200A71.68,71.68,0,0,0,120,192.49V232a8,8,0,0,0,16,0V192.49A71.45,71.45,0,0,0,168,200l1.86,0c38.78-1,70.25-33.36,70.14-72.18A72.26,72.26,0,0,0,198.1,62.6ZM169.45,184a55.61,55.61,0,0,1-32.52-9.4q-.47-.3-.93-.57V132.94l43.58-21.78a8,8,0,1,0-7.16-14.32L136,115.06V88a8,8,0,0,0-16,0v51.06L83.58,120.84a8,8,0,1,0-7.16,14.32L120,156.94V174q-.47.27-.93.57A55.7,55.7,0,0,1,86.55,184a56,56,0,0,1-22-106.86,15.9,15.9,0,0,0,8.05-8.33,60,60,0,0,1,110.7,0,15.9,15.9,0,0,0,8.05,8.33,56,56,0,0,1-22,106.86Z"/></symbol>
 </svg>
 
@@ -23,17 +21,6 @@
     grove <small>· deployment</small>
   </h1>
   <span class="spacer"></span>
-  <div class="segmented" role="group" aria-label="theme">
-    <button type="button" data-theme-set="light" aria-pressed="false" title="light">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-sun" /></svg>light
-    </button>
-    <button type="button" data-theme-set="auto" aria-pressed="true" title="follow the system">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-circle-half" /></svg>auto
-    </button>
-    <button type="button" data-theme-set="dark" aria-pressed="false" title="dark">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-moon" /></svg>dark
-    </button>
-  </div>
 </header>
 
 <main class="docs-shell" data-container>
@@ -62,14 +49,14 @@
 <div class="stack">
 <p class="docs-note">The API is <strong>unauthenticated</strong>. The bind gate and the host, readiness and mutation
 guards (<a class="link" href="api.html#guards">api § Guards</a>) stand in for served-mode auth.</p>
-<p class="docs-note"><strong>The bind gate.</strong> <code class="code">GROVE_BIND</code> accepts a <strong>literal</strong> <code class="code">ip:port</code> and only a loopback
+<p class="docs-note"><strong>The bind gate.</strong> <code>GROVE_BIND</code> accepts a <strong>literal</strong> <code>ip:port</code> and only a loopback
 address. A hostname is refused, not resolved; there is no override; and the check runs in
-<code class="code">Config::new</code> and again at <code class="code">Daemon::bind</code>, so a hand-built config cannot slip past it.</p>
+<code>Config::new</code> and again at <code>Daemon::bind</code>, so a hand-built config cannot slip past it.</p>
 <p class="docs-note">Residual until auth: another process on a loopback port can present a loopback origin, and
 any local user who can reach the port can drive the API.</p>
-<p class="docs-note">The CLI's client accepts a hostname in <code class="code">GROVE_BIND</code>, since it only has to reach whatever
-listens, though the host guard answers no name but <code class="code">localhost</code>. It builds its HTTP client with
-<code class="code">no_proxy</code>, so an <code class="code">HTTP_PROXY</code> cannot sit between it and the daemon.</p>
+<p class="docs-note">The CLI's client accepts a hostname in <code>GROVE_BIND</code>, since it only has to reach whatever
+listens, though the host guard answers no name but <code>localhost</code>. It builds its HTTP client with
+<code>no_proxy</code>, so an <code>HTTP_PROXY</code> cannot sit between it and the daemon.</p>
 </div>
 </section>
 
@@ -81,8 +68,8 @@ listens, though the host guard answers no name but <code class="code">localhost<
 <p class="docs-note">The daemon keeps nothing but caches
 (<a class="link" href="architecture.html#files-are-authoritative">architecture § Files are authoritative</a>),
 so it may be killed at any moment and restarted with only the filesystem intact: a half-cloned
-root is a bare without a trunk checkout, which <code class="code">reconcile_one</code> finishes, and
-<code class="code">roots::adopt</code> at boot re-declares any on-disk bare that lost its manifest entry.</p>
+root is a bare without a trunk checkout, which <code>reconcile_one</code> finishes, and
+<code>roots::adopt</code> at boot re-declares any on-disk bare that lost its manifest entry.</p>
 <p class="docs-note">A substrate may stop, snapshot, move and restart the process freely; SIGTERM, SIGINT and
 SIGHUP each drain and exit 0. The bounded drain
 (<a class="link" href="architecture.html#daemon-drain">architecture § Drain</a>) lets in-flight git work land; it is
@@ -99,16 +86,16 @@ not a precondition.</p>
 <table data-table>
 <thead><tr><th>need</th><th>why</th></tr></thead>
 <tbody>
-<tr><td>a Unix host — Linux or macOS</td><td><code class="code">grove-ops</code> uses <code class="code">openat</code>/<code class="code">renameat</code>/<code class="code">symlinkat</code> through <code class="code">rustix</code>; there is no Windows path</td></tr>
-<tr><td><code class="code">git</code> on <code class="code">PATH</code></td><td>worktree, status, prune, fetch and remote reads shell out to git (<code class="code">grove_ops::git::git_command</code>, which pins <code class="code">LC_ALL=C</code> and scrubs git's local-repo environment). The bare <em>clone</em> goes through <code class="code">gix</code> in-process</td></tr>
-<tr><td>a writable <code class="code">$GROVE_HOME</code></td><td>the workspace: manifest, checkouts, bares, pools, daemon custody files and log (<a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>); no install lives here</td></tr>
+<tr><td>a Unix host — Linux or macOS</td><td><code>grove-ops</code> uses <code>openat</code>/<code>renameat</code>/<code>symlinkat</code> through <code>rustix</code>; there is no Windows path</td></tr>
+<tr><td><code>git</code> on <code>PATH</code></td><td>worktree, status, prune, fetch and remote reads shell out to git (<code>grove_ops::git::git_command</code>, which pins <code>LC_ALL=C</code> and scrubs git's local-repo environment). The bare <em>clone</em> goes through <code>gix</code> in-process</td></tr>
+<tr><td>a writable <code>$GROVE_HOME</code></td><td>the workspace: manifest, checkouts, bares, pools, daemon custody files and log (<a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>); no install lives here</td></tr>
 <tr><td>a filesystem with symlinks</td><td>shares</td></tr>
 <tr><td>outbound HTTPS/SSH to the git remotes</td><td>clone and fetch</td></tr>
 <tr><td>loopback networking</td><td>the API</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note">Releases are built for <code class="code">aarch64-apple-darwin</code> only and installed by <code class="code">grove setup</code>
+<p class="docs-note">Releases are built for <code>aarch64-apple-darwin</code> only and installed by <code>grove setup</code>
 (<a class="link" href="index.html#update">install and upgrade</a>); elsewhere, build from source.</p>
 </div>
 </section>
@@ -122,25 +109,25 @@ not a precondition.</p>
 <table data-table>
 <thead><tr><th>variable</th><th>default</th><th>effect</th></tr></thead>
 <tbody>
-<tr><td><code class="code">GROVE_HOME</code></td><td><code class="code">~/.grove</code></td><td>the workspace grove realizes, resolved once in <code class="code">grove_ops::home</code> for the CLI, the launcher and the daemon alike</td></tr>
-<tr><td><code class="code">GROVE_BIND</code></td><td><code class="code">127.0.0.1:7777</code></td><td>where the daemon listens</td></tr>
-<tr><td><code class="code">GROVE_LOG</code></td><td><code class="code">info</code></td><td><code class="code">EnvFilter</code> directive for what the process writes to <code class="code">serve.log</code> and stderr (ANSI colour on stderr only, and only when it is a terminal)</td></tr>
-<tr><td><code class="code">GROVE_LOG_RING</code></td><td><code class="code">info</code></td><td>the level at which lines enter the ring <code class="code">GET /api/events</code> streams</td></tr>
-<tr><td><code class="code">GROVE_MANIFEST_FS_WATCH</code></td><td>on</td><td>the opportunistic <code class="code">manifest.toml</code> filesystem watch</td></tr>
-<tr><td><code class="code">GROVE_CLONE_LIMIT</code></td><td>4</td><td>how many roots may hold a clone at once</td></tr>
-<tr><td><code class="code">GROVE_CLONE_TIMEOUT_SECS</code></td><td>3600</td><td>clone budget; <code class="code">0</code> disables</td></tr>
-<tr><td><code class="code">GROVE_FETCH_TIMEOUT_SECS</code></td><td>600</td><td>fetch budget; <code class="code">0</code> disables</td></tr>
-<tr><td><code class="code">GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the full URL of the OTLP/HTTP (JSON) collector spans post to; without it <code class="code">GROVE_TELEMETRY</code> is a no-op</td></tr>
-<tr><td><code class="code">GROVE_TELEMETRY</code></td><td>off</td><td><code class="code">1</code>, <code class="code">true</code> or <code class="code">yes</code> opts <code class="code">grove serve</code>'s span exporter in (<a class="link" href="architecture.html#telemetry">architecture § Telemetry</a>)</td></tr>
+<tr><td><code>GROVE_HOME</code></td><td><code>~/.grove</code></td><td>the workspace grove realizes, resolved once in <code>grove_ops::home</code> for the CLI, the launcher and the daemon alike</td></tr>
+<tr><td><code>GROVE_BIND</code></td><td><code>127.0.0.1:7777</code></td><td>where the daemon listens</td></tr>
+<tr><td><code>GROVE_LOG</code></td><td><code>info</code></td><td><code>EnvFilter</code> directive for what the process writes to <code>serve.log</code> and stderr (ANSI colour on stderr only, and only when it is a terminal)</td></tr>
+<tr><td><code>GROVE_LOG_RING</code></td><td><code>info</code></td><td>the level at which lines enter the ring <code>GET /api/events</code> streams</td></tr>
+<tr><td><code>GROVE_MANIFEST_FS_WATCH</code></td><td>on</td><td>the opportunistic <code>manifest.toml</code> filesystem watch</td></tr>
+<tr><td><code>GROVE_CLONE_LIMIT</code></td><td>4</td><td>how many roots may hold a clone at once</td></tr>
+<tr><td><code>GROVE_CLONE_TIMEOUT_SECS</code></td><td>3600</td><td>clone budget; <code>0</code> disables</td></tr>
+<tr><td><code>GROVE_FETCH_TIMEOUT_SECS</code></td><td>600</td><td>fetch budget; <code>0</code> disables</td></tr>
+<tr><td><code>GROVE_OTLP_TRACES_ENDPOINT</code></td><td>—</td><td>the full URL of the OTLP/HTTP (JSON) collector spans post to; without it <code>GROVE_TELEMETRY</code> is a no-op</td></tr>
+<tr><td><code>GROVE_TELEMETRY</code></td><td>off</td><td><code>1</code>, <code>true</code> or <code>yes</code> opts <code>grove serve</code>'s span exporter in (<a class="link" href="architecture.html#telemetry">architecture § Telemetry</a>)</td></tr>
 </tbody>
 </table>
 </div>
-<p class="docs-note">An unparseable <code class="code">GROVE_BIND</code> is an error in both the daemon and <code class="code">ServerControl</code>, never a
-silent default, so <code class="code">on</code>/<code class="code">off</code> and the API client cannot target different addresses.</p>
-<p class="docs-note"><strong><code class="code">GROVE_HOME</code> and <code class="code">GROVE_BIND</code> are independent, so they are cross-checked.</strong>
-A second home set without its own bind reaches the default bind's daemon. <code class="code">GET /api/health</code>
+<p class="docs-note">An unparseable <code>GROVE_BIND</code> is an error in both the daemon and <code>ServerControl</code>, never a
+silent default, so <code>on</code>/<code>off</code> and the API client cannot target different addresses.</p>
+<p class="docs-note"><strong><code>GROVE_HOME</code> and <code>GROVE_BIND</code> are independent, so they are cross-checked.</strong>
+A second home set without its own bind reaches the default bind's daemon. <code>GET /api/health</code>
 carries the home the daemon realizes, and the CLI treats a daemon serving a different home as
-absent and realizes in-process, rather than handing that daemon a <code class="code">roots/remove</code> it
+absent and realizes in-process, rather than handing that daemon a <code>roots/remove</code> it
 would run against its own home.</p>
 </div>
 </section>
@@ -156,18 +143,18 @@ grove off      # drain over the API, then SIGTERM → SIGKILL if it will not go;
 grove reboot   # off, then on; launchd's agent: kickstart -k, or a plist reload under a managed launch constraint
 grove ok       # is it healthy?
 </code></pre>
-<p class="docs-note"><code class="code">grove on</code> spawns the running executable as
-<code class="code">&lt;binary&gt; serve</code> (<code class="code">serve_is_the_launcher_subcommand</code>), handing it the resolved
-<code class="code">GROVE_BIND</code> and <code class="code">GROVE_HOME</code>. Under a supervisor, run <code class="code">grove serve</code> in the foreground and
-let the supervisor own restarts; the process ends by returning from <code class="code">serve</code>, never by
-<code class="code">exit</code>. On macOS <code class="code">grove setup</code> writes that supervisor, the launchd agent
-<code class="code">dev.gigantic.grove</code>, carrying <code class="code">GROVE_TELEMETRY</code> and <code class="code">GROVE_OTLP_TRACES_ENDPOINT</code> when
-the shell running it sets them; its stderr goes to <code class="code">$GROVE_HOME/serve.err</code>.</p>
-<p class="docs-note"><code class="code">grove on</code>, not <code class="code">grove serve</code>, keeps two daemons off one home: it serializes
-liveness-check → spawn → pid-write under an exclusive <code class="code">flock</code> on <code class="code">$GROVE_HOME/grove.lock</code>
-(opened <code class="code">O_CLOEXEC</code>, so the daemon does not inherit it), and refuses when a pid file names a
+<p class="docs-note"><code>grove on</code> spawns the running executable as
+<code>&lt;binary&gt; serve</code> (<code>serve_is_the_launcher_subcommand</code>), handing it the resolved
+<code>GROVE_BIND</code> and <code>GROVE_HOME</code>. Under a supervisor, run <code>grove serve</code> in the foreground and
+let the supervisor own restarts; the process ends by returning from <code>serve</code>, never by
+<code>exit</code>. On macOS <code>grove setup</code> writes that supervisor, the launchd agent
+<code>dev.gigantic.grove</code>, carrying <code>GROVE_TELEMETRY</code> and <code>GROVE_OTLP_TRACES_ENDPOINT</code> when
+the shell running it sets them; its stderr goes to <code>$GROVE_HOME/serve.err</code>.</p>
+<p class="docs-note"><code>grove on</code>, not <code>grove serve</code>, keeps two daemons off one home: it serializes
+liveness-check → spawn → pid-write under an exclusive <code>flock</code> on <code>$GROVE_HOME/grove.lock</code>
+(opened <code>O_CLOEXEC</code>, so the daemon does not inherit it), and refuses when a pid file names a
 live process or when the bind is held with no pid file, rather than adopting a stranger whose
-200 could answer the readiness poll. A bare <code class="code">grove serve</code> takes no lock and fails to bind.</p>
+200 could answer the readiness poll. A bare <code>grove serve</code> takes no lock and fails to bind.</p>
 </div>
 </section>
 
@@ -178,8 +165,8 @@ live process or when the bind is held with no pid file, rather than adopting a s
 <div class="stack">
 <ul class="claims stack" role="list">
 <li><strong>Auth / served mode</strong> — the loopback posture stands until it lands.</li>
-<li><strong>UI</strong> — a dashboard lives outside this repo, reading <code class="code">GET /api/roots</code> and
-<code class="code">GET /api/events</code> and mutating through the CLI or the API.</li>
+<li><strong>UI</strong> — a dashboard lives outside this repo, reading <code>GET /api/roots</code> and
+<code>GET /api/events</code> and mutating through the CLI or the API.</li>
 <li><strong>A remote or multi-tenant deployment</strong> — grove realizes one home on one host.</li>
 </ul>
 </div>
@@ -187,27 +174,5 @@ live process or when the bind is held with no pid file, rather than adopting a s
 
 </main>
 
-<script>
-/* The theme contract of jgeschwendt/ui theme.js — same localStorage key, so a
-   theme chosen on the ui pages is the theme this one opens in. */
-const THEME_KEY = "ui-theme";
-function applyTheme(mode) {
-  const root = document.documentElement;
-  if (mode === "auto") {
-    root.removeAttribute("data-theme");
-    localStorage.removeItem(THEME_KEY);
-  } else {
-    root.dataset.theme = mode;
-    localStorage.setItem(THEME_KEY, mode);
-  }
-  for (const b of document.querySelectorAll("[data-theme-set]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.themeSet === mode));
-  }
-}
-for (const b of document.querySelectorAll("[data-theme-set]")) {
-  b.addEventListener("click", () => applyTheme(b.dataset.themeSet));
-}
-applyTheme(localStorage.getItem(THEME_KEY) || "auto");
-</script>
 </body>
 </html>
