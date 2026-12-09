@@ -44,6 +44,7 @@ jobs:
       # the pruned target tree and registry, keyed per toolchain and commit, and saves
       # only after a green push to main, so a pull request never writes the cache.
       - uses: jdx/mr-boxington-action@47ce49b32025d93a7a2f4570815afaa2b7092240 # v1.7.2
+      # no floodgate here, so check's span wrapper (.mise/tasks/span) runs each step bare
       - run: mise run check
       # The `ci` nextest profile runs the `slow_*` tier the default profile skips,
       # and reports slow tests in the summary.

@@ -41,7 +41,8 @@ cargo build --workspace --all-targets
 """
 
 # one trace per run: `check` is the root floodgate span, `check:steps` its children, each
-# step a span (.mise/tasks/span); plain when floodgate is not installed
+# step a span (.mise/tasks/span), so floodgate's page shows which step costs the time;
+# plain when floodgate is not installed, CI included. A step run bare is time no span explains.
 [tasks.check]
 description = "Pre-PR gate: format + lint (parallel)"
 run = "mise run span -- check -- mise run check:steps"

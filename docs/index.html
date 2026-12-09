@@ -6,6 +6,7 @@
 <title>grove — docs</title>
 <link rel="stylesheet" href="https://gigantic.dev/ui/ui.css" />
 <link rel="stylesheet" href="https://gigantic.dev/ui/docs.css" />
+<script src="https://gigantic.dev/ui/theme.js"></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23476349'/%3E%3Cpath d='M8 3v10M8 7l-3-2M8 9l3-2' stroke='white' stroke-width='1.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
 <style>
 /* figures: live HTML boxes on the ui tokens, one grid per figure; arrows share #fig-head */
@@ -45,9 +46,6 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
 <body data-page="docs">
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
 <!-- Phosphor Icons (regular), MIT (c) 2023 Phosphor Icons — via jgeschwendt/ui icons/ -->
-<symbol id="ph-circle-half" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm8,16.37a86.4,86.4,0,0,1,16,3V212.67a86.4,86.4,0,0,1-16,3Zm32,9.26a87.810,87.810,0,0,1,16,10.54V195.830a87.810,87.810,0,0,1-16,10.54ZM40,128a88.11,88.11,0,0,1,80-87.63V215.63A88.11,88.11,0,0,1,40,128Zm160,50.54V77.46a87.82,87.82,0,0,1,0,101.08Z"/></symbol>
-<symbol id="ph-moon" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.090,103.090,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></symbol>
-<symbol id="ph-sun" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></symbol>
 <symbol id="ph-tree" viewBox="0 0 256 256" fill="currentColor"><path d="M198.1,62.6a76,76,0,0,0-140.2,0A72.27,72.27,0,0,0,16,127.8C15.89,166.62,47.36,199,86.14,200A71.68,71.68,0,0,0,120,192.49V232a8,8,0,0,0,16,0V192.49A71.45,71.45,0,0,0,168,200l1.86,0c38.78-1,70.25-33.36,70.14-72.18A72.26,72.26,0,0,0,198.1,62.6ZM169.45,184a55.61,55.61,0,0,1-32.52-9.4q-.47-.3-.93-.57V132.94l43.58-21.78a8,8,0,1,0-7.16-14.32L136,115.06V88a8,8,0,0,0-16,0v51.06L83.58,120.84a8,8,0,1,0-7.16,14.32L120,156.94V174q-.47.27-.93.57A55.7,55.7,0,0,1,86.55,184a56,56,0,0,1-22-106.86,15.9,15.9,0,0,0,8.05-8.33,60,60,0,0,1,110.7,0,15.9,15.9,0,0,0,8.05,8.33,56,56,0,0,1-22,106.86Z"/></symbol>
 </svg>
 
@@ -57,26 +55,15 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
     grove <small>· docs</small>
   </h1>
   <span class="spacer"></span>
-  <div class="segmented" role="group" aria-label="theme">
-    <button type="button" data-theme-set="light" aria-pressed="false" title="light">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-sun" /></svg>light
-    </button>
-    <button type="button" data-theme-set="auto" aria-pressed="true" title="follow the system">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-circle-half" /></svg>auto
-    </button>
-    <button type="button" data-theme-set="dark" aria-pressed="false" title="dark">
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#ph-moon" /></svg>dark
-    </button>
-  </div>
 </header>
 
 <main class="docs-shell" data-container>
 
 <header class="stack">
   <p class="eyebrow">desired state vs actual state</p>
-  <p class="lead docs-lead">grove cultivates git worktrees. <code class="code">manifest.toml</code>
+  <p class="lead docs-lead">grove cultivates git worktrees. <code>manifest.toml</code>
     declares desired state, git on disk is actual state, and grove converges them additively —
-    never deleting what it did not create. One binary; <code class="code">grove serve</code> is the
+    never deleting what it did not create. One binary; <code>grove serve</code> is the
     daemon, and every status it holds is a cache re-derived from disk.</p>
   <div class="row">
     <span class="badge badge-accent">files are authoritative</span>
@@ -89,7 +76,6 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
     <a class="pill" href="#decisions">decisions</a>
     <a class="pill" href="#plan">next</a>
     <a class="pill" href="#findings">open findings</a>
-    <a class="pill" href="#gate-spans">gate spans</a>
     <a class="pill" href="#reference">reference</a>
   </nav>
 </header>
@@ -97,6 +83,7 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
 <section class="docs-section" id="layout" data-component="layout">
   <header>
     <h2 class="h2">The root layout</h2>
+    <p class="docs-note">Detail: <a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>.</p>
   </header>
   <svg width="0" height="0" style="position: absolute" aria-hidden="true"><defs><marker id="fig-head" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path class="fig-head-mark" d="M0 1L9 5L0 9Z" /></marker></defs></svg>
   <figure class="figure">
@@ -106,16 +93,12 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
         <div class="fig-box fig-accent" style="grid-area: 2 / 1 / 3 / 4">
           <p class="fig-eyebrow">desired state</p>
           <p class="fig-name">manifest.toml</p>
-          <p>Declares every root and its worktrees. <code>grove_ops::manifest</code> is its sole
-            owner: format-preserving <code>toml_edit</code> writes under a <code>flock</code> on
-            <code>manifest.toml.lock</code>.</p>
+          <p>Every root and its worktrees.</p>
         </div>
         <div class="fig-box" style="grid-area: 2 / 5 / 3 / 6">
           <p class="fig-eyebrow">daemon custody</p>
           <p class="fig-name">grove.lock · grove.pid · serve.log</p>
-          <p><code>grove on</code> spawns under the <code>flock</code> on <code>grove.lock</code>;
-            <code>grove.pid</code> names the daemon with its start time. <code>serve.log</code> is
-            the daemon's own log, rotated to <code>serve.log.1</code> at 10 MiB.</p>
+          <p>The daemon's spawn lock, pid and log.</p>
         </div>
         <svg class="fig-arrow fig-down" style="grid-area: 3 / 1" viewBox="0 0 12 56" aria-hidden="true"><path d="M6 0V56" /></svg>
         <svg class="fig-arrow fig-down" style="grid-area: 3 / 3" viewBox="0 0 12 56" aria-hidden="true"><path d="M6 0V56" /></svg>
@@ -133,35 +116,29 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
         </div>
         <div class="fig-box fig-in" style="grid-area: 5 / 1">
           <p class="fig-name">bare/</p>
-          <p>The bare clone. <code>adopt</code> walks <code>roots/</code> for an undeclared bare,
-            never the code tree.</p>
+          <p>The bare clone.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 5 / 2"><span class="fig-label">HEAD</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M0 6H88" /></svg></div>
         <div class="fig-box fig-in" style="grid-area: 5 / 3">
           <p class="fig-name">&lt;trunk&gt;/</p>
-          <p>The checkout of the trunk branch, named by <code>worktrees::name_for</code> like every
-            other checkout.</p>
+          <p>The trunk branch's checkout.</p>
         </div>
         <div class="fig-box fig-in" style="grid-area: 6 / 1">
           <p class="fig-name">pool/slot-N</p>
-          <p>Warm detached checkouts. No shares while a slot; <code>promote</code> moves one into
-            the code dir.</p>
+          <p>Warm detached checkouts, no shares.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 6 / 2"><span class="fig-label">promote</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M0 6H88" /></svg></div>
         <div class="fig-box fig-in" style="grid-area: 6 / 3">
           <p class="fig-name">&lt;name&gt;/</p>
-          <p>A worktree, a direct sibling of the trunk: <code>feature/x</code> →
-            <code>feature-x</code>. Canonical depth, so its shares link.</p>
+          <p>A worktree, the trunk's sibling; its shares link.</p>
         </div>
         <div class="fig-box fig-in fig-last" style="grid-area: 7 / 1">
           <p class="fig-name">cloning</p>
-          <p>The clone marker, <code>flock</code>-held while a clone runs; a free lock means a
-            crashed clone.</p>
+          <p>The marker a running clone holds.</p>
         </div>
         <div class="fig-box fig-in fig-last" style="grid-area: 7 / 3">
           <p class="fig-name">.DS_Store</p>
-          <p>The one tolerated stranger. Anything else makes the code dir occupied, and reconcile
-            refuses to clone into it.</p>
+          <p>The one tolerated stranger.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 4 / 4"><span class="fig-label">re-derived</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M0 6H88" /></svg></div>
         <div class="fig-stack" style="grid-area: 4 / 5 / 8 / 6">
@@ -169,19 +146,16 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
             <p class="fig-eyebrow">per root · never persisted</p>
             <p class="fig-name">engine status</p>
             <p class="fig-sub">unknown · missing · cloning · ready · degraded</p>
-            <p><code>ready</code>: the bare and the trunk checkout are both directories. Re-derived
-              on every <code>roots_changed</code> and on restart.</p>
           </div>
           <div class="fig-box">
             <p class="fig-eyebrow">a hint</p>
             <p class="fig-name">warm-pool count</p>
-            <p><code>pool.fill</code> re-observes disk before it mutates, so a stale hint costs at
-              most one no-op fill.</p>
+            <p><code>pool.fill</code> re-observes disk first: a stale hint costs one no-op fill.</p>
           </div>
           <div class="fig-box">
             <p class="fig-eyebrow">a tail, not a record</p>
             <p class="fig-name">log ring</p>
-            <p>The last 500 lines this process logged. Empty again on the next boot.</p>
+            <p>The last 500 lines; empty again on boot.</p>
           </div>
         </div>
       </div>
@@ -194,7 +168,8 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
 <section class="docs-section" id="engine" data-component="engine">
   <header>
     <h2 class="h2">Engine lanes</h2>
-    <p class="docs-note">Detail: <a class="link" href="engine.html">engine</a>.</p>
+    <p class="docs-note">Detail: <a class="link" href="engine.html">engine</a>,
+      <a class="link" href="architecture.html#daemon">architecture § The daemon</a>.</p>
   </header>
   <figure class="figure">
     <div class="fig-scroll">
@@ -202,51 +177,38 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
         <div class="fig-box" style="grid-area: 1 / 1">
           <p class="fig-eyebrow">three triggers</p>
           <p class="fig-name">nudge · watch · boot</p>
-          <p><code>POST /api/roots/reconcile</code> (and the poke a root removal sends), the
-            optional watch on <code>manifest.toml</code>, one announcement at boot.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 1 / 2"><span class="fig-label">trigger</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M0 6H88" /></svg></div>
         <div class="fig-box" style="grid-area: 1 / 3">
           <p class="fig-eyebrow">discover and announce</p>
           <p class="fig-name">watcher</p>
           <p class="fig-sub">150 ms debounce · never clones</p>
-          <p>Runs <code>roots::adopt</code>, declaring any undeclared on-disk bare, then reads the
-            declared set and publishes <code>roots_changed</code>.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 1 / 4"><span class="fig-label">publish</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M0 6H88" /></svg></div>
         <div class="fig-box" style="grid-area: 1 / 5">
           <p class="fig-eyebrow">state channel</p>
           <p class="fig-name">EventBus</p>
           <p class="fig-sub">bounded 256 · tokio broadcast</p>
-          <p><code>roots_changed</code> · <code>root_sync_changed</code> ·
-            <code>task_started</code> · <code>task_finished</code>. Level-triggered: a lagging
-            subscriber re-reads the world.</p>
         </div>
         <div class="fig-vgutter" style="grid-area: 2 / 5"><svg class="fig-arrow fig-down" viewBox="0 0 12 56" aria-hidden="true"><path d="M6 0V56" /></svg><span class="fig-label">subscribes</span></div>
         <div class="fig-box" style="grid-area: 3 / 1">
           <p class="fig-eyebrow">per-root serialization</p>
           <p class="fig-name">lane</p>
           <p class="fig-sub">one git writer per root · reaped after 60 s idle</p>
-          <p>Foreground mutations (256) drain first, strictly. Reads (16) come next but yield to
-            waiting background after 16 in a row; background (coalesced, one per kind) last.
-            Nothing in flight is preempted, and a read whose caller left is dropped. Work runs on
-            <code>spawn_blocking</code>; roots run in parallel.</p>
+          <p>Foreground, then reads, then background.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 3 / 2"><span class="fig-label">dispatch</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M88 6H0" /></svg></div>
         <div class="fig-box fig-accent" style="grid-area: 3 / 3">
           <p class="fig-eyebrow">one driver per declared root</p>
           <p class="fig-name">engine</p>
           <p class="fig-sub">status cache · one background slot · pool hint</p>
-          <p>At most one of reconcile / sync / fill in flight, picked in that order on each
-            completion. No timers: a failure degrades, logs, and waits for the next event.</p>
+          <p>Reconcile, then sync, then fill; no timers.</p>
         </div>
         <div class="fig-gutter" style="grid-area: 3 / 4"><span class="fig-label">start · stop</span><svg class="fig-arrow" viewBox="0 0 88 12" aria-hidden="true"><path d="M88 6H0" /></svg></div>
         <div class="fig-box" style="grid-area: 3 / 5">
           <p class="fig-eyebrow">the engine set</p>
           <p class="fig-name">engine::RootSet</p>
           <p class="fig-sub">one task · slug → engine</p>
-          <p>On every <code>roots_changed</code>, starts the declared-minus-running and stops the
-            running-minus-declared.</p>
         </div>
         <div class="fig-vgutter fig-start" style="grid-area: 4 / 1"><svg class="fig-arrow fig-down" viewBox="0 0 12 56" aria-hidden="true"><path d="M6 0V56" /></svg><span class="fig-label">an unrealized reconcile</span></div>
         <div class="fig-row" style="grid-area: 5 / 1 / 6 / 6">
@@ -254,38 +216,28 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
             <p class="fig-eyebrow">the clone bound</p>
             <p class="fig-name">ClonePermits</p>
             <p class="fig-sub">4 permits · GROVE_CLONE_LIMIT</p>
-            <p>Tried at the head of the root's own lane, never waited for. A miss parks the driver
-              holding nothing; a freed permit pokes one parked driver.</p>
           </div>
           <div class="fig-box">
             <p class="fig-eyebrow">two channels · one wire</p>
             <p class="fig-name">GET /api/events</p>
             <p class="fig-sub">stream::pump</p>
-            <p>A snapshot, then every bus event and every log-ring line (the last 500, never on the
-              bus), with a heartbeat after 15 s of silence.</p>
           </div>
           <div class="fig-box">
             <p class="fig-eyebrow">boot state · drain</p>
             <p class="fig-name">shutdown</p>
             <p class="fig-sub">booting → ready → stopping</p>
-            <p>A degrade beside them is sticky. <code>POST /api/daemon/shutdown</code>, SIGTERM,
-              SIGINT or SIGHUP marks stopping, then one 5 s <code>drain_budget</code>: open
-              responses, then lane work.</p>
+            <p>One 5 s drain.</p>
           </div>
           <div class="fig-box">
             <p class="fig-eyebrow">process custody</p>
             <p class="fig-name">launchd · grove on · off</p>
             <p class="fig-sub">dev.gigantic.grove · grove.pid</p>
-            <p>launchd keeps <code>grove serve</code> alive and <code>off</code> boots it out.
-              Without the agent, <code>on</code> launches it detached and gates on
-              <code>/api/health</code>; <code>off</code> drains over the API, then SIGTERM →
-              SIGKILL.</p>
           </div>
         </div>
       </div>
     </div>
-    <figcaption>Every git write for a root runs on its lane. <code class="code">grove-ops</code> does not enforce this: its
-      <code class="code">flock</code> serializes the manifest, not git.</figcaption>
+    <figcaption>Every git write for a root runs on its lane. <code>grove-ops</code> does not enforce this: its
+      <code>flock</code> serializes the manifest, not git.</figcaption>
   </figure>
 </section>
 
@@ -294,25 +246,25 @@ figure.figure > figcaption { color: var(--ui-fg-muted); }
     <h2 class="h2">Install and upgrade</h2>
     <p class="docs-note"><a class="link" href="https://gigantic.dev/hotswap/">hotswap</a>, linked into
       the binary, installs and swaps the version; packslip verifies each release against grove's
-      signer. Every merge to <code class="code">main</code> is a GitHub Release
-      <code class="code">YYYY.M.N</code>, macOS arm64 only.</p>
+      signer. Every merge to <code>main</code> is a GitHub Release
+      <code>YYYY.M.N</code>, macOS arm64 only.</p>
   </header>
   <pre class="snippet"><code>grove setup           # install, load agents
 grove upgrade         # every 900 s by agent
 grove upgrade --check # or --back, --retry
 grove setup --remove  # ~/.grove stays</code></pre>
-  <p class="docs-note"><code class="code">grove setup</code> installs the latest release into
-    <code class="code">~/.local/share/hotswap/grove/&lt;V&gt;/</code> when none is active (from a
+  <p class="docs-note"><code>grove setup</code> installs the latest release into
+    <code>~/.local/share/hotswap/grove/&lt;V&gt;/</code> when none is active (from a
     checkout too: the release is linked, never the checkout's binary), links
-    <code class="code">~/.local/bin/grove</code> through <code class="code">current</code>, and loads
-    two launchd agents on that link: <code class="code">dev.gigantic.grove</code> keeps
-    <code class="code">grove serve</code> alive, and hotswap's
-    <code class="code">dev.gigantic.grove.upgrade</code> runs <code class="code">grove upgrade</code>.
-    An upgrade installs the newer release, repoints <code class="code">current</code>, re-runs
+    <code>~/.local/bin/grove</code> through <code>current</code>, and loads
+    two launchd agents on that link: <code>dev.gigantic.grove</code> keeps
+    <code>grove serve</code> alive, and hotswap's
+    <code>dev.gigantic.grove.upgrade</code> runs <code>grove upgrade</code>.
+    An upgrade installs the newer release, repoints <code>current</code>, re-runs
     setup, swaps the server (see <a class="link" href="#stop-signals-drain">every stop signal drains</a>),
-    then smokes <code class="code">grove --version</code> and <code class="code">GET /api/health</code>;
-    red rolls back. The record is <code class="code">~/.local/state/hotswap/grove.json</code>;
-    <code class="code">setup --remove</code> drops it, the agents, the link and the layout.</p>
+    then smokes <code>grove --version</code> and <code>GET /api/health</code>;
+    red rolls back. The record is <code>~/.local/state/hotswap/grove.json</code>;
+    <code>setup --remove</code> drops it, the agents, the link and the layout.</p>
 </section>
 
 <section class="docs-section" id="decisions" data-component="decisions">
@@ -321,69 +273,69 @@ grove setup --remove  # ~/.grove stays</code></pre>
   </header>
   <div class="stack">
     <h3 class="h3">hotswap installs and swaps <small>· 2026-11-17</small></h3>
-    <p>grove ships as a packslip release; <code class="code">setup</code> and
-      <code class="code">upgrade</code> are hotswap's tool contract, shared with sandman and routines,
-      and neither needs mise. The versions live outside <code class="code">$GROVE_HOME</code>, so the
+    <p>grove ships as a packslip release; <code>setup</code> and
+      <code>upgrade</code> are hotswap's tool contract, shared with sandman and routines,
+      and neither needs mise. The versions live outside <code>$GROVE_HOME</code>, so the
       workspace holds nothing an install can
-      delete; an install tree inside it is the doctor finding <code class="code">install_under_home</code>.
+      delete; an install tree inside it is the doctor finding <code>install_under_home</code>.
       Why: one install and swap path for every gigantic tool, on a machine with nothing else.</p>
 
     <h3 class="h3" id="stop-signals-drain">Every stop signal drains <small>· 2026-11-11</small></h3>
     <p>SIGTERM, SIGINT and SIGHUP run the shutdown route's drain
       (<a class="link" href="architecture.html#daemon-drain">architecture § Drain</a>) inside a budget that fits the
-      server agent's <code class="code">ExitTimeOut</code> (10 s), then exit 0 with an exit line in
-      <code class="code">serve.log</code>. A swap is one <code class="code">kickstart -k</code>, whose
+      server agent's <code>ExitTimeOut</code> (10 s), then exit 0 with an exit line in
+      <code>serve.log</code>. A swap is one <code>kickstart -k</code>, whose
       SIGTERM runs that drain; an agent launchd loaded at login carries a managed launch
-      constraint (<code class="code">managed LWCR</code> in <code class="code">launchctl print</code>)
+      constraint (<code>managed LWCR</code> in <code>launchctl print</code>)
       that a kick after a binary change trips, so hotswap reloads it by
-      <code class="code">bootout</code> and <code class="code">bootstrap</code> from its plist.
-      A launchd-owned daemon stops by <code class="code">bootout</code>. Why: a separate drain raced
-      <code class="code">KeepAlive</code>'s respawn and refused the swap on every tick.</p>
+      <code>bootout</code> and <code>bootstrap</code> from its plist.
+      A launchd-owned daemon stops by <code>bootout</code>. Why: a separate drain raced
+      <code>KeepAlive</code>'s respawn and refused the swap on every tick.</p>
 
     <h3 class="h3">The trunk is a branch, named by that branch <small>· v0.2.0, ea9629a</small></h3>
-    <p>Every checkout directory is <code class="code">worktrees::name_for(branch)</code>; the trunk is
-      the worktree the manifest's optional <code class="code">trunk</code> key points at, else the
-      bare's <code class="code">HEAD</code> (<a class="link" href="worktrees.html#trunk">worktrees § The trunk</a>).
+    <p>Every checkout directory is <code>worktrees::name_for(branch)</code>; the trunk is
+      the worktree the manifest's optional <code>trunk</code> key points at, else the
+      bare's <code>HEAD</code> (<a class="link" href="worktrees.html#trunk">worktrees § The trunk</a>).
       Changing the trunk is a manifest edit: the new trunk
       checkout is ensured, shares repoint, and the old trunk stays on disk as an ordinary worktree.
-      Why: a hidden role-named <code class="code">.trunk</code>
+      Why: a hidden role-named <code>.trunk</code>
       beside branch-named worktrees was two naming schemes, and some repos integrate on a branch other
-      than the remote default. The wire carries <code class="code">trunk_branch</code>.</p>
+      than the remote default. The wire carries <code>trunk_branch</code>.</p>
 
     <h3 class="h3">Reconcile refuses a legacy or occupied root <small>· v0.2.2, b43745e</small></h3>
-    <p><code class="code">realize</code> never clones into a directory it does not own: a root in any
-      older layout is a <code class="code">Failed</code> outcome naming the generation and the remedy
-      (<code class="code">grove doctor --fix</code>), and a code dir holding anything but
-      <code class="code">.DS_Store</code> is refused naming the entries
+    <p><code>realize</code> never clones into a directory it does not own: a root in any
+      older layout is a <code>Failed</code> outcome naming the generation and the remedy
+      (<code>grove doctor --fix</code>), and a code dir holding anything but
+      <code>.DS_Store</code> is refused naming the entries
       (<a class="link" href="worktrees.html#root-realization">worktrees § Root realization</a>). Migration happens only in
-      <code class="code">doctor --fix</code>, where the operator asked for it. Why: a daemon booted over legacy roots
+      <code>doctor --fix</code>, where the operator asked for it. Why: a daemon booted over legacy roots
       re-cloned each beside its old layout.</p>
 
     <h3 class="h3">A root holds checkouts and nothing else <small>· v0.3.0, 99b7299</small></h3>
-    <p>A root's <code class="code">roots/o/r/</code> holds everything grove owns and its code dir
-      <code class="code">code/o/r/</code> only checkouts
+    <p>A root's <code>roots/o/r/</code> holds everything grove owns and its code dir
+      <code>code/o/r/</code> only checkouts
       (<a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>).
-      <code class="code">clone remove</code> deletes both, so nothing of a root survives elsewhere;
+      <code>clone remove</code> deletes both, so nothing of a root survives elsewhere;
       checkouts without a
-      root are the report-only finding <code class="code">orphan_code</code>. One detector
-      (<code class="code">layout::legacy</code>) names all three layout generations and
-      <code class="code">doctor --fix</code> migrates any of them to v3 idempotently, refusing a
+      root are the report-only finding <code>orphan_code</code>. One detector
+      (<code>layout::legacy</code>) names all three layout generations and
+      <code>doctor --fix</code> migrates any of them to v3 idempotently, refusing a
       half-moved root rather than guessing (<a class="link" href="api.html#doctor">api § Doctor</a>).
       The editor's view of every checkout is
-      <code class="code">grove workspace</code>, which writes <code class="code">grove.code-workspace</code>
-      beside the manifest (or <code class="code">--out &lt;path&gt;</code>); <code class="code">tree add</code> and
-      <code class="code">tree remove</code> say when it went stale. Why: grove's
+      <code>grove workspace</code>, which writes <code>grove.code-workspace</code>
+      beside the manifest (or <code>--out &lt;path&gt;</code>); <code>tree add</code> and
+      <code>tree remove</code> say when it went stale. Why: grove's
       private entries sat in every editor explorer beside the operator's checkouts, and every rule
       had to except them.</p>
 
     <h3 class="h3">A stopped engine writes nothing new <small>· <a class="link" href="https://github.com/jgeschwendt/grove/issues/2">#2</a></small></h3>
-    <p><code class="code">Engine::stop</code> raises a flag a queued reconcile reads before it begins;
+    <p><code>Engine::stop</code> raises a flag a queued reconcile reads before it begins;
       grove-ops work already running cannot be cancelled
       (<a class="link" href="engine.html#nothing-blocking-runs-in-the-driver">engine § Nothing blocking runs in the driver</a>). The
-      <code class="code">remove</code> ordering stays <code class="code">※ delete-before-undeclare</code>:
-      undeclaring first would let <code class="code">adopt</code>, which runs off the lane, re-declare
+      <code>remove</code> ordering stays <code>※ delete-before-undeclare</code>:
+      undeclaring first would let <code>adopt</code>, which runs off the lane, re-declare
       the still-present bare, while the window it was to close never reaches reconcile —
-      <code class="code">remove</code> holds the root's lane, and <code class="code">reconcile_one</code>
+      <code>remove</code> holds the root's lane, and <code>reconcile_one</code>
       re-reads the declaration under it. Why: a reconcile queued behind a daemon shutting down still
       cloned the root.</p>
   </div>
@@ -398,8 +350,8 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <li><strong>Share plan/apply, stage 4</strong>: the two seeding rules, waiting on the owner — how
       a directory source seeds, and whether an ex-trunk's seeded source becomes a link.</li>
     <li><strong>Telemetry beyond the lane's ops</strong>: the daemon's own
-      <code class="code">tracing</code> spans are not exported (a
-      <code class="code">tracing-opentelemetry</code> layer would).</li>
+      <code>tracing</code> spans are not exported (a
+      <code>tracing-opentelemetry</code> layer would).</li>
   </ol>
 </section>
 
@@ -410,43 +362,30 @@ grove setup --remove  # ~/.grove stays</code></pre>
   </header>
   <ol class="steps">
     <li><strong>A symlink share whose source is a directory refuses every trunk change</strong>
-      (confirmed, medium; <code class="code">env.rs</code> carry seed). <code class="code">read_present</code>
-      bails on a directory, which <code class="code">source_op</code> accepts everywhere else; the fix
+      (confirmed, medium; <code>env.rs</code> carry seed). <code>read_present</code>
+      bails on a directory, which <code>source_op</code> accepts everywhere else; the fix
       is the directory seeding rule above.</li>
-    <li><strong>Only <code class="code">origin</code> counts as a branch's remote</strong> (plausible,
-      low; <code class="code">git::branch_target</code>, <code class="code">branch_exists</code>). A
-      branch living only on a remote the operator added (<code class="code">upstream/x</code>) is minted off <code class="code">HEAD</code>,
+    <li><strong>Only <code>origin</code> counts as a branch's remote</strong> (plausible,
+      low; <code>git::branch_target</code>, <code>branch_exists</code>). A
+      branch living only on a remote the operator added (<code>upstream/x</code>) is minted off <code>HEAD</code>,
       untracked. Waits on
-      <code class="code">proposal:jgeschwendt/grove:only-origin-counts</code>.</li>
+      <code>proposal:jgeschwendt/grove:only-origin-counts</code>.</li>
     <li><strong>The old trunk's own share source reads as a conflict after a trunk change</strong>
-      (confirmed, low; c079973). The ex-trunk is adopted as a worktree and its real <code class="code">.env</code>
-      is a conflict row, so <code class="code">grove doctor</code> exits 5 after any trunk change.</li>
+      (confirmed, low; c079973). The ex-trunk is adopted as a worktree and its real <code>.env</code>
+      is a conflict row, so <code>grove doctor</code> exits 5 after any trunk change.</li>
     <li><strong>A refused trunk change still links new worktrees through the occupant</strong>
       (plausible, low; c079973). While a worktree occupies the new trunk's directory, ordinary passes take
-      that checkout as the trunk; a symlink source there reads ok (<code class="code">env.rs</code>
+      that checkout as the trunk; a symlink source there reads ok (<code>env.rs</code>
       source classification), so worktrees created in that window link into the user's checkout.</li>
-    <li><strong><code class="code">doctor --fix --force</code> rewrites the old trunk's source during a held trunk change</strong>
+    <li><strong><code>doctor --fix --force</code> rewrites the old trunk's source during a held trunk change</strong>
       (plausible, low). The ex-trunk is listed as an undeclared worktree, so the link pass backs up
-      <code class="code">main/.env</code> to <code class="code">.env.grove-bak</code> and links it to
-      <code class="code">../canary/.env</code> before <code class="code">HEAD</code> moves. Fix: skip the bare's
-      <code class="code">HEAD</code> checkout in link/copy/GC while pending.</li>
+      <code>main/.env</code> to <code>.env.grove-bak</code> and links it to
+      <code>../canary/.env</code> before <code>HEAD</code> moves. Fix: skip the bare's
+      <code>HEAD</code> checkout in link/copy/GC while pending.</li>
     <li><strong>A carry holds on an in-trunk link whose target the new trunk will have</strong>
-      (plausible, low). <code class="code">.k1 -&gt; .real</code> is held even when <code class="code">.real</code>
+      (plausible, low). <code>.k1 -&gt; .real</code> is held even when <code>.real</code>
       is tracked or itself a declared share, until the operator re-creates it; the check is lexical.</li>
   </ol>
-</section>
-
-<section class="docs-section" id="gate-spans" data-component="gate-spans">
-  <header>
-    <h2 class="h2">Gate spans</h2>
-    <p class="docs-note">Every run of <code class="code">mise run check</code> is one OpenTelemetry trace:
-      a <code class="code">check</code> root span over <code class="code">check:steps</code>, each
-      parallel step (<code class="code">fmt</code>, <code class="code">clippy</code>) a child span, so
-      floodgate's page shows which step costs the time. A step is wrapped in
-      <code class="code">mise run span -- &lt;name&gt; [--attr k=v]… -- &lt;cmd…&gt;</code>, which
-      execs <code class="code">floodgate span</code> when floodgate is on PATH and the bare command
-      otherwise, CI included.</p>
-  </header>
 </section>
 
 <section class="docs-section" id="reference" data-component="reference">
@@ -470,27 +409,5 @@ grove setup --remove  # ~/.grove stays</code></pre>
 
 </main>
 
-<script>
-/* The theme contract of jgeschwendt/ui theme.js — same localStorage key, so a
-   theme chosen on the ui pages is the theme this one opens in. */
-const THEME_KEY = "ui-theme";
-function applyTheme(mode) {
-  const root = document.documentElement;
-  if (mode === "auto") {
-    root.removeAttribute("data-theme");
-    localStorage.removeItem(THEME_KEY);
-  } else {
-    root.dataset.theme = mode;
-    localStorage.setItem(THEME_KEY, mode);
-  }
-  for (const b of document.querySelectorAll("[data-theme-set]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.themeSet === mode));
-  }
-}
-for (const b of document.querySelectorAll("[data-theme-set]")) {
-  b.addEventListener("click", () => applyTheme(b.dataset.themeSet));
-}
-applyTheme(localStorage.getItem(THEME_KEY) || "auto");
-</script>
 </body>
 </html>
