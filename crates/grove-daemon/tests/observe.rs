@@ -578,12 +578,19 @@ async fn slow_doctor_fix_migrates_a_legacy_root_and_leaves_it_ready() {
     assert!(error.contains("legacy layout"), "{error}");
     assert!(error.contains("grove doctor --fix"), "{error}");
 
-    assert_eq!(
-        daemon
-            .post("/api/doctor", &json!({"slug": testfix::SLUG, "fix": true}))
-            .await["ok"],
-        true,
-        "the fix is accepted"
+    let fixed = daemon
+        .post("/api/doctor", &json!({"slug": testfix::SLUG, "fix": true}))
+        .await;
+    assert_eq!(fixed["ok"], true, "the fix is accepted");
+    // The legacy code dir had no root directory behind it; the whole-home rows read the
+    // home the fix left, so the migrated root is no longer orphan code.
+    let data: DoctorData = serde_json::from_value(fixed["data"].clone()).unwrap();
+    assert!(
+        data.checks
+            .iter()
+            .any(|check| check.check == CheckKind::OrphanCode && check.status == CheckStatus::Ok),
+        "{:?}",
+        data.checks
     );
 
     let ready = until(&daemon, "the migrated root to re-derive", |root| {

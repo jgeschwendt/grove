@@ -908,6 +908,39 @@ async fn doctor_returns_the_report_pools_and_statuses() {
     );
 }
 
+/// The whole-home layout checks answer with a daemon up, not only offline: an install
+/// tree in the workspace and a code dir with no root behind it are both named.
+#[tokio::test]
+async fn doctor_reports_the_install_and_orphan_code_checks() {
+    let tmp = TempDir::new().unwrap();
+    let home = testfix::home_with_root(&tmp);
+    fs::create_dir_all(home.join("versions")).unwrap();
+    fs::create_dir_all(roots::code_dir(&home, "o/orphan").join("main")).unwrap();
+    let daemon = Harness::ready(&home).await;
+
+    let data: DoctorData = ok_body(
+        daemon.post("/api/doctor", &json!({"dry_run": true})).await,
+        StatusCode::OK,
+    )
+    .await;
+
+    let find = |kind: CheckKind| {
+        data.checks
+            .iter()
+            .find(|check| check.check == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} check in {:?}", data.checks))
+    };
+    assert_eq!(
+        find(CheckKind::InstallUnderHome).status,
+        CheckStatus::Mismatch
+    );
+    assert_eq!(find(CheckKind::OrphanCode).status, CheckStatus::Mismatch);
+    assert_eq!(
+        find(CheckKind::OrphanCode).slug.as_deref(),
+        Some("o/orphan")
+    );
+}
+
 /// A body-less doctor POST is a whole-home run — v1 read its params with a strict
 /// `== true`, so an absent field was false.
 #[tokio::test]

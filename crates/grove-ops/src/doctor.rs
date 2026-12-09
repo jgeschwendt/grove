@@ -448,8 +448,7 @@ fn half_moved(home: &Path, slug: &str) -> Option<String> {
         })
 }
 
-/// The whole-home plumbing pass: the manifest, install and orphan-code checks plus
-/// every declared root's.
+/// The whole-home plumbing pass: [`home_checks`] plus every declared root's.
 ///
 /// The daemon does **not** call this — it fans the per-root half out on each root's
 /// own lane, under a budget (carried law 6: every per-root git reader is serialized
@@ -458,17 +457,27 @@ fn half_moved(home: &Path, slug: &str) -> Option<String> {
 #[inline]
 #[must_use]
 pub fn checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
-    let mut out = manifest_checks(home);
-    // Scoping doctor to one slug narrows the *roots* it walks; the layout is one fact
-    // about the home, so it answers on every invocation or an operator could scope
-    // their way past the one finding that explains a lost checkout.
-    out.extend(install_checks(home));
-    out.extend(orphan_code_checks(home, slug));
+    let mut out = home_checks(home, slug);
     out.extend(
         scoped(home, slug)
             .iter()
             .flat_map(|target| root_checks(home, target)),
     );
+    out
+}
+
+/// The whole-home checks: the manifest, install and orphan-code rows. They read no
+/// git, so the daemon runs them off any lane, and offline and daemon alike return them.
+///
+/// Scoping doctor to one slug narrows the *roots* it walks; the layout is one fact
+/// about the home, so it answers on every invocation or an operator could scope
+/// their way past the one finding that explains a lost checkout.
+#[inline]
+#[must_use]
+pub fn home_checks(home: &Path, slug: Option<&str>) -> Vec<Check> {
+    let mut out = manifest_checks(home);
+    out.extend(install_checks(home));
+    out.extend(orphan_code_checks(home, slug));
     out
 }
 
