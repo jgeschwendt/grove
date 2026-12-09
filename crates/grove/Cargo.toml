@@ -23,7 +23,7 @@ grove-daemon = { path = "../grove-daemon" }
 grove-ops = { path = "../grove-ops" }
 # `grove setup` and `grove upgrade`: the gigantic tools' install and swap contract
 # (https://gigantic.dev/hotswap/).
-hotswap = { git = "https://github.com/jgeschwendt/hotswap", rev = "56fa1127290df9aba20ca5a18eec061c26d2fa29" }
+hotswap = { git = "https://github.com/jgeschwendt/hotswap", rev = "9cb1b86342ec276c3d5b0bba8df1a2c4d4cd906e" }
 # Signals + `waitpid` for the drain ladder, which needs to distinguish "exited" from
 # "still alive" without racing a reaped child; `getuid` for the launchd domain.
 nix = { version = "0.32", features = ["process", "signal", "user"] }
