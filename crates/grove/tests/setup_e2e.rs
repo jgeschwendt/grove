@@ -313,7 +313,7 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     assert_eq!(
         moved,
         format!(
-            "linked {home}/.local/bin/grove → {}/.local/share/hotswap/grove/2026.10.1/grove\nreloaded {server}\nprint-disabled {gui}\nprint {gui}/{upgrade}\nprint {gui}/{server}\nbootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {}\n",
+            "linked {home}/.local/bin/grove → {}/.local/share/hotswap/grove/2026.10.1/grove\nreloaded {server}\nprint-disabled {gui}\nprint {gui}/{upgrade}\nprint-disabled {gui}\nprint {gui}/{server}\nbootout {gui}/{server}\nprint {gui}/{server}\nbootstrap {gui} {}\n",
             real.display(),
             plist(server).display()
         )
