@@ -411,12 +411,7 @@ pub async fn doctor(
     .map(|root| root.slug)
     .collect();
 
-    // The manifest is one file, so its check is one row for the whole run — off any
-    // lane, because it reads no git and must answer even when every root is wedged.
-    let mut data = DoctorData {
-        checks: ops(move || ops_doctor::manifest_checks(&home)).await?,
-        ..DoctorData::default()
-    };
+    let mut data = DoctorData::default();
 
     // Spawned first, awaited after: the roots run on their own lanes concurrently,
     // and awaiting the handles in order is what keeps the report in declared order.
@@ -448,6 +443,17 @@ pub async fn doctor(
             Err(reason) => data.checks.push(unavailable_root(&slug, reason)),
         }
     }
+
+    // The whole-home rows lead the report, as offline, but run after the root passes so
+    // they read the home a `--fix` left. Off any lane: they read no git, and must answer
+    // even when every root is wedged.
+    let mut checks = ops({
+        let slug = request.slug.clone();
+        move || ops_doctor::home_checks(&home, slug.as_deref())
+    })
+    .await?;
+    checks.append(&mut data.checks);
+    data.checks = checks;
 
     if let Some(engines) = state.engines.get() {
         data.statuses = engines.statuses(request.slug.as_deref()).await;

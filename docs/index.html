@@ -331,7 +331,7 @@ grove setup --remove  # ~/.grove stays</code></pre>
       <code class="code">upgrade</code> are hotswap's tool contract, shared with sandman and routines,
       and neither needs mise. The versions live in <code class="code">~/.local/share/hotswap/grove</code>,
       outside <code class="code">$GROVE_HOME</code>, so the workspace holds nothing an install can
-      delete; an install tree inside it is the offline doctor finding <code class="code">install_under_home</code>.
+      delete; an install tree inside it is the doctor finding <code class="code">install_under_home</code>.
       Why: one install and swap path for every gigantic tool, on a machine with nothing else.</p>
 
     <h3 class="h3" id="stop-signals-drain">Every stop signal drains <small>· 2026-11-11</small></h3>
@@ -374,7 +374,7 @@ grove setup --remove  # ~/.grove stays</code></pre>
       <code class="code">code/o/r/</code> (<code class="code">code_dir</code>).
       <code class="code">clone remove</code> deletes both, so nothing of a root survives elsewhere;
       <code class="code">adopt</code> walks <code class="code">roots/</code>, and checkouts without a
-      root are the report-only, offline-only finding <code class="code">orphan_code</code>. One detector
+      root are the report-only finding <code class="code">orphan_code</code>. One detector
       (<code class="code">layout::legacy</code>) names all three layout generations and
       <code class="code">doctor --fix</code> migrates any of them to v3 idempotently, refusing a
       half-moved root rather than guessing. The editor's view of every checkout is
