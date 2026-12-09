@@ -117,9 +117,9 @@ jobs:
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
       # Pinned, not `latest`: the lock format and the assertion suite are versioned, so
       # an unpinned installer would let a stele release fail this repo's CI without a
-      # commit here; the installer is v0.3.0's own commit, not a mutable `main`. Installs
+      # commit here; the installer is v0.4.0's own commit, not a mutable `main`. Installs
       # one static binary to ~/.local/bin, which is not on the runner's PATH by default —
       # hence the absolute path below.
-      - run: curl -fsSL https://raw.githubusercontent.com/jgeschwendt/stele/c7882176f321809064205db5b6474827834c5a34/scripts/install.sh | bash -s v0.3.0
+      - run: curl -fsSL https://raw.githubusercontent.com/jgeschwendt/stele/0fbcba6d8547a9a1197dfdab7b700b5d720706a2/scripts/install.sh | bash -s v0.4.0
       - run: ~/.local/bin/stele check
       - run: ~/.local/bin/stele emit --check
