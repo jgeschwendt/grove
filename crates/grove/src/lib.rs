@@ -30,7 +30,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use grove_daemon::logs::DEFAULT_LEVEL;
 use grove_daemon::{Config, Daemon, LogRing};
 use grove_ops::clock::{Clock as _, SystemClock};
 use grove_ops::git;
@@ -266,30 +265,30 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Some(Command::Apply) => commands::apply(&home()),
         Some(Command::Clone { action }) => match action {
-            CloneAction::Add { repo } => commands::clone_add(&home(), &api()?, &repo),
+            CloneAction::Add { repo } => commands::clone_add(&home(), &api(), &repo),
             CloneAction::Remove { repo, force } => {
-                commands::clone_remove(&home(), &api()?, &repo, force)
+                commands::clone_remove(&home(), &api(), &repo, force)
             }
         },
         Some(Command::Doctor { slug, dry_run, fix }) => {
-            commands::doctor(&home(), &api()?, slug.as_deref(), dry_run, fix)
+            commands::doctor(&home(), &api(), slug.as_deref(), dry_run, fix)
         }
-        Some(Command::Off) => ServerControl::from_env()?.off(),
-        Some(Command::Ok) => api()?.ok().map(|line| println!("{line}")),
-        Some(Command::On) => ServerControl::from_env()?.on(),
-        Some(Command::Reboot) => ServerControl::from_env()?.reboot(),
+        Some(Command::Off) => ServerControl::from_env().off(),
+        Some(Command::Ok) => api().ok().map(|line| println!("{line}")),
+        Some(Command::On) => ServerControl::from_env().on(),
+        Some(Command::Reboot) => ServerControl::from_env().reboot(),
         Some(Command::Serve) => serve(),
         Some(Command::Setup { remove }) => setup::setup(remove),
-        Some(Command::Sync { slug }) => commands::sync(&home(), &api()?, &slug),
+        Some(Command::Sync { slug }) => commands::sync(&home(), &api(), &slug),
         Some(Command::Tree { action }) => match action {
             TreeAction::Add { repo, branch, base } => {
-                commands::tree_add(&home(), &api()?, &repo, &branch, base.as_deref())
+                commands::tree_add(&home(), &api(), &repo, &branch, base.as_deref())
             }
             TreeAction::List { repo, verbose } => {
-                commands::tree_list(&home(), &api()?, &repo, verbose)
+                commands::tree_list(&home(), &api(), &repo, verbose)
             }
             TreeAction::Remove { repo, name } => {
-                commands::tree_remove(&home(), &api()?, &repo, &name)
+                commands::tree_remove(&home(), &api(), &repo, &name)
             }
         },
         Some(Command::Upgrade { check, back, retry }) => {
@@ -383,8 +382,8 @@ pub fn run() -> ExitCode {
 
 /// Run the daemon in this process until it drains.
 ///
-/// Bind (which is where a non-loopback address is refused, before anything is
-/// exposed), then serve until the shutdown route or a stop signal drains the accept
+/// Bind the home's socket (which is where a `run/` open to others, or a second
+/// daemon, is refused, before anything is exposed), then serve until the shutdown route or a stop signal drains the accept
 /// loop; health reads `booting` until the watcher's first roots read. Every way out —
 /// a drain, a startup error, a panic — leaves a line in `$GROVE_HOME/serve.log`. No
 /// `exit` anywhere: the process ends by returning from here.
@@ -403,10 +402,7 @@ fn serve() -> Result<(), CliError> {
     // daemon, because a ring created at bind time would miss everything said during
     // boot, which is exactly what an operator opening a dashboard after a bad start
     // needs to see.
-    let level = config
-        .as_ref()
-        .map_or(DEFAULT_LEVEL, |loaded| loaded.log_level);
-    let logs = Arc::new(LogRing::new(Arc::new(SystemClock), level));
+    let logs = Arc::new(LogRing::new(Arc::new(SystemClock), config.log_level));
     init_logging(&grove_home(), &logs)?;
     // opt-in through GROVE_TELEMETRY and GROVE_OTLP_TRACES_ENDPOINT; held until the runtime
     // has drained so the batch's last spans are flushed on drop
@@ -430,10 +426,11 @@ fn serve() -> Result<(), CliError> {
             on(SignalKind::interrupt())?,
             on(SignalKind::hangup())?,
         );
-        let daemon = Daemon::bind_with_logs(config?, Arc::new(SystemClock), logs).await?;
+        let daemon = Daemon::bind_with_logs(config, Arc::new(SystemClock), logs).await?;
         let state = daemon.state().clone();
+        let socket = state.config.socket();
         tracing::info!(
-            bind = %daemon.local_addr()?,
+            socket = %socket.display(),
             home = %state.config.home.display(),
             "grove server listening"
         );

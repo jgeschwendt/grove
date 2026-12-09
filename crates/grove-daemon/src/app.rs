@@ -1,8 +1,10 @@
 //! The app: shared state, the router, and the bound-but-not-yet-serving [`Daemon`].
 
 use std::fmt;
+use std::fs::{self, DirBuilder, File};
 use std::future::IntoFuture as _;
-use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -10,12 +12,13 @@ use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
 use grove_ops::clock::Clock;
-use tokio::net::TcpListener;
+use rustix::process::geteuid;
+use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 
 use crate::boot::BootState;
-use crate::config::{Config, guard_loopback};
+use crate::config::Config;
 use crate::engine::{ClonePermits, Deps, RootSet};
 use crate::events::EventBus;
 use crate::lane::Lanes;
@@ -206,26 +209,26 @@ impl ShutdownTrigger {
 
 /// A daemon holding its listener, before it serves.
 ///
-/// Binding and serving are separate so the caller can learn the real address of a
-/// port-0 bind. Readiness comes from the watcher's first roots read; a caller that
-/// claims the mailbox drives it instead, serving a deliberately `booting` or
-/// `degraded` daemon to exercise the gate.
+/// Binding and serving are separate so a caller can reach the state — and claim the
+/// reconcile mailbox — before anything is served. Readiness comes from the watcher's
+/// first roots read; a caller that claims the mailbox drives it instead, serving a
+/// deliberately `booting` or `degraded` daemon to exercise the gate.
 #[derive(Debug)]
 pub struct Daemon {
-    listener: TcpListener,
+    listener: UnixListener,
+    /// The single-instance lock: an exclusive `flock` on `<socket>.lock`, held for the
+    /// daemon's life and released by the kernel when the process dies.
+    lock: File,
     nudges: Option<mpsc::Receiver<()>>,
     state: AppState,
 }
 
 impl Daemon {
-    /// Bind `config.bind` and assemble the state. The loopback gate has already run
-    /// in [`Config::new`]; it runs again here so a hand-built `Config` cannot slip
-    /// past it.
+    /// Bind [`Config::socket`] (see [`listen`]) and assemble the state.
     ///
     /// The lanes and the event bus exist from here, but **no engine room does**:
-    /// starting the watcher would create the home and start reading the manifest,
-    /// which a caller that only wanted a bound listener never asked for.
-    /// [`serve`](Self::serve) starts it.
+    /// starting the watcher would start reading the manifest, which a caller that only
+    /// wanted a bound listener never asked for. [`serve`](Self::serve) starts it.
     #[inline]
     pub async fn bind(config: Config, clock: Arc<dyn Clock>) -> Result<Self, Error> {
         let logs = Arc::new(LogRing::new(Arc::clone(&clock), config.log_level));
@@ -238,26 +241,24 @@ impl Daemon {
     /// subscriber set late captures nothing said early, boot included — so the ring
     /// has to exist before the bind that would otherwise create it. `grove serve`
     /// builds one, layers it onto its subscriber, and hands it here.
+    #[expect(
+        clippy::unused_async,
+        reason = "tokio's `UnixListener::bind` registers with the runtime's reactor and panics outside one; async keeps that in the signature"
+    )]
     #[inline]
     pub async fn bind_with_logs(
         config: Config,
         clock: Arc<dyn Clock>,
         logs: Arc<LogRing>,
     ) -> Result<Self, Error> {
-        guard_loopback(config.bind)?;
-        let listener = TcpListener::bind(config.bind).await?;
+        let (listener, lock) = listen(&config.socket())?;
         let (state, rx) = AppState::new(config, clock, logs);
         Ok(Self {
             state,
             listener,
+            lock,
             nudges: Some(rx),
         })
-    }
-
-    /// The address actually bound — the real port when `config.bind` asked for 0.
-    #[inline]
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        Ok(self.listener.local_addr()?)
     }
 
     /// Serve until the shutdown trigger fires, then drain — **under a deadline**.
@@ -295,6 +296,7 @@ impl Daemon {
         let lanes = Arc::clone(&self.state.lanes);
         let clock = Arc::clone(&self.state.clock);
         let budget = self.state.config.drain_budget;
+        let socket = self.state.config.socket();
 
         // The budget starts at the *trigger*, not at `serve`: it bounds the drain,
         // never the serving.
@@ -355,6 +357,10 @@ impl Daemon {
             );
         }
 
+        // Unlinked under the lock, so the next instance never finds this one's socket;
+        // a kill skips this, and the next bind replaces what it left.
+        fs::remove_file(socket).unwrap_or_default();
+        drop(self.lock);
         result.unwrap_or(Ok(()))?;
         Ok(())
     }
@@ -407,6 +413,51 @@ impl Daemon {
     }
 }
 
+/// Open the daemon's one listener: a unix socket in a directory only its owner can
+/// enter, under a lock that makes this process the home's only daemon.
+///
+/// `run/` is created `0700` and then checked rather than trusted — a directory that
+/// was already there must be a real one, this user's, closed to everyone else, or the
+/// daemon refuses to serve an unauthenticated API from it. The lock is taken before
+/// the socket is touched: holding it proves no daemon is listening, so whatever
+/// socket file is there was left by a kill and is replaced, while a second instance
+/// fails the lock and leaves the first one's socket alone.
+// ※ owner-only-socket
+#[expect(
+    clippy::single_call_fn,
+    reason = "`Daemon::bind_with_logs`'s listener, kept apart as the whole transport posture"
+)]
+fn listen(socket: &Path) -> Result<(UnixListener, File), Error> {
+    let run = socket.parent().unwrap_or(socket);
+    fs::create_dir_all(run.parent().unwrap_or(run))?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(run)
+        .or_else(|error| {
+            let meta = fs::symlink_metadata(run)?;
+            // no group or other bit: the low six bits of the mode are clear
+            let ours = meta.is_dir()
+                && meta.uid() == geteuid().as_raw()
+                && meta.mode().trailing_zeros() >= 6;
+            if ours { Ok(()) } else { Err(error) }
+        })
+        .map_err(|error| {
+            Error::Bind(format!(
+                "{} must be a directory only its owner, this user, can enter (mode 0700): {error}",
+                run.display()
+            ))
+        })?;
+    let lock = File::create(socket.with_extension("sock.lock"))?;
+    lock.try_lock().map_err(|error| {
+        Error::Bind(format!(
+            "another grove server is serving {} ({error})",
+            socket.display()
+        ))
+    })?;
+    fs::remove_file(socket).unwrap_or_default();
+    Ok((UnixListener::bind(socket)?, lock))
+}
+
 /// The whole HTTP surface: ten routes, the three guards, and the fallbacks that
 /// keep even a 404 inside the envelope.
 ///
@@ -433,7 +484,7 @@ pub fn router(state: AppState) -> Router {
         .method_not_allowed_fallback(routes::method_not_allowed)
         .layer(from_fn(guard::mutation))
         .layer(from_fn_with_state(state.clone(), guard::readiness))
-        .layer(from_fn_with_state(state.config.bind, guard::host))
+        .layer(from_fn(guard::host))
         .with_state(state)
 }
 
@@ -442,7 +493,9 @@ mod tests {
     use super::{Daemon, ShutdownTrigger};
     use crate::config::Config;
     use grove_ops::clock::SystemClock;
-    use std::net::SocketAddr;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -455,7 +508,7 @@ mod tests {
     /// a collision — and, on a shared machine, a plantable symlink — waiting for the
     /// first phase that pre-reads the manifest at bind time.
     fn config(home: &TempDir) -> Config {
-        Config::new(home.path(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap()
+        Config::new(home.path())
     }
 
     /// A fire that lands before anything waits is still observed — the race a
@@ -478,30 +531,58 @@ mod tests {
             .expect("the scheduled fire arrives");
     }
 
-    /// Port 0 binds an ephemeral port and reports the real one — the only way tests
-    /// stand up a daemon without a fixed port to collide on.
+    /// The transport posture in one test: `run/` is created owner-only, a second
+    /// instance is refused while the first lives and leaves its socket connectable,
+    /// and a socket file a killed daemon left behind is replaced by the next bind.
     #[tokio::test]
-    async fn binding_port_zero_reports_the_real_address() {
+    async fn the_socket_is_owner_only_single_instance_and_recovers_when_stale() {
         let home = TempDir::new().unwrap();
-        let daemon = Daemon::bind(config(&home), Arc::new(SystemClock))
-            .await
-            .unwrap();
-        let addr = daemon.local_addr().unwrap();
-        assert!(addr.ip().is_loopback());
-        assert_ne!(addr.port(), 0);
+        let socket = config(&home).socket();
+        let bind = || Daemon::bind(config(&home), Arc::new(SystemClock));
+
+        let first = bind().await.unwrap();
+        let run = fs::metadata(socket.parent().unwrap()).unwrap();
+        assert_eq!(run.permissions().mode() & 0o777, 0o700);
+        let Err(second) = bind().await else {
+            panic!("a second instance must be refused")
+        };
+        assert!(
+            second.to_string().contains("another grove server"),
+            "{second}"
+        );
+        drop(UnixStream::connect(&socket).expect("the first instance still listens"));
+
+        // a kill: the listener dies with the process, its socket file stays behind
+        drop(first);
+        assert!(socket.exists() && UnixStream::connect(&socket).is_err());
+        let third = bind().await.unwrap();
+        drop(UnixStream::connect(&socket).expect("the stale socket was replaced"));
+
+        // a drained daemon takes its socket with it
+        third.state().shutdown.fire();
+        third.serve().await.unwrap();
+        assert!(!socket.exists());
     }
 
-    /// The gate again at the bind seam: a `Config` built by hand cannot walk a
-    /// non-loopback address past it.
+    /// A `run/` anyone else can enter is refused, not repaired: the daemon will not
+    /// serve an unauthenticated API from a directory it cannot vouch for.
     #[tokio::test]
-    async fn binding_refuses_a_non_loopback_address() {
+    async fn binding_refuses_a_run_dir_open_to_others() {
         let home = TempDir::new().unwrap();
-        let mut config = config(&home);
-        config.bind = SocketAddr::from(([0, 0, 0, 0], 0));
-        let Err(err) = Daemon::bind(config, Arc::new(SystemClock)).await else {
-            panic!("a non-loopback bind must be refused")
+        let run = home.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        let Err(err) = Daemon::bind(config(&home), Arc::new(SystemClock)).await else {
+            panic!("an open run dir must be refused")
         };
-        assert!(err.to_string().contains("non-loopback"), "{err}");
+        assert!(err.to_string().contains("mode 0700"), "{err}");
+        // …and one that is already closed is taken as it is.
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(
+            Daemon::bind(config(&home), Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
     }
 
     /// The mailbox is the seam, so its coalescing is pinned: a nudge lands, a second

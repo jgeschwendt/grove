@@ -119,7 +119,7 @@ impl From<grove_api::ApiError> for CliError {
     }
 }
 
-/// The daemon's own startup failures — a refused bind, a held port — reach the
+/// The daemon's own startup failures — a refused `run/`, a held lock — reach the
 /// operator through `grove serve` as a daemon failure (exit 4).
 impl From<grove_daemon::Error> for CliError {
     #[inline]

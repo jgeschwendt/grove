@@ -1,12 +1,12 @@
 //! `grove setup [--remove]`, `grove upgrade` and the launchd-owned `off`/`reboot` on a
 //! fabricated home: stub `launchctl` and `curl` first on `$PATH`, so nothing reaches the
 //! network or the real launchd domain, and hotswap's setup and smoke steps run the real
-//! `grove` — against a closed or stub `GROVE_BIND`, never the operator's server.
+//! `grove` — against the scratch home's socket, never the operator's server.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -18,19 +18,17 @@ use crate::common::grove_bin;
 /// v2026.10.1, every other call only logs — a packslip bootstrap fetches nothing.
 const CURL: &str = "#!/bin/sh\necho \"curl $*\" >> \"$HOME/log\"\ncase \"$*\" in *releases/latest) printf https://github.com/jgeschwendt/grove/releases/tag/v2026.10.1 ;; esac";
 
-/// A loopback address nothing listens on.
-fn closed() -> String {
-    let bind = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("port");
-    bind.to_string()
-}
-
-/// A loopback address whose every request is answered as a ready daemon's health: the swapped
-/// in server the upgrade smoke's `grove ok` asks.
-fn healthy() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("port");
-    let bind = listener.local_addr().expect("addr").to_string();
+/// Answers every request on the scratch home's socket as a ready daemon's health: the
+/// swapped-in server the upgrade smoke's `grove ok` asks.
+fn healthy(home: &str) {
+    let socket = Path::new(home).join(".grove/run/grove.sock");
+    fs::create_dir_all(socket.parent().expect("run")).expect("run dir");
+    fs::set_permissions(
+        socket.parent().expect("run"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod");
+    let listener = UnixListener::bind(&socket).expect("socket");
     drop(thread::spawn(move || {
         let body = r#"{"ok":true,"data":{"status":"ready","version":"0.0.0","home":"/x"}}"#;
         for mut stream in listener.incoming().flatten() {
@@ -39,7 +37,6 @@ fn healthy() -> String {
             drop(stream.write_all(format!("{head}{body}").as_bytes()));
         }
     }));
-    bind
 }
 
 /// `gui/<uid>`, the launchd domain every call names.
@@ -50,7 +47,7 @@ fn gui() -> String {
 
 /// `bin args…` under the scratch home `home`: exit code, then stdout, stderr and the
 /// stubs' log, which it clears.
-fn launch(bin: &Path, home: &str, bind: &str, args: &[&str]) -> (Option<i32>, String) {
+fn launch(bin: &Path, home: &str, args: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(bin)
         .args(args)
         // not env_clear: llvm-cov's profile path must reach the binary
@@ -60,7 +57,6 @@ fn launch(bin: &Path, home: &str, bind: &str, args: &[&str]) -> (Option<i32>, St
         .env_remove("MISE_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XPC_SERVICE_NAME")
-        .env("GROVE_BIND", bind)
         .env("HOME", home)
         // the scratch HOME stands in for the account's, so hotswap loads the upgrade agent
         .env("HOTSWAP_TEST_HOME", home)
@@ -101,10 +97,9 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     );
     put("stub/curl", CURL);
     put("disabled", "");
-    let bind = closed();
     let grove = grove_bin();
     let run = |args: &[&str], code: i32| {
-        let (got, text) = launch(grove, &home, &bind, args);
+        let (got, text) = launch(grove, &home, args);
         assert_eq!(got, Some(code), "{args:?}: {text}");
         text
     };
@@ -215,7 +210,8 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     // run once onto it, and no drain races the kickstart — a `print` of the server by setup, a
     // second by the kick deciding between reload and kickstart; this stub names no plist path.
     // The health probe is the swapped-in `grove ok`, here against a ready stub, never curl
-    let (code, swapped) = launch(grove, &home, &healthy(), &["upgrade"]);
+    healthy(&home);
+    let (code, swapped) = launch(grove, &home, &["upgrade"]);
     assert_eq!(code, Some(0), "{swapped}");
     assert!(
         swapped.starts_with("grove 2026.10.1: green, 2 smoke probes\ncurl -q -fsSIL ")
@@ -328,9 +324,8 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
         r#"{"at":0,"ok":true,"smoke":[],"version":"2026.10.0"}"#,
     );
 
-    let bind = closed();
     let gui = gui();
-    let (code, moved) = launch(&shim, &home, &bind, &["setup"]);
+    let (code, moved) = launch(&shim, &home, &["setup"]);
     let layout = at(".local/share/hotswap/grove");
     assert_eq!(code, Some(0), "{moved}");
     assert_eq!(
@@ -412,7 +407,7 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
     // reloads; 2026.10.0, mise's copy of a release before this crate, stays as the rollback
     // target, so mise's copy is still needed and the `mise unuse` hint waits for the swap that
     // prunes it
-    let (tick_code, tick) = launch(&at(".local/bin/grove"), &home, &bind, &["upgrade"]);
+    let (tick_code, tick) = launch(&at(".local/bin/grove"), &home, &["upgrade"]);
     assert_eq!(tick_code, Some(0), "{tick}");
     assert!(
         tick.starts_with("grove 2026.10.1: up to date\n")
@@ -445,10 +440,10 @@ fn upgrade_reloads_a_server_under_a_managed_launch_constraint() {
     fs::create_dir_all(layout.join("2026.10.1")).expect("layout");
     symlink(grove, layout.join("2026.10.1/grove")).expect("version");
     symlink("2026.10.1", layout.join("current")).expect("current");
-    let bind = healthy();
+    healthy(&home);
     // setup writes the plists, so the swap's own setup step leaves the server alone
-    assert_eq!(launch(grove, &home, &bind, &["setup"]).0, Some(0));
-    let (code, swapped) = launch(grove, &home, &bind, &["upgrade"]);
+    assert_eq!(launch(grove, &home, &["setup"]).0, Some(0));
+    let (code, swapped) = launch(grove, &home, &["upgrade"]);
     let (gui, label) = (gui(), format!("{server}.plist"));
     assert_eq!(code, Some(0), "{swapped}");
     assert!(
@@ -481,10 +476,9 @@ fn reboot_reloads_a_server_under_a_managed_launch_constraint() {
     fs::create_dir_all(layout.join("2026.10.1")).expect("layout");
     symlink(grove, layout.join("2026.10.1/grove")).expect("version");
     symlink("2026.10.1", layout.join("current")).expect("current");
-    let bind = closed();
-    assert_eq!(launch(grove, &home, &bind, &["setup"]).0, Some(0));
+    assert_eq!(launch(grove, &home, &["setup"]).0, Some(0));
     let (gui, label) = (gui(), format!("{server}.plist"));
-    let (code, said) = launch(grove, &home, &bind, &["reboot"]);
+    let (code, said) = launch(grove, &home, &["reboot"]);
     assert_eq!(code, Some(0), "{said}");
     assert!(
         said.contains(&format!(
@@ -493,7 +487,7 @@ fn reboot_reloads_a_server_under_a_managed_launch_constraint() {
         "{said}"
     );
     put(&tmp.path().join("fail"), "");
-    let (failed_code, failed) = launch(grove, &home, &bind, &["reboot"]);
+    let (failed_code, failed) = launch(grove, &home, &["reboot"]);
     assert_eq!(failed_code, Some(4), "{failed}");
     assert!(
         failed.contains(&format!(

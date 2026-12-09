@@ -71,10 +71,8 @@ pub async fn health(State(state): State<AppState>) -> Reply<HealthData> {
         BootStatus::Ready => Reply::ok(HealthData {
             status: HealthStatus::Ready,
             version: state.config.version.clone(),
-            // Which home this daemon realizes. A client resolves `GROVE_HOME` and
-            // `GROVE_BIND` independently, so without this a `roots/remove` aimed at
-            // one home is executed against another's and nothing on the wire could
-            // tell — see `HealthData`.
+            // Which home this daemon realizes, so a client can tell a socket that
+            // answers for another home from its own — see `HealthData`.
             home: state.config.home.display().to_string(),
         }),
         // Up but unable to do its job. The reason is the payload an upgrade's health
@@ -670,7 +668,6 @@ mod tests {
     use grove_ops::testfix;
     use serde_json::{Value, json};
     use std::fs::remove_file;
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use tower::ServiceExt as _;
 
@@ -712,7 +709,7 @@ mod tests {
         );
         remove_file(&marker).unwrap_or_default();
 
-        let config = Config::new(&home, SocketAddr::from(([127, 0, 0, 1], 7777))).unwrap();
+        let config = Config::new(&home);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let logs = Arc::new(LogRing::new(Arc::clone(&clock), config.log_level));
         let state = AppState::new(config, clock, logs).0;
@@ -720,7 +717,7 @@ mod tests {
         let response = router(state.clone())
             .oneshot(
                 Request::post("/api/worktrees/remove")
-                    .header(HOST, "127.0.0.1:7777")
+                    .header(HOST, "localhost")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(body))
                     .unwrap(),

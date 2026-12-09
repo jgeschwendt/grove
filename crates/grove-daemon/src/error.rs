@@ -14,12 +14,12 @@ use std::io;
     reason = "consumers match both arms and the shape is shared across crates"
 )]
 pub enum Error {
-    /// The configured bind is not a literal loopback address (see
-    /// [`crate::config::guard_loopback`]).
+    /// The socket's directory is not this user's alone, or another daemon holds the
+    /// home's lock.
     #[error("{0}")]
     Bind(String),
-    /// The listener could not be opened — the port is held, or the address is not
-    /// assigned to this host.
+    /// The listener could not be opened — the home is unwritable, or its socket path
+    /// is too long for a `sockaddr_un`.
     #[error("bind: {0}")]
     Io(#[from] io::Error),
 }
@@ -32,12 +32,12 @@ mod tests {
     /// The two arms an operator reads at `grove serve`'s exit, and the io cause kept
     /// as the source rather than flattened into the message alone.
     #[test]
-    fn a_held_port_reads_as_bind_and_keeps_its_cause() {
-        let held = super::Error::from(io::Error::other("address in use"));
-        assert_eq!(held.to_string(), "bind: address in use");
-        assert_eq!(held.source().unwrap().to_string(), "address in use");
-        let bind = super::Error::Bind("not loopback".into());
-        assert_eq!(bind.to_string(), "not loopback");
+    fn an_io_failure_reads_as_bind_and_keeps_its_cause() {
+        let held = super::Error::from(io::Error::other("path too long"));
+        assert_eq!(held.to_string(), "bind: path too long");
+        assert_eq!(held.source().unwrap().to_string(), "path too long");
+        let bind = super::Error::Bind("another grove server".into());
+        assert_eq!(bind.to_string(), "another grove server");
         assert!(bind.source().is_none());
     }
 }

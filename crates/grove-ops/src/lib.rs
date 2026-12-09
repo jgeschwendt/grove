@@ -56,6 +56,17 @@ pub fn home() -> PathBuf {
     )
 }
 
+/// The unix socket `home`'s daemon serves its API on: `<home>/run/grove.sock`.
+///
+/// Derived from the home and nothing else, so a client pointed at a home can only
+/// reach that home's daemon. The daemon creates `run/` owner-only; the path must fit
+/// a `sockaddr_un` (104 bytes on macOS), which bounds how deep a home may sit.
+#[inline]
+#[must_use]
+pub fn socket(home: &Path) -> PathBuf {
+    home.join("run/grove.sock")
+}
+
 /// Realize the whole manifest offline.
 ///
 /// Adopt undeclared on-disk bares (global discovery), then reconcile every declared

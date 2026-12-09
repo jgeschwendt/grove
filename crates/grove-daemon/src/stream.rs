@@ -486,7 +486,6 @@ mod tests {
     use grove_ops::clock::{Clock, TestClock};
     use grove_ops::roots::{code_dir, manifest_path};
     use std::fs::write;
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -499,7 +498,7 @@ mod tests {
     /// opaque SSE type.
     async fn attach(home: &TempDir) -> (AppState, Arc<TestClock>, mpsc::Receiver<Frame>) {
         let clock = Arc::new(TestClock::new());
-        let config = Config::new(home.path(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let config = Config::new(home.path());
         let shared = Arc::clone(&clock);
         let seam: Arc<dyn Clock> = shared;
         let daemon = Daemon::bind(config, seam).await.unwrap();

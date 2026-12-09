@@ -1,20 +1,15 @@
-//! Daemon configuration, and the bind gate that refuses to expose it.
+//! Daemon configuration.
 
 use std::env;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use tracing::Level;
 
-use crate::Error;
 use crate::app::DEFAULT_DRAIN;
 use crate::engine::DEFAULT_CLONE_LIMIT;
 use crate::lane::DEFAULT_IDLE;
 use crate::logs::{DEFAULT_LEVEL, parse_level};
-
-/// `GROVE_BIND`'s default: the loopback interface, port 7777.
-pub const DEFAULT_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7777);
 
 /// The version this daemon reports on `/api/health` and `/api/daemon/version`: the
 /// release's `YYYY.M.N` when the release workflow stamps `GROVE_VERSION` at build
@@ -24,16 +19,15 @@ pub const VERSION: &str = match option_env!("GROVE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// Everything the daemon needs before it can bind: where to listen, which home it
-/// realizes, whether the shutdown route is armed, and the version it publishes.
+/// Everything the daemon needs before it can bind: which home it realizes — and so
+/// where it listens, [`Config::socket`] — whether the shutdown route is armed, and the
+/// version it publishes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "consumers read and assign its fields and the shape is shared across crates"
 )]
 pub struct Config {
-    /// The loopback address to listen on.
-    pub bind: SocketAddr,
     /// How many roots may hold a clone at once. `GROVE_CLONE_LIMIT`.
     pub clone_limit: usize,
     /// How long the whole graceful drain has once shutdown is requested — open
@@ -68,16 +62,15 @@ pub struct Config {
 }
 
 impl Config {
-    /// Resolve from the environment: `GROVE_HOME` (→ `~/.grove`), `GROVE_BIND`
-    /// (→ [`DEFAULT_BIND`]), `GROVE_CLONE_LIMIT` and `GROVE_MANIFEST_FS_WATCH`.
+    /// Resolve from the environment: `GROVE_HOME` (→ `~/.grove`), `GROVE_CLONE_LIMIT`,
+    /// `GROVE_LOG_RING` and `GROVE_MANIFEST_FS_WATCH`.
     #[inline]
-    pub fn from_env() -> Result<Self, Error> {
+    #[must_use]
+    pub fn from_env() -> Self {
         // `grove_ops::home`, not a second copy of the rule: the daemon realizes the
         // home the CLI beside it resolves, and a divergence here would be a split
         // brain nothing fails on until the two disagree.
-        let home = grove_ops::home();
-        let bind = bind_value(env::var("GROVE_BIND").ok().as_deref())?;
-        let mut config = Self::new(home, bind)?;
+        let mut config = Self::new(grove_ops::home());
         config.fs_watch = flag_value(env::var("GROVE_MANIFEST_FS_WATCH").ok().as_deref(), true);
         // An unparseable or zero limit falls back to the default rather than
         // failing the boot or, worse, reading as "no clones at all".
@@ -87,15 +80,14 @@ impl Config {
             .filter(|limit| *limit > 0)
             .unwrap_or(DEFAULT_CLONE_LIMIT);
         config.log_level = parse_level(env::var("GROVE_LOG_RING").ok().as_deref(), DEFAULT_LEVEL);
-        Ok(config)
+        config
     }
 
-    /// A config for `home` on `bind`, refusing a non-loopback address.
+    /// A config for `home`.
     #[inline]
-    pub fn new<H: Into<PathBuf>>(home: H, bind: SocketAddr) -> Result<Self, Error> {
-        guard_loopback(bind)?;
-        Ok(Self {
-            bind,
+    #[must_use]
+    pub fn new<H: Into<PathBuf>>(home: H) -> Self {
+        Self {
             clone_limit: DEFAULT_CLONE_LIMIT,
             drain_budget: DEFAULT_DRAIN,
             enable_shutdown: true,
@@ -104,7 +96,14 @@ impl Config {
             lane_idle: DEFAULT_IDLE,
             log_level: DEFAULT_LEVEL,
             version: VERSION.to_owned(),
-        })
+        }
+    }
+
+    /// The unix socket the daemon listens on: the home's, and no other.
+    #[inline]
+    #[must_use]
+    pub fn socket(&self) -> PathBuf {
+        grove_ops::socket(&self.home)
     }
 
     /// Bound concurrent clones differently.
@@ -171,122 +170,16 @@ fn flag_value(raw: Option<&str>, default: bool) -> bool {
     })
 }
 
-/// `GROVE_BIND`'s rule, apart from the environment read for [`flag_value`]'s reason:
-/// absent is [`DEFAULT_BIND`], present must pass [`parse_bind`].
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "the one non-test caller is `Config::from_env`; the tests call it directly"
-    )
-)]
-fn bind_value(raw: Option<&str>) -> Result<SocketAddr, Error> {
-    raw.map_or(Ok(DEFAULT_BIND), parse_bind)
-}
-
-/// Parse a `GROVE_BIND` value. **Literal addresses only** — a hostname is refused
-/// rather than resolved.
-///
-/// Resolution is where a loopback-only posture leaks: a name resolves to whatever
-/// the resolver says today, so `grove.local:7777` could pass a gate written against
-/// the address it happened to yield at boot and bind the LAN after a DHCP lease
-/// changes. The CLI still resolves a hostname for its *client* address (it has to
-/// reach whatever is listening); the daemon, which decides what to expose, does not.
-#[inline]
-pub fn parse_bind(raw: &str) -> Result<SocketAddr, Error> {
-    let addr = raw.parse::<SocketAddr>().map_err(|_unparsed| {
-        Error::Bind(format!(
-            "GROVE_BIND {raw:?} is not a literal `ip:port` (a hostname is not accepted: \
-             the daemon binds only literal loopback addresses — use 127.0.0.1:7777 or \
-             [::1]:7777)"
-        ))
-    })?;
-    guard_loopback(addr)?;
-    Ok(addr)
-}
-
-/// Refuse any non-loopback bind, with no override.
-///
-/// The mutating API (`/api/daemon/shutdown`, `/api/roots/remove`, …) is
-/// unauthenticated until served-mode auth lands, so a non-loopback bind would put it
-/// on the network. Carried law 10; retires only with the auth layer, together with
-/// the mutation guard.
-// ※ loopback-bind-gate
-#[inline]
-pub fn guard_loopback(bind: SocketAddr) -> Result<(), Error> {
-    if bind.ip().is_loopback() {
-        return Ok(());
-    }
-    Err(Error::Bind(format!(
-        "refusing to bind grove to the non-loopback address {bind} while the API is \
-         unauthenticated. grove is loopback-only until served-mode auth lands; bind to \
-         127.0.0.1 or [::1]"
-    )))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Config, DEFAULT_BIND, parse_bind};
-    use std::net::SocketAddr;
+    use super::Config;
+    use std::path::Path;
     use std::time::Duration;
 
     #[test]
-    fn a_loopback_literal_parses() {
-        assert_eq!(
-            parse_bind("127.0.0.1:7777").unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], 7777))
-        );
-        // The whole 127/8 block is loopback, and so is IPv6's `::1`.
-        assert_eq!(parse_bind("127.9.9.9:1234").unwrap().port(), 1234);
-        assert_eq!(parse_bind("[::1]:7777").unwrap().port(), 7777);
-        assert_eq!(DEFAULT_BIND, SocketAddr::from(([127, 0, 0, 1], 7777)));
-        // An unset `GROVE_BIND` is the default; a set one is parsed, gate and all.
-        assert_eq!(super::bind_value(None).unwrap(), DEFAULT_BIND);
-        assert_eq!(
-            super::bind_value(Some("127.0.0.1:7001"))
-                .unwrap()
-                .to_string(),
-            "127.0.0.1:7001"
-        );
-        assert!(
-            super::bind_value(Some("0.0.0.0:7777"))
-                .unwrap_err()
-                .to_string()
-                .contains("non-loopback"),
-            "the environment path runs the gate too"
-        );
-    }
-
-    /// The gate itself: a routable address is refused at startup, loudly, with no
-    /// override to reach for.
-    #[test]
-    fn a_non_loopback_bind_is_refused() {
-        for raw in ["0.0.0.0:7777", "192.168.1.10:7777", "[::]:7777"] {
-            let err = parse_bind(raw).unwrap_err().to_string();
-            assert!(err.contains("non-loopback"), "{raw}: {err}");
-        }
-        // …and through the constructor, not only the parser.
-        let err = Config::new("/tmp/home", SocketAddr::from(([10, 0, 0, 2], 7777)))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("non-loopback"), "{err}");
-    }
-
-    /// A hostname is refused rather than resolved: what a name points at is not the
-    /// daemon's to decide, and a gate applied after resolution is a gate applied to
-    /// whatever the resolver said that second.
-    #[test]
-    fn a_hostname_bind_is_refused_with_a_diagnostic() {
-        let err = parse_bind("localhost:7777").unwrap_err().to_string();
-        assert!(err.contains("hostname"), "{err}");
-        assert!(err.contains("127.0.0.1:7777"), "the fix is named: {err}");
-        let unparsed = parse_bind("not a bind").unwrap_err().to_string();
-        assert!(unparsed.contains("not a literal"), "{unparsed}");
-    }
-
-    #[test]
     fn a_config_defaults_to_an_armed_shutdown_and_the_crate_version() {
-        let config = Config::new("/tmp/home", DEFAULT_BIND).unwrap();
+        let config = Config::new("/tmp/home");
+        assert_eq!(config.socket(), Path::new("/tmp/home/run/grove.sock"));
         assert!(config.enable_shutdown);
         assert_eq!(config.version, env!("CARGO_PKG_VERSION"));
         assert!(!config.with_shutdown_enabled(false).enable_shutdown);
@@ -298,7 +191,7 @@ mod tests {
     /// autonomous convergence passes racing its assertions.
     #[test]
     fn a_hand_built_config_leaves_the_fs_watch_off() {
-        let config = Config::new("/tmp/home", DEFAULT_BIND).unwrap();
+        let config = Config::new("/tmp/home");
         assert!(!config.fs_watch, "fs-watch is opt-in, not opt-out");
         assert_eq!(config.clone_limit, super::DEFAULT_CLONE_LIMIT);
         assert_eq!(config.lane_idle, super::DEFAULT_IDLE);

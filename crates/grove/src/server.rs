@@ -8,15 +8,15 @@
 //! writes runs `~/.local/bin/grove serve` instead, and `off`/`reboot` hand that
 //! process to launchctl rather than racing `KeepAlive`'s respawn.
 //!
-//! Every external dependency is held as data (paths, bind, timeouts, the [`Clock`],
-//! the server [`Interface`]), so tests construct the struct with fakes — no env
-//! reads, no globals, parallel-safe.
+//! Every external dependency is held as data (the home and with it the socket,
+//! timeouts, the [`Clock`], the server [`Interface`]), so tests construct the struct
+//! with fakes — no env reads, no globals, parallel-safe.
 
 use std::env;
 use std::fmt;
 use std::fs;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -44,10 +44,9 @@ use crate::timeouts::{
 
 /// How [`ServerControl`] talks to the daemon it manages. Production speaks `Http`
 /// (readiness via `GET /api/health`, graceful stop via `POST /api/daemon/shutdown`);
-/// tests use `Tcp` against a fake child, probing only that the port is open.
+/// tests use `Connect` against a fake child, probing only that the socket accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interface {
-    Http,
     #[cfg_attr(
         not(test),
         expect(
@@ -55,7 +54,8 @@ enum Interface {
             reason = "constructed only in tests; production always speaks Http"
         )
     )]
-    Tcp,
+    Connect,
+    Http,
 }
 
 /// What a candidate pid *is*, beyond bare liveness — so a recycled pid (the same
@@ -69,7 +69,7 @@ enum PidState {
     /// No such process (`ESRCH`) — the pid file is stale.
     Dead,
     /// Alive but owned by another user (`EPERM`): running, not inspectable. The
-    /// pid file must NOT be cleared — a live process still holds the port.
+    /// pid file must NOT be cleared — a live process still holds the socket.
     Foreign,
 }
 
@@ -84,7 +84,6 @@ pub struct ServerControl {
     /// The server agent's launchd target (`gui/<uid>/dev.gigantic.grove`); `None` in
     /// tests, so none can reach the operator's own agent.
     agent: Option<String>,
-    bind: SocketAddr,
     clock: Arc<dyn Clock>,
     home: PathBuf,
     interface: Interface,
@@ -101,7 +100,6 @@ impl fmt::Debug for ServerControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerControl")
             .field("agent", &self.agent)
-            .field("bind", &self.bind)
             .field("home", &self.home)
             .field("interface", &self.interface)
             .finish_non_exhaustive()
@@ -109,10 +107,16 @@ impl fmt::Debug for ServerControl {
 }
 
 impl ServerControl {
-    /// An `ApiClient` bound to this server's address with the probe budget — the
-    /// one place the readiness/identity HTTP policy (timeout, proxy) is set.
+    /// An `ApiClient` bound to this server's socket with the probe budget — the one
+    /// place the readiness/identity HTTP policy is set.
     fn api_client(&self) -> ApiClient {
-        ApiClient::at(self.bind, PROBE_TIMEOUT).for_home(&self.home)
+        ApiClient::at(self.socket(), PROBE_TIMEOUT).for_home(&self.home)
+    }
+
+    /// Block until the socket stops accepting connections or `timeout` elapses.
+    /// Returns `true` once it is closed (the pid-less drain finished).
+    fn await_closed(&self, timeout: Duration) -> bool {
+        self.poll_until(timeout, || !self.listening())
     }
 
     /// Block until `pid` is gone or `timeout` elapses. Returns `true` if it exited.
@@ -120,16 +124,10 @@ impl ServerControl {
         self.poll_until(timeout, || self.has_exited(pid))
     }
 
-    /// Block until the bind port stops accepting connections or `timeout` elapses.
-    /// Returns `true` once the port is closed (the pid-less drain finished).
-    fn await_port_closed(&self, timeout: Duration) -> bool {
-        self.poll_until(timeout, || !self.port_open())
-    }
-
     /// Poll until *our* child reports ready, or the timeout elapses. Readiness
     /// means the spawned `child` is still alive AND health answers 2xx: a child
-    /// that dies on spawn (e.g. `EADDRINUSE` because another server already holds
-    /// the bind) must not read as success off that other server's 200. The child
+    /// that dies on spawn (e.g. refused the home's lock because another server
+    /// already serves it) must not read as success off that other server's 200. The child
     /// is checked first each round so a foreign 200 can't win a race against the
     /// death we're about to observe.
     // ※ cli-health-poll
@@ -140,9 +138,9 @@ impl ServerControl {
                 fs::remove_file(self.pid_path()).unwrap_or_default();
                 return Err(CliError::Daemon(format!(
                     "grove server process exited immediately; check logs at {} \
-                     (another process may already be bound at {})",
+                     (another process may already be serving {})",
                     self.log_path().display(),
-                    self.bind
+                    self.socket().display()
                 )));
             }
             if self.is_ready() {
@@ -151,7 +149,7 @@ impl ServerControl {
             if deadline.expired(&*self.clock) {
                 return Err(CliError::Daemon(format!(
                     "server did not become ready at {} within {:?}; check logs at {}",
-                    self.bind,
+                    self.socket().display(),
                     self.ready_timeout,
                     self.log_path().display()
                 )));
@@ -178,17 +176,14 @@ impl ServerControl {
         self.await_exit(pid, timeout)
     }
 
-    /// Resolve from the environment: `GROVE_HOME` (→ `~/.grove`) and `GROVE_BIND`
-    /// (→ `127.0.0.1:7777`). An unparseable `GROVE_BIND` is a loud error, never a
-    /// silent default — otherwise `on`/`off` would target one address while the API
-    /// client talks to another.
+    /// Resolve from the environment: `GROVE_HOME` (→ `~/.grove`), and with it the
+    /// socket under it, the one the API client talks to.
     #[inline]
-    pub fn from_env() -> Result<Self, CliError> {
+    #[must_use]
+    pub fn from_env() -> Self {
         let home = grove_ops::home();
-        let bind = resolve_bind(env::var("GROVE_BIND").ok())?;
-        Ok(Self {
+        Self {
             agent: Some(format!("{}/{}", gui(), SERVER)),
-            bind,
             clock: Arc::new(SystemClock),
             home,
             interface: Interface::Http,
@@ -198,7 +193,7 @@ impl ServerControl {
             server_args: vec!["serve".to_owned()],
             server_program: || env::current_exe().unwrap_or_default(),
             stop_grace: STOP_GRACE,
-        })
+        }
     }
 
     /// Whether `pid` is gone. Reaps first: a fake child under the test process
@@ -214,11 +209,11 @@ impl ServerControl {
         }
     }
 
-    /// Whether the listener on the bind port is a grove server: `/api/health`
+    /// Whether the listener on the socket is a grove server: `/api/health`
     /// answers the grove envelope (a JSON object carrying `ok`) at ANY status —
     /// a draining server 503s but still speaks it. Gates the pid-less drain so
     /// `off` never POSTs a shutdown at, or waits on, an unrelated service that
-    /// happens to hold the bind. `Tcp` (tests) has no body to inspect, so it
+    /// happens to hold the socket. `Connect` (tests) has no body to inspect, so it
     /// conservatively reads as grove.
     fn identifies_as_grove(&self) -> bool {
         if self.interface != Interface::Http {
@@ -229,11 +224,11 @@ impl ServerControl {
 
     /// One readiness probe. `Http` means a real grove daemon — `GET /api/health`
     /// must return 2xx (the boot state is `ready`), so we never report ready on a
-    /// merely-open socket. `Tcp` (tests) just checks the port accepts a connection.
+    /// merely-open socket. `Connect` (tests) just checks the socket accepts.
     fn is_ready(&self) -> bool {
         match self.interface {
+            Interface::Connect => self.listening(),
             Interface::Http => self.api_client().health_ok(),
-            Interface::Tcp => TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok(),
         }
     }
 
@@ -277,6 +272,13 @@ impl ServerControl {
         let home = format!("GROVE_HOME => {}\n", self.home.display());
         (out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&home))
             .then_some(target)
+    }
+
+    /// Whether the socket currently accepts a connection — a pid-less liveness probe
+    /// (is a server there at all?) and the drain-complete signal (has it stopped
+    /// accepting?). A stale socket file a kill left refuses, so it reads as closed.
+    fn listening(&self) -> bool {
+        UnixStream::connect(self.socket()).is_ok()
     }
 
     /// Acquire an exclusive advisory lock for the start critical section. Held
@@ -326,9 +328,9 @@ impl ServerControl {
         };
 
         // Graceful: let the daemon drain in-flight work and exit on its own. Gated on
-        // identity like the pid-less path — a pid file and the bind can disagree
-        // (GROVE_BIND moved since `grove on`, or the daemon lost its listener and a
-        // local service took the port), and `off` never POSTs a shutdown at a stranger.
+        // identity like the pid-less path — a pid file and the socket can disagree
+        // (the daemon lost its listener and something else took the path), and `off`
+        // never POSTs a shutdown at a stranger.
         // A stranger also can't answer for our pid, so an unverified drain would mean
         // waiting out the full stop grace before signalling the process we do own.
         let drained = self.identifies_as_grove()
@@ -361,36 +363,36 @@ impl ServerControl {
         Ok(())
     }
 
-    /// Stop a daemon that answers on the bind port but has no pid file to signal —
+    /// Stop a daemon that answers on the socket but has no pid file to signal —
     /// e.g. one a supervisor started in served mode. Nothing answering → not
     /// running (success). A listener that does not identify as a grove server →
     /// also not running (success): `off` stays a safe no-op when a stranger holds
-    /// the bind. A grove listener → drain over the API and wait for the port to
+    /// the socket. A grove listener → drain over the API and wait for the socket to
     /// close. A refused/failed drain can't be escalated without a pid, so it's a
     /// [`CliError::Daemon`]: the operator must stop it through whatever
     /// supervises it.
     fn off_pidless(&self) -> Result<(), CliError> {
-        if !self.port_open() {
+        if !self.listening() {
             println!("grove server is not running");
             return Ok(());
         }
         if !self.identifies_as_grove() {
             println!(
                 "grove server is not running (another process is listening at {})",
-                self.url()
+                self.socket().display()
             );
             return Ok(());
         }
         if self.request_shutdown()
-            && self.await_port_closed(self.stop_grace.saturating_add(self.kill_timeout))
+            && self.await_closed(self.stop_grace.saturating_add(self.kill_timeout))
         {
             println!("grove server stopped");
             return Ok(());
         }
         Err(CliError::Daemon(format!(
-            "a grove server is bound at {} but has no pid file at {}; it cannot be \
+            "a grove server is listening at {} but has no pid file at {}; it cannot be \
              force-stopped — stop it through whatever supervises it",
-            self.url(),
+            self.socket().display(),
             self.pid_path().display()
         )))
     }
@@ -413,20 +415,20 @@ impl ServerControl {
             if let Some(pid) = self.running_pid() {
                 return Err(CliError::Conflict(format!(
                     "server already running (pid {pid}) at {}",
-                    self.url()
+                    self.socket().display()
                 )));
             }
-            // No pid file, but the bind is already held (a supervisor-managed
-            // grove, or another service): a spawn is doomed to EADDRINUSE — and
-            // worse, the squatter's 200 could answer OUR readiness poll during
+            // No pid file, but the socket is already served (a supervisor-managed
+            // grove, or another service): a spawn is doomed to the home's lock —
+            // and worse, the squatter's 200 could answer OUR readiness poll during
             // the child's boot window. Refuse up front instead. Http-only: under
-            // the `Tcp` test seam the pre-bound listener IS the fake readiness.
-            if self.interface == Interface::Http && self.port_open() {
+            // the `Connect` test seam the pre-bound listener IS the fake readiness.
+            if self.interface == Interface::Http && self.listening() {
                 return Err(CliError::Conflict(format!(
                     "something is already listening at {} (no pid file — a \
                      supervisor-managed grove server or another service); \
                      refusing to start a second server",
-                    self.url()
+                    self.socket().display()
                 )));
             }
             match self.launch(cmd) {
@@ -441,7 +443,7 @@ impl ServerControl {
         // A readiness timeout leaves the (running) child + pid in place so the
         // operator can inspect logs / `grove off` it.
         self.await_ready(child)?;
-        println!("grove server listening at {}", self.url());
+        println!("grove server listening at {}", self.socket().display());
         Ok(())
     }
 
@@ -484,13 +486,6 @@ impl ServerControl {
         }
     }
 
-    /// Whether the bind port currently accepts a TCP connection — a pid-less
-    /// liveness probe (is a server there at all?) and the drain-complete signal
-    /// (has it stopped accepting?).
-    fn port_open(&self) -> bool {
-        TcpStream::connect_timeout(&self.bind, PROBE_TIMEOUT).is_ok()
-    }
-
     /// Restart the daemon: stop (awaiting full exit) then start — or, for the server
     /// agent, hotswap's kick (one `kickstart -k`, or a reload from its plist under a managed
     /// launch constraint, which a kickstart after a binary change trips), whose SIGTERM
@@ -519,7 +514,7 @@ impl ServerControl {
 
     /// Ask the daemon to drain and stop itself. Returns `true` only when the
     /// shutdown request was accepted (so the caller can wait for a clean exit);
-    /// `Tcp` interface (tests) and any transport error fall straight through to
+    /// `Connect` interface (tests) and any transport error fall straight through to
     /// signalling.
     fn request_shutdown(&self) -> bool {
         self.interface == Interface::Http && self.api_client().request_shutdown()
@@ -583,46 +578,17 @@ impl ServerControl {
             )));
         }
         let mut cmd = Command::new(&program);
-        // Hand the child the RESOLVED bind and home this CLI decided on. The CLI
-        // accepts a hostname (`localhost:7777`, resolved above) but the daemon binds
-        // only literal IPs, and a child that inherited a *different* `GROVE_HOME`
-        // would realize a different manifest than the one the operator is looking at.
-        let _: &mut Command = cmd
-            .args(&self.server_args)
-            .env("GROVE_BIND", self.bind.to_string())
-            .env("GROVE_HOME", &self.home);
+        // Hand the child the home this CLI decided on: a child that inherited a
+        // *different* `GROVE_HOME` would realize a different manifest, on a different
+        // socket, than the one the operator is looking at.
+        let _: &mut Command = cmd.args(&self.server_args).env("GROVE_HOME", &self.home);
         Ok(cmd)
     }
 
-    fn url(&self) -> String {
-        format!("http://{}", self.bind)
+    /// The socket the daemon of this home listens on.
+    fn socket(&self) -> PathBuf {
+        grove_ops::socket(&self.home)
     }
-}
-
-/// Resolve `GROVE_BIND` to a socket address. A literal `host:port` parses
-/// directly; anything else (e.g. `localhost:8080`) goes through name resolution
-/// so the CLI and the API client agree on the target. An absent value is the
-/// default; an unresolvable one is an error — a silent fallback to the default
-/// would send `on`/`off` to a different address than the API client uses.
-///
-/// Note the asymmetry with the daemon's own [`grove_daemon::parse_bind`], which
-/// refuses a hostname outright: the daemon decides what to *expose* and must not
-/// let a resolver choose that; the CLI only has to reach whatever is listening.
-pub fn resolve_bind(raw: Option<String>) -> Result<SocketAddr, CliError> {
-    let Some(raw) = raw else {
-        return Ok(grove_daemon::DEFAULT_BIND);
-    };
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    raw.to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next())
-        .ok_or_else(|| {
-            CliError::Daemon(format!(
-                "GROVE_BIND {raw:?} is not a valid socket address or resolvable host:port"
-            ))
-        })
 }
 
 /// Probe a pid's liveness + identity (see [`PidState`]). `EPERM` means a live
@@ -735,7 +701,7 @@ fn ps_start_command(pid: Pid) -> Command {
 mod tests {
     use std::ffi::OsStr;
     use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
+    use std::os::unix::net::UnixListener;
     use std::process;
     use std::sync::Mutex;
 
@@ -757,18 +723,17 @@ mod tests {
 
     /// A `ServerControl` wired to a temp home + a fake long-lived child + short
     /// timeouts. `/bin/sleep` is the fake server (POSIX; unix-only target). The
-    /// `Tcp` interface probes the port directly — no HTTP server to stand up.
+    /// `Connect` interface probes the socket directly — no HTTP server to stand up.
     ///
     /// The clock is the real one: these ladders poll a *live* process, so a frozen
     /// clock would spin forever rather than fail fast. The seam is exercised on its
     /// own in `a_ready_deadline_expires_on_the_injected_clock`.
-    fn control(home: &TempDir, bind: SocketAddr) -> ServerControl {
+    fn control(home: &TempDir) -> ServerControl {
         ServerControl {
             agent: None,
-            bind,
             clock: Arc::new(SystemClock),
             home: home.path().to_path_buf(),
-            interface: Interface::Tcp,
+            interface: Interface::Connect,
             kill_timeout: Duration::from_millis(50),
             pid_probe: probe_pid,
             ready_timeout: Duration::from_secs(2),
@@ -781,20 +746,19 @@ mod tests {
         }
     }
 
-    /// An ephemeral port with nothing listening (listener bound then dropped).
-    fn closed_port() -> SocketAddr {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+    /// A listener on `home`'s socket, its `run/` made as the daemon makes it. It never
+    /// accepts unless the caller does: a connect still lands in its backlog.
+    fn listen(home: &TempDir) -> UnixListener {
+        let socket = grove_ops::socket(home.path());
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        UnixListener::bind(socket).unwrap()
     }
 
-    /// A stranger on the bind: answers every request `200 OK` with `body`, and keeps
-    /// each request it read so the test asserts in its own thread — a panic in the
-    /// listener's fails no test.
-    fn stranger(body: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+    /// A stranger on `home`'s socket: answers every request `200 OK` with `body`, and
+    /// keeps each request it read so the test asserts in its own thread — a panic in
+    /// the listener's fails no test.
+    fn stranger(home: &TempDir, body: &'static str) -> Arc<Mutex<Vec<String>>> {
+        let listener = listen(home);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         drop(thread::spawn(move || {
@@ -809,7 +773,7 @@ mod tests {
                     .unwrap_or_default();
             }
         }));
-        (addr, requests)
+        requests
     }
 
     /// Whether `off` probed the stranger's health and never sent it a shutdown POST.
@@ -826,8 +790,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         // A throwaway HTTP server that answers the next request with `200 OK` — the
         // minimum for the `Http` readiness probe to succeed.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = listen(&home);
         drop(thread::spawn(move || {
             for mut stream in listener.incoming().take(2).flatten() {
                 drop(stream.read(&mut [0u8; 1024]));
@@ -838,7 +801,7 @@ mod tests {
         }));
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, addr)
+            ..control(&home)
         };
         assert!(sc.is_ready(), "GET /api/health → 200 means ready");
     }
@@ -848,7 +811,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         assert!(!sc.is_ready(), "nothing listening → not ready");
     }
@@ -856,7 +819,7 @@ mod tests {
     #[test]
     fn running_pid_reports_live_and_clears_stale() {
         let home = TempDir::new().unwrap();
-        let sc = control(&home, closed_port());
+        let sc = control(&home);
 
         assert!(sc.running_pid().is_none(), "no pid file yet");
 
@@ -876,11 +839,11 @@ mod tests {
         let probes: [(PidProbe, bool); 2] = [(probe_pid, true), (|_| PidState::Alive(None), false)];
         for (pid_probe, identity) in probes {
             let home = TempDir::new().unwrap();
-            // The test owns a listener on the bind port, so readiness connect succeeds.
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            // The test owns a listener on the socket, so readiness connect succeeds.
+            let _listener = listen(&home);
             let sc = ServerControl {
                 pid_probe,
-                ..control(&home, listener.local_addr().unwrap())
+                ..control(&home)
             };
 
             sc.on().expect("on starts the fake server");
@@ -902,7 +865,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let sc = ServerControl {
             server_program: || PathBuf::from("/"), // exists, and cannot be executed
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), "not a pid").unwrap();
 
@@ -921,8 +884,8 @@ mod tests {
     #[test]
     fn a_second_on_conflicts_instead_of_blocking_on_the_leaked_lock() {
         let home = TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let sc = control(&home, listener.local_addr().unwrap());
+        let _listener = listen(&home);
+        let sc = control(&home);
 
         sc.on().expect("the first start succeeds");
         let _guard = KillGuard(sc.running_pid());
@@ -941,7 +904,7 @@ mod tests {
         // Live pid, but a start time that differs from the recorded one → recycled.
         let sc = ServerControl {
             pid_probe: |_| PidState::Alive(Some(222)),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), format!("{}\nv2:111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_none(), "start-time mismatch → stale");
@@ -953,7 +916,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let sc = ServerControl {
             pid_probe: |_| PidState::Alive(Some(111)),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), format!("{}\nv2:111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_some(), "matching start time → live");
@@ -969,7 +932,7 @@ mod tests {
         // failure mode: the fresh binary would orphan the running server.)
         let sc = ServerControl {
             pid_probe: |_| PidState::Alive(Some(222)),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), format!("{}\n111\n", process::id())).unwrap();
         assert!(sc.running_pid().is_some(), "legacy token → liveness-only");
@@ -988,7 +951,7 @@ mod tests {
         assert_eq!(probe_pid(Pid::from_raw(1)), PidState::Foreign);
         let sc = ServerControl {
             pid_probe: |_| PidState::Foreign,
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), "4242").unwrap();
         assert!(sc.running_pid().is_some(), "EPERM → alive");
@@ -1034,7 +997,7 @@ mod tests {
         // long-dead pid number are no-ops.
         let sc = ServerControl {
             pid_probe: |_| PidState::Alive(None),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         fs::write(sc.pid_path(), "999999999").unwrap();
 
@@ -1049,7 +1012,7 @@ mod tests {
     #[test]
     fn on_conflicts_when_already_running() {
         let home = TempDir::new().unwrap();
-        let sc = control(&home, closed_port());
+        let sc = control(&home);
         fs::write(sc.pid_path(), process::id().to_string()).unwrap();
 
         let err = sc.on().unwrap_err();
@@ -1061,7 +1024,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let sc = ServerControl {
             ready_timeout: Duration::from_millis(300),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
 
         let err = sc.on().unwrap_err();
@@ -1081,7 +1044,7 @@ mod tests {
         let sc = ServerControl {
             ready_timeout: Duration::from_secs(30),
             clock,
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         // Advance from the side: the ladder polls a live child, so the clock has to
         // move while the loop is running.
@@ -1103,7 +1066,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let sc = ServerControl {
             server_program: || PathBuf::from("/no/such/grove"),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
 
         let err = sc.on().unwrap_err();
@@ -1114,16 +1077,15 @@ mod tests {
     #[test]
     fn off_is_ok_when_not_running() {
         let home = TempDir::new().unwrap();
-        let sc = control(&home, closed_port());
+        let sc = control(&home);
         sc.off().expect("nothing running is a clean stop");
     }
 
     #[test]
     fn reboot_yields_a_fresh_process() {
         let home = TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let bind = listener.local_addr().unwrap();
-        let sc = control(&home, bind);
+        let _listener = listen(&home);
+        let sc = control(&home);
 
         sc.on().unwrap();
         let first = sc.running_pid();
@@ -1142,13 +1104,13 @@ mod tests {
     #[test]
     fn on_fails_when_the_child_dies_immediately() {
         let home = TempDir::new().unwrap();
-        // A server that exits at once (EADDRINUSE, crash, …). Readiness must gate
+        // A server that exits at once (a held lock, crash, …). Readiness must gate
         // on OUR child staying alive — never report success off a foreign 200 and
         // record the corpse's pid.
         let sc = ServerControl {
             server_args: vec!["0".to_owned()], // `/bin/sleep 0` → immediate exit
             ready_timeout: Duration::from_secs(5),
-            ..control(&home, closed_port())
+            ..control(&home)
         };
         let err = sc.on().unwrap_err();
         assert_eq!(err.exit_code(), 4, "child exited immediately → Daemon");
@@ -1163,11 +1125,10 @@ mod tests {
     fn off_drains_a_pidless_server_over_the_api() {
         let home = TempDir::new().unwrap();
         // A throwaway HTTP server that answers `200 OK` to each request until it
-        // sees a `POST` (the drain), after which it drops its listener so the port
+        // sees a `POST` (the drain), after which it drops its listener so the socket
         // stops accepting — models a pid-less server stopping on `POST
         // /api/daemon/shutdown`.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = listen(&home);
         drop(thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = [0u8; 1024];
@@ -1190,12 +1151,12 @@ mod tests {
                 }
             }
         }));
-        // A server answering on the port but with NO pid file (served mode: a
+        // A server answering on the socket but with NO pid file (served mode: a
         // supervisor owns the process). `off` must drain it over the API, not
         // no-op — otherwise `grove upgrade`'s drain can never land.
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, addr)
+            ..control(&home)
         };
         assert!(
             sc.running_pid().is_none(),
@@ -1204,21 +1165,20 @@ mod tests {
         sc.off().expect("a pid-less server drains via the API");
     }
 
-    /// An unrelated HTTP service on the bind (no grove envelope), or another home's
-    /// daemon (`GROVE_HOME` overridden alone, `GROVE_BIND` left at its default): `off`
-    /// keeps its "not running → Ok" contract, and POSTs no shutdown at either once
-    /// its identity probe has read the answer.
+    /// An unrelated HTTP service on the socket (no grove envelope), or a daemon
+    /// answering for another home: `off` keeps its "not running → Ok" contract, and
+    /// POSTs no shutdown at either once its identity probe has read the answer.
     #[test]
-    fn off_is_a_no_op_when_a_stranger_holds_the_bind() {
+    fn off_is_a_no_op_when_a_stranger_holds_the_socket() {
         for body in [
             "hello",
             r#"{"ok":true,"data":{"status":"ready","version":"0.1.0","home":"/elsewhere"}}"#,
         ] {
             let home = TempDir::new().unwrap();
-            let (addr, requests) = stranger(body);
+            let requests = stranger(&home, body);
             let sc = ServerControl {
                 interface: Interface::Http,
-                ..control(&home, addr)
+                ..control(&home)
             };
             sc.off()
                 .expect("a foreign listener is a no-op, not an error");
@@ -1226,20 +1186,19 @@ mod tests {
         }
     }
 
-    /// The pid-ful mirror. A pid file and the bind can disagree — `GROVE_BIND` moved
-    /// since `grove on`, or the daemon lost its listener and a local service took the
-    /// port — and the drain is gated on identity there too: the stranger receives no
-    /// shutdown POST, and `off` falls straight through to the signal ladder for the
-    /// process it actually owns.
+    /// The pid-ful mirror. A pid file and the socket can disagree — the daemon lost
+    /// its listener and something else took the path — and the drain is gated on
+    /// identity there too: the stranger receives no shutdown POST, and `off` falls
+    /// straight through to the signal ladder for the process it actually owns.
     #[test]
-    fn off_never_drains_a_stranger_holding_the_bind_of_a_live_pid() {
+    fn off_never_drains_a_stranger_holding_the_socket_of_a_live_pid() {
         let home = TempDir::new().unwrap();
-        let (addr, requests) = stranger("hello");
+        let requests = stranger(&home, "hello");
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, addr)
+            ..control(&home)
         };
-        // A daemon we own that is not the thing on the bind. A bare `<pid>` pid file
+        // A daemon we own that is not the thing on the socket. A bare `<pid>` pid file
         // is what `launch` writes when no start-time probe is available.
         let mut child = Command::new("/bin/sleep").arg("600").spawn().unwrap();
         let pid = Pid::from_raw(child.id().cast_signed());
@@ -1258,19 +1217,18 @@ mod tests {
     }
 
     #[test]
-    fn on_refuses_when_the_bind_is_already_held_without_a_pid() {
+    fn on_refuses_when_the_socket_is_already_served_without_a_pid() {
         let home = TempDir::new().unwrap();
-        // A listener on the bind and NO pid file: spawning is doomed to
-        // EADDRINUSE, and the squatter's 200 could answer our readiness poll
+        // A listener on the socket and NO pid file: spawning is doomed to the
+        // home's lock, and the squatter's 200 could answer our readiness poll
         // during the child's boot window — `on` must refuse up front.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = listen(&home);
         let sc = ServerControl {
             interface: Interface::Http,
-            ..control(&home, addr)
+            ..control(&home)
         };
         let err = sc.on().unwrap_err();
-        assert_eq!(err.exit_code(), 5, "held bind → Conflict");
+        assert_eq!(err.exit_code(), 5, "served socket → Conflict");
         assert!(err.to_string().contains("already listening"));
         drop(listener);
     }
@@ -1278,12 +1236,11 @@ mod tests {
     #[test]
     fn off_errors_on_a_pidless_server_that_wont_drain() {
         let home = TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let bind = listener.local_addr().unwrap();
-        // Bound at the port, no pid file, and the drain doesn't take (the `Tcp`
-        // interface never issues the shutdown). With no pid to signal, `off` must
-        // surface a loud error rather than claim success over a live server.
-        let sc = control(&home, bind);
+        let _listener = listen(&home);
+        // Listening on the socket, no pid file, and the drain doesn't take (the
+        // `Connect` interface never issues the shutdown). With no pid to signal, `off`
+        // must surface a loud error rather than claim success over a live server.
+        let sc = control(&home);
         let err = sc.off().unwrap_err();
         assert_eq!(err.exit_code(), 4, "bound but undrainable → Daemon");
         assert!(err.to_string().contains("no pid file"));
@@ -1299,7 +1256,7 @@ mod tests {
             let home = TempDir::new().unwrap();
             let sc = ServerControl {
                 pid_probe,
-                ..control(&home, closed_port())
+                ..control(&home)
             };
             fs::write(sc.pid_path(), "4242\nv2:111\n").unwrap();
             assert!(
@@ -1315,36 +1272,12 @@ mod tests {
         }
     }
 
+    /// The child inherits the home the CLI decided on, so it realizes the same
+    /// manifest the operator is looking at, on the socket the CLI will probe.
     #[test]
-    fn resolve_bind_parses_literal_resolves_host_and_rejects_garbage() {
-        // Absent → the daemon's default bind, shared with it rather than re-typed.
-        assert_eq!(
-            resolve_bind(None).unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], 7777))
-        );
-        // A literal socket address parses directly.
-        assert_eq!(
-            resolve_bind(Some("127.0.0.1:8080".into())).unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], 8080))
-        );
-        // A resolvable host:port resolves rather than silently defaulting — this
-        // is the case that used to split `on`/`off` from the API client.
-        let resolved = resolve_bind(Some("localhost:8080".into())).unwrap();
-        assert!(resolved.ip().is_loopback() && resolved.port() == 8080);
-        // Garbage is a loud error, never a fallback to the default.
-        assert!(
-            resolve_bind(Some("not a bind".into())).is_err(),
-            "garbage is no bind"
-        );
-    }
-
-    /// The child inherits the resolved bind and home the CLI decided on: a hostname
-    /// the daemon would refuse never reaches it, and the child realizes the same
-    /// manifest the operator is looking at.
-    #[test]
-    fn the_child_command_carries_the_resolved_bind_and_home() {
+    fn the_child_command_carries_the_home() {
         let home = TempDir::new().unwrap();
-        let sc = control(&home, SocketAddr::from(([127, 0, 0, 1], 7777)));
+        let sc = control(&home);
         let cmd = sc.server_command().unwrap();
 
         let envs: Vec<_> = cmd.get_envs().collect();
@@ -1353,7 +1286,6 @@ mod tests {
                 .find(|entry| entry.0 == OsStr::new(name))
                 .and_then(|entry| entry.1)
         };
-        assert_eq!(value("GROVE_BIND"), Some(OsStr::new("127.0.0.1:7777")));
         assert_eq!(value("GROVE_HOME"), Some(home.path().as_os_str()));
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),

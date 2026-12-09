@@ -12,15 +12,15 @@
 //!   polling UI fill a cloning root's 256 slots and turn every subsequent
 //!   `POST /api/worktrees/remove` on that root into a 503 `unavailable`.
 //!
-//! Hermetic throughout: an ephemeral loopback port, a per-test `TempDir` home, no
-//! network. The stalled-reader test speaks raw TCP because that is the only way to
-//! *be* a client that does not read.
+//! Hermetic throughout: a per-test `TempDir` home and the socket under it, no
+//! network. The stalled-reader test speaks raw HTTP on the socket because that is the
+//! only way to *be* a client that does not read.
 
 #![cfg(test)]
 
 use std::io::Write as _;
-use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -37,6 +37,8 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, JoinHandle};
 use tokio::{net, time};
 
+use crate::common::{client, url};
+
 /// The drain budget under test. Short so a wedge is a fast failure rather than a
 /// hung suite, and long enough that an ordinary drain finishes well inside it.
 const DRAIN: Duration = Duration::from_millis(400);
@@ -45,9 +47,13 @@ const DRAIN: Duration = Duration::from_millis(400);
 /// times [`DRAIN`], so a pass is about the bound and not about the machine's mood.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// The request a stream client opens with, by hand.
+const OPEN_STREAM: &[u8] =
+    b"GET /api/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+
 struct Harness {
-    addr: SocketAddr,
     serving: JoinHandle<Result<(), Error>>,
+    socket: PathBuf,
     state: AppState,
 }
 
@@ -69,25 +75,18 @@ impl Harness {
     /// budget. The shutdown route stays armed — these tests fire the trigger
     /// directly, which is the same signal it schedules.
     async fn start(home: &Path, config: impl FnOnce(Config) -> Config) -> Self {
-        let base = Config::new(home, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .unwrap()
-            .with_drain_budget(DRAIN);
+        let base = Config::new(home).with_drain_budget(DRAIN);
         let daemon = Daemon::bind(config(base), Arc::new(SystemClock))
             .await
             .unwrap();
-        let addr = daemon.local_addr().unwrap();
         let state = daemon.state().clone();
         state.boot.mark_ready();
         let serving = tokio::spawn(async move { daemon.serve().await });
         Self {
-            addr,
             serving,
+            socket: state.config.socket(),
             state,
         }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
     }
 }
 
@@ -108,16 +107,8 @@ async fn a_client_that_stops_reading_cannot_hold_the_drain_open() {
     let tmp = TempDir::new().unwrap();
     let harness = Harness::start(tmp.path(), |config| config).await;
 
-    let mut socket = TcpStream::connect(harness.addr).unwrap();
-    socket
-        .write_all(
-            format!(
-                "GET /api/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
-                harness.addr
-            )
-            .as_bytes(),
-        )
-        .unwrap();
+    let mut socket = UnixStream::connect(&harness.socket).unwrap();
+    socket.write_all(OPEN_STREAM).unwrap();
     socket.flush().unwrap();
     // …and from here the client reads nothing, ever.
 
@@ -151,17 +142,8 @@ async fn a_reading_client_is_ended_rather_than_abandoned() {
     let tmp = TempDir::new().unwrap();
     let harness = Harness::start(tmp.path(), |config| config).await;
 
-    let mut socket = net::TcpStream::connect(harness.addr).await.unwrap();
-    socket
-        .write_all(
-            format!(
-                "GET /api/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
-                harness.addr
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
+    let mut socket = net::UnixStream::connect(&harness.socket).await.unwrap();
+    socket.write_all(OPEN_STREAM).await.unwrap();
 
     // Read to EOF. The server closing the response is the only thing that ends this.
     let reader = tokio::spawn(async move {
@@ -235,9 +217,7 @@ async fn read_traffic_never_sheds_a_mutation() {
     let tmp = TempDir::new().unwrap();
     let home = testfix::home_with_root_and_worktree(&tmp);
     let harness = Harness::start(&home, |config| config).await;
-    // no proxy: an `HTTP_PROXY` in the environment must not sit between a test and its
-    // own loopback server
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = client(&harness.socket);
 
     let (release, held) = oneshot::channel::<()>();
     let (entered, running) = oneshot::channel::<()>();
@@ -265,7 +245,7 @@ async fn read_traffic_never_sheds_a_mutation() {
     let connections = Arc::new(Semaphore::new(100));
     let mut reads = Vec::with_capacity(READS);
     for _ in 0..READS {
-        let (client, url) = (client.clone(), harness.url("/api/roots"));
+        let (client, url) = (client.clone(), url("/api/roots"));
         let permit = Arc::clone(&connections).acquire_owned().await.unwrap();
         reads.push(tokio::spawn(async move {
             let response = client.get(url).send().await;
@@ -282,7 +262,7 @@ async fn read_traffic_never_sheds_a_mutation() {
     }
 
     let mutation = {
-        let (client, url) = (client.clone(), harness.url("/api/worktrees/remove"));
+        let (client, url) = (client.clone(), url("/api/worktrees/remove"));
         tokio::spawn(async move {
             client
                 .post(url)

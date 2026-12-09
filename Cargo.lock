@@ -1538,6 +1538,7 @@ dependencies = [
  "grove-ops",
  "notify",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

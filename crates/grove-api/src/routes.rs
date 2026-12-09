@@ -35,12 +35,11 @@ use crate::vocab::wire_enum;
 /// a 200 alone would let a stale process still bound to the port mask a failed
 /// upgrade.
 ///
-/// The home is the identity half, and it is on the wire because the CLI resolves
-/// `GROVE_HOME` and `GROVE_BIND` as two unrelated facts: without it, a client pointed
-/// at one home delegates `roots/remove` to whatever answers the bind, and the daemon
-/// deletes from *its* home — a mismatch nothing in the protocol could detect. A
-/// client compares it against the home it was pointed at (see `grove`'s
-/// `ApiClient::reachable`).
+/// The home is the identity half. A client reaches the daemon through the socket
+/// under the home it was pointed at, so a mismatch takes a socket that answers for
+/// another home — and a client that delegated `roots/remove` to it would see the
+/// daemon delete from *its* home. The home on the wire is what lets the client
+/// compare against the one it was pointed at (see `grove`'s `ApiClient::reachable`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[expect(
     clippy::arbitrary_source_item_ordering,

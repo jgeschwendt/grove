@@ -1,4 +1,4 @@
-//! HTTP client for the daemon API.
+//! HTTP client for the daemon API, over the home's unix socket.
 //!
 //! Decodes [`grove_api::Envelope`] — the contract crate both ends compile against,
 //! so neither can drift from the other's spelling. Synchronous: the CLI is one-shot,
@@ -6,8 +6,6 @@
 //!
 //! Every budget spent here comes from [`crate::timeouts`]; none is written inline.
 
-use std::env;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -23,8 +21,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::CliError;
-use crate::server::resolve_bind;
 use crate::timeouts;
+
+/// Every request's URL prefix. The client's socket decides where a request goes, so
+/// the host is only the `Host` header, which the daemon's guard requires be loopback.
+const BASE: &str = "http://localhost";
 
 /// How many times one request is sent at most: enough to span the moment launchd takes
 /// to respawn a daemon a swap just restarted.
@@ -48,26 +49,45 @@ pub enum Reachability {
     Up,
 }
 
-/// A client bound to one daemon's base URL.
+/// A client bound to one daemon's socket.
 #[derive(Debug)]
 pub struct ApiClient {
-    base: String,
     /// The home this client was pointed at, when it was pointed at one — see
-    /// [`ApiClient::reachable`]. `None` for the clients that address a *specific*
-    /// daemon by socket (process custody), where the
-    /// caller already knows whose daemon it is.
+    /// [`ApiClient::reachable`]. `None` for a client the tests aim at a bare socket.
     home: Option<PathBuf>,
     http: Client,
     probe_timeout: Duration,
+    socket: PathBuf,
 }
 
 impl ApiClient {
-    /// A client pointed at `addr` with an explicit probe budget — the constructor
+    /// A client pointed at `socket` with an explicit probe budget — the constructor
     /// process custody and the dispatch tests use.
+    ///
+    /// # Panics
+    ///
+    /// When reqwest cannot build a client at all.
     #[inline]
     #[must_use]
-    pub fn at(addr: SocketAddr, probe_timeout: Duration) -> Self {
-        Self::new(format!("http://{addr}"), probe_timeout)
+    #[expect(
+        clippy::expect_used,
+        reason = "a client that cannot build leaves no honest fallback; see the note on `http`"
+    )]
+    pub fn at<Socket: Into<PathBuf>>(socket: Socket, probe_timeout: Duration) -> Self {
+        let socket = socket.into();
+        Self {
+            home: None,
+            // `expect`, never `unwrap_or_default()`: the default client is
+            // `Client::new()`, a TCP client with no socket, whose `is_connect()`
+            // verdicts would be about a host nobody named — and would panic on its own
+            // `expect` anyway when the real cause recurred.
+            http: Client::builder()
+                .unix_socket(socket.clone())
+                .build()
+                .expect("grove: could not build the HTTP client"),
+            probe_timeout,
+            socket,
+        }
     }
 
     /// GET `path`, or POST `body` to it, and decode the envelope that comes back.
@@ -84,7 +104,7 @@ impl ApiClient {
         timeout: Duration,
         what: &str,
     ) -> Result<T, CliError> {
-        let url = format!("{}{path}", self.base);
+        let url = format!("{BASE}{path}");
         let mut sent = 1;
         let error = loop {
             let request = body.map_or_else(
@@ -112,13 +132,13 @@ impl ApiClient {
         } else if body.is_none() {
             CliError::Daemon(format!(
                 "grove server at {} broke off mid-{what} ({error})",
-                self.base
+                self.socket.display()
             ))
         } else {
             CliError::Unknown(format!(
                 "outcome unknown: the {what} request reached grove server at {} and no \
                  answer came back ({error}); check its state before retrying",
-                self.base
+                self.socket.display()
             ))
         })
     }
@@ -156,36 +176,17 @@ impl ApiClient {
         self
     }
 
-    /// [`Self::from_env`] over an explicit bind, validated exactly as `grove on`
-    /// validates it. A malformed one fails reqwest's URL build, which is not a connect
-    /// error, so unchecked it read as `Busy` — a daemon that does not exist, waited on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::single_call_fn,
-            reason = "`from_env`'s one validated read; the tests give it its second caller"
-        )
-    )]
-    fn from_bind(bind: Option<String>) -> Result<Self, CliError> {
-        resolve_bind(bind.clone()).map(drop)?;
-        let bind = bind.unwrap_or_else(default_bind);
-        Ok(Self::new(format!("http://{bind}"), timeouts::PROBE).for_home(grove_ops::home()))
-    }
-
-    /// Target the daemon at `GROVE_BIND` (default `127.0.0.1:7777`), on behalf of
-    /// `GROVE_HOME`.
-    ///
-    /// The raw bind goes into the URL unresolved: unlike the daemon — which decides
-    /// what to *expose* and so refuses a hostname outright — the client only has to
-    /// reach whatever is listening, and `GROVE_BIND=localhost:7777` must keep working.
+    /// Target the daemon of `GROVE_HOME`, at the socket under it.
     #[inline]
-    pub fn from_env() -> Result<Self, CliError> {
-        Self::from_bind(env::var("GROVE_BIND").ok())
+    #[must_use]
+    pub fn from_env() -> Self {
+        let home = grove_ops::home();
+        Self::at(grove_ops::socket(&home), timeouts::PROBE).for_home(home)
     }
 
     fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
         self.http
-            .get(format!("{}{path}", self.base))
+            .get(format!("{BASE}{path}"))
             .timeout(timeout)
             .send()
     }
@@ -218,34 +219,6 @@ impl ApiClient {
             .is_some_and(|mine| resolve(Path::new(theirs)) != resolve(mine))
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "a client that cannot build leaves no honest fallback; see the note on `http`"
-    )]
-    fn new(base: String, probe_timeout: Duration) -> Self {
-        Self {
-            base,
-            home: None,
-            // No proxy: an `HTTP_PROXY` in the operator's environment must not sit
-            // between the CLI and a daemon on its own loopback address — and would
-            // also destroy the connect-vs-everything-else classification
-            // [`Reachability`] is built on.
-            //
-            // `expect`, never `unwrap_or_default()`: the default client is
-            // `Client::new()`, i.e. this same builder MINUS `no_proxy` — so the
-            // fallback would silently hand back a proxy-honouring client whose
-            // `is_connect()` verdicts no longer mean what `reachable()` reads them to
-            // mean, and would panic on its own `expect` anyway when the real cause
-            // (a TLS backend that will not initialise) recurred. Naming it is the
-            // only honest option left.
-            http: Client::builder()
-                .no_proxy()
-                .build()
-                .expect("grove: could not build the HTTP client"),
-            probe_timeout,
-        }
-    }
-
     /// `grove ok`: ready → the status line; reachable but not ready → `Unhealthy`
     /// (exit 6); unreachable → `Daemon` (exit 4).
     ///
@@ -256,7 +229,7 @@ impl ApiClient {
         let response = self.get("/api/health", timeouts::HEALTH).map_err(|error| {
             CliError::Daemon(format!(
                 "cannot reach grove server at {} ({error}); is it running? try `grove on`",
-                self.base
+                self.socket.display()
             ))
         })?;
         let healthy = response.status().is_success();
@@ -265,11 +238,14 @@ impl ApiClient {
         let body = response.bytes().map_err(|error| {
             CliError::Daemon(format!(
                 "grove server at {} closed the connection mid-health ({error})",
-                self.base
+                self.socket.display()
             ))
         })?;
         let envelope: Envelope<HealthData> = serde_json::from_slice(&body).map_err(|error| {
-            CliError::Api(format!("invalid response from {}: {error}", self.base))
+            CliError::Api(format!(
+                "invalid response from {}: {error}",
+                self.socket.display()
+            ))
         })?;
 
         match envelope {
@@ -291,18 +267,18 @@ impl ApiClient {
         }
     }
 
-    /// Classify the daemon at the base URL (see [`Reachability`]).
+    /// Classify the daemon at the socket (see [`Reachability`]).
     ///
     /// The whole single-realizer gate rests on this one match arm: a connection-level
     /// failure is the *only* signal for "no daemon", and everything else — timeouts
     /// included — is a daemon that exists and is slow.
     ///
     /// **…and a daemon serving a different home is not this home's realizer.** The
-    /// CLI resolves `GROVE_HOME` and `GROVE_BIND` as two unrelated facts, so a client
-    /// scoped to one home routinely finds a *stranger's* daemon on the default bind —
-    /// and used to hand it `roots/remove`, which deleted from the daemon's home and
-    /// printed success. Nothing on the wire could catch it until `/api/health` began
-    /// carrying the home. A daemon that answers for somewhere else is `Offline` for
+    /// socket sits under the home, so this takes a socket that answers for another
+    /// home; when the bind was a separate setting, a client scoped to one home found a
+    /// stranger's daemon on it and handed it `roots/remove`, which deleted from the
+    /// daemon's home and printed success. `/api/health` carries the home, so the check
+    /// stays as the cross-check. A daemon that answers for somewhere else is `Offline` for
     /// *us*: there is no realizer for this home, so the CLI realizes in-process,
     /// against the home the operator actually named. The dual-clone risk the tri-state
     /// exists to prevent needs two realizers over ONE home, which this is not.
@@ -385,7 +361,7 @@ impl ApiClient {
     #[must_use]
     pub fn request_shutdown(&self) -> bool {
         self.http
-            .post(format!("{}/api/daemon/shutdown", self.base))
+            .post(format!("{BASE}/api/daemon/shutdown"))
             .timeout(self.probe_timeout)
             .send()
             .is_ok_and(|response| response.status().is_success())
@@ -410,7 +386,7 @@ impl ApiClient {
                 "grove: this CLI is {} but the server at {} is {theirs}; restart it: \
                  `grove reboot`",
                 crate::VERSION,
-                self.base
+                self.socket.display()
             );
         }
     }
@@ -427,7 +403,7 @@ impl ApiClient {
     /// JSON object carrying a boolean `ok` at ANY status (a draining daemon 503s but
     /// still speaks it) — and does not name a home other than this client's. This is
     /// what keeps `grove off` from aiming a shutdown POST at an unrelated service that
-    /// happens to hold the bind, or at another home's daemon on it.
+    /// happens to hold the socket, or at another home's daemon on it.
     ///
     /// Deliberately shallower than a typed decode: identification must survive a
     /// version skew that a strict `Envelope<HealthData>` decode would reject, and
@@ -478,25 +454,9 @@ impl ApiClient {
     fn unreachable(&self, error: &reqwest::Error) -> CliError {
         CliError::Daemon(format!(
             "cannot reach grove server at {} ({error})",
-            self.base
+            self.socket.display()
         ))
     }
-}
-
-/// `GROVE_BIND`'s default, spelled as the CLI writes it into a URL.
-///
-/// Derived from the daemon's own [`grove_daemon::DEFAULT_BIND`] rather than written
-/// again: a second literal is a split brain waiting to happen — change the daemon's
-/// default port and `on`/`off` (which already derive it) follow while `ok`/`doctor`/
-/// `apply` keep talking to the old one, and a client that reads
-/// connection-refused as `Offline` would then realize in-process beside a daemon that
-/// is up. `SocketAddr`'s `Display` is exactly the `host:port` form a URL wants.
-#[expect(
-    clippy::single_call_fn,
-    reason = "the lazy default of `unwrap_or_else` in `from_bind`"
-)]
-fn default_bind() -> String {
-    grove_daemon::DEFAULT_BIND.to_string()
 }
 
 /// The health payload of a ready 200; `None` for any other answer.
@@ -551,20 +511,29 @@ const fn spelling(status: HealthStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{Read as _, Write as _};
-    use std::net::{SocketAddr, TcpListener};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
     use grove_api::{RootStatus, SyncData};
+    use tempfile::TempDir;
 
     use super::{ApiClient, Reachability};
 
     const BUDGET: Duration = Duration::from_millis(500);
 
+    /// A fresh socket path nothing listens on yet, in a directory kept for the life
+    /// of the test process.
+    fn socket() -> PathBuf {
+        TempDir::new().unwrap().keep().join("grove.sock")
+    }
+
     /// A throwaway HTTP server answering every request with `status` and `body`.
-    fn server(status: &'static str, body: &'static str) -> SocketAddr {
+    fn server(status: &'static str, body: &'static str) -> PathBuf {
         replying(format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
              content-length: {}\r\n\r\n{body}",
@@ -573,43 +542,32 @@ mod tests {
     }
 
     /// A throwaway listener writing `reply` verbatim to every request, then hanging up.
-    fn replying(reply: String) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+    fn replying(reply: String) -> PathBuf {
+        let path = socket();
+        let listener = UnixListener::bind(&path).unwrap();
         drop(thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 drop(stream.read(&mut [0u8; 1024]));
                 stream.write_all(reply.as_bytes()).unwrap_or_default();
             }
         }));
-        addr
+        path
     }
 
-    /// An ephemeral port with nothing listening (bound, then dropped).
-    fn closed_port() -> SocketAddr {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+    /// The socket a killed daemon leaves: the file is there, nothing listens on it.
+    fn closed() -> PathBuf {
+        let path = socket();
+        drop(UnixListener::bind(&path).unwrap());
+        path
     }
 
-    /// A malformed `GROVE_BIND` is the error `grove on` gives, not `Busy` — while the
-    /// default and a hostname still go into the URL as written.
+    /// The environment's client aims at the socket under `GROVE_HOME`, for that home.
     #[test]
-    fn from_bind_refuses_a_malformed_bind() {
-        let err = ApiClient::from_bind(Some("127.0.0.1:77777".into()))
-            .err()
-            .unwrap();
-        assert!(
-            err.to_string().contains("not a valid socket address"),
-            "{err}"
-        );
-        assert_eq!(
-            ApiClient::from_bind(None).unwrap().base,
-            "http://127.0.0.1:7777"
-        );
-        let host = ApiClient::from_bind(Some("localhost:7777".into())).unwrap();
-        assert_eq!(host.base, "http://localhost:7777");
+    fn from_env_targets_the_home_s_socket() {
+        let home = grove_ops::home();
+        let client = ApiClient::from_env();
+        assert_eq!(client.socket, home.join("run/grove.sock"));
+        assert_eq!(client.home, Some(home));
     }
 
     #[test]
@@ -662,7 +620,7 @@ mod tests {
                 .is_none(),
             "a body that is not JSON is no health"
         );
-        assert!(ApiClient::at(closed_port(), BUDGET).health().is_none());
+        assert!(ApiClient::at(closed(), BUDGET).health().is_none());
     }
 
     /// A listener that is not grove: no envelope, so no shutdown POST is ever aimed
@@ -671,8 +629,8 @@ mod tests {
     fn a_stranger_does_not_speak_grove() {
         assert!(!ApiClient::at(server("200 OK", "hello"), BUDGET).speaks_grove());
         assert!(!ApiClient::at(server("200 OK", r#"{"status":"ok"}"#), BUDGET).speaks_grove());
-        assert!(!ApiClient::at(closed_port(), BUDGET).speaks_grove());
-        assert!(!ApiClient::at(closed_port(), BUDGET).health_ok());
+        assert!(!ApiClient::at(closed(), BUDGET).speaks_grove());
+        assert!(!ApiClient::at(closed(), BUDGET).health_ok());
 
         // Nor is another home's daemon on the bind, which `grove off` would stop.
         let ready =
@@ -686,7 +644,7 @@ mod tests {
 
     #[test]
     fn reachable_is_offline_only_when_the_connection_is_refused() {
-        let client = ApiClient::at(closed_port(), Duration::from_millis(300));
+        let client = ApiClient::at(closed(), Duration::from_millis(300));
         assert_eq!(client.reachable(), Reachability::Offline);
     }
 
@@ -709,11 +667,10 @@ mod tests {
     /// A daemon realizing somebody ELSE's home is not this home's realizer.
     ///
     /// The failure this closes: `GROVE_HOME=~/.grove-dev grove clone remove o/r` —
-    /// the safe-looking way to exercise a second home — found the ordinary daemon on
-    /// the default bind, delegated the remove to it, and deleted `~/.grove/code/o/r`
-    /// and `~/.grove/roots/o/r` with their uncommitted work, printing success. `GROVE_BIND` has its own default,
-    /// so the mismatch is what happens *by default* whenever `GROVE_HOME` is
-    /// overridden alone.
+    /// the safe-looking way to exercise a second home — once found the ordinary
+    /// daemon on the default TCP bind, delegated the remove to it, and deleted
+    /// `~/.grove/code/o/r` and `~/.grove/roots/o/r` with their uncommitted work,
+    /// printing success. The socket now sits under the home; the check stays.
     #[test]
     fn a_daemon_serving_another_home_is_offline_for_this_one() {
         let ready =
@@ -721,14 +678,14 @@ mod tests {
         let addr = server("200 OK", ready);
 
         assert_eq!(
-            ApiClient::at(addr, BUDGET)
+            ApiClient::at(&addr, BUDGET)
                 .for_home("/tmp/mine")
                 .reachable(),
             Reachability::Offline,
             "a stranger's daemon must not be handed this home's mutations"
         );
         assert_eq!(
-            ApiClient::at(addr, BUDGET)
+            ApiClient::at(&addr, BUDGET)
                 .for_home("/tmp/theirs")
                 .reachable(),
             Reachability::Up,
@@ -769,13 +726,14 @@ mod tests {
     /// A hanging health endpoint must classify `Busy` — NOT `Offline` — so the caller
     /// delegates instead of racing a second in-process realizer into a dual clone.
     ///
-    /// The listener never accepts — the busy shape: the kernel completes the handshake
-    /// into its backlog, so the probe connects, then times out. Leaked, so the port
+    /// The listener never accepts — the busy shape: the kernel queues the connection
+    /// in its backlog, so the probe connects, then times out. Leaked, so the socket
     /// stays held for the life of the test process.
     #[test]
     fn reachable_is_busy_when_the_server_hangs() {
-        let hanging = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()));
-        let client = ApiClient::at(hanging.local_addr().unwrap(), Duration::from_millis(300));
+        let path = socket();
+        let _: &mut UnixListener = Box::leak(Box::new(UnixListener::bind(&path).unwrap()));
+        let client = ApiClient::at(path, Duration::from_millis(300));
         assert_eq!(client.reachable(), Reachability::Busy);
     }
 
@@ -864,7 +822,7 @@ mod tests {
     /// branches on for "the daemon is not there".
     #[test]
     fn a_connection_failure_maps_to_daemon() {
-        let client = ApiClient::at(closed_port(), Duration::from_millis(300));
+        let client = ApiClient::at(closed(), Duration::from_millis(300));
         assert_eq!(client.remove_root("o/r", false).unwrap_err().exit_code(), 4);
         assert_eq!(client.snapshot().unwrap_err().exit_code(), 4);
         assert_eq!(client.reconcile().unwrap_err().exit_code(), 4);
@@ -953,13 +911,15 @@ mod tests {
     }
 
     /// A refused connect never left, so it is sent again — and lands on the daemon that
-    /// a restart brings up on the same port a moment later.
+    /// a restart brings up on the same socket a moment later, replacing the stale one.
     #[test]
     fn a_refused_request_is_sent_again() {
-        let addr = closed_port();
+        let addr = closed();
+        let respawn = addr.clone();
         drop(thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
-            let listener = TcpListener::bind(addr).unwrap();
+            fs::remove_file(&respawn).unwrap();
+            let listener = UnixListener::bind(respawn).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             drop(stream.read(&mut [0u8; 1024]));
             let body = r#"{"ok":true,"data":{"reconcile":"scheduled"}}"#;
@@ -975,8 +935,8 @@ mod tests {
     /// (exit 7) and is sent once; a read in the same spot is sent again.
     #[test]
     fn an_unanswered_mutation_is_unknown_and_a_read_is_resent() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let addr = socket();
+        let listener = UnixListener::bind(&addr).unwrap();
         let (tx, rx) = mpsc::channel();
         drop(thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
@@ -984,7 +944,7 @@ mod tests {
                 tx.send(()).unwrap_or_default();
             }
         }));
-        let err = ApiClient::at(addr, BUDGET)
+        let err = ApiClient::at(&addr, BUDGET)
             .remove_root("o/r", false)
             .unwrap_err();
         assert_eq!(err.exit_code(), 7, "{err}");

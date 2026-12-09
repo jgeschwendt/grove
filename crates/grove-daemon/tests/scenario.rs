@@ -9,13 +9,12 @@
 //! wiring rather than any one part's semantics. Those live in `tests/engine.rs` and
 //! beside the modules themselves.
 //!
-//! Hermetic: an ephemeral loopback port, a `TempDir` home, and a local fixture repo
-//! as the remote. `slow_` because it performs several real clones and checkouts.
+//! Hermetic: a `TempDir` home and the socket under it, and a local fixture repo as
+//! the remote. `slow_` because it performs several real clones and checkouts.
 
 #![cfg(test)]
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +31,7 @@ use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tokio::time;
 
-use crate::common::commit;
+use crate::common::{client, commit, url};
 
 const BUDGET: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
@@ -41,7 +40,6 @@ const SLUG: &str = "o/r";
 const TURNS: u32 = 3000;
 
 struct Harness {
-    addr: SocketAddr,
     client: reqwest::Client,
     events: broadcast::Receiver<Event>,
     home: PathBuf,
@@ -81,13 +79,7 @@ impl Harness {
     }
 
     async fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Envelope<T> {
-        let response = self
-            .client
-            .post(format!("http://{}{path}", self.addr))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
+        let response = self.client.post(url(path)).json(body).send().await.unwrap();
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{path} answered {status}: {text}");
@@ -127,21 +119,15 @@ async fn slow_a_root_is_declared_realized_promoted_synced_and_removed() {
     // engine set; the shutdown route is disarmed so the scenario cannot lose its own
     // server, and the filesystem watch stays off, the nudge being the reliable path
     let mut harness = {
-        let config = Config::new(&home, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .unwrap()
-            .with_shutdown_enabled(false);
+        let config = Config::new(&home).with_shutdown_enabled(false);
         let daemon = Daemon::bind(config, Arc::new(SystemClock)).await.unwrap();
-        let addr = daemon.local_addr().unwrap();
         let state = daemon.state().clone();
         // subscribed before serving, so the watcher's boot announcement is not lost
         let events = state.events.subscribe();
         state.boot.mark_ready();
         drop(tokio::spawn(async move { daemon.serve().await }));
         Harness {
-            addr,
-            // no proxy: an `HTTP_PROXY` in the environment must not sit between a
-            // test and its own loopback server
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: client(&state.config.socket()),
             events,
             home: home.clone(),
             state,

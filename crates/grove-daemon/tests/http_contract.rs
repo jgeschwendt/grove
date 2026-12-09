@@ -6,15 +6,14 @@
 //! successful decode, and the shapes these tests accept are the shapes the CLI will
 //! accept in phase 5.
 //!
-//! Each test binds `127.0.0.1:0` and reads the port back, and each takes its own
-//! `TempDir` home: nothing here shares a port or a home with anything, so the suite
-//! is safe under nextest's per-test processes and safe beside a live grove.
+//! Each test takes its own `TempDir` home, and with it the socket under that home:
+//! nothing here shares a socket or a home with anything, so the suite is safe under
+//! nextest's per-test processes and safe beside a live grove.
 
 #![cfg(test)]
 
 use std::fs;
-use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,24 +34,24 @@ use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 use tokio::{net, time};
 
-use crate::common::commit_ahead;
+use crate::common::{client, commit_ahead, url};
 
-/// A daemon serving on an ephemeral loopback port, plus the handles a test needs to
-/// drive it: its shared state (to mark degraded/stopping) and the reconcile mailbox
-/// (to prove the nudge route reaches the phase-4 seam).
+/// A daemon serving on its home's socket, plus the handles a test needs to drive it:
+/// its shared state (to mark degraded/stopping) and the reconcile mailbox (to prove
+/// the nudge route reaches the phase-4 seam).
 struct Harness {
-    addr: SocketAddr,
     client: reqwest::Client,
     /// `None` for a daemon with its engine room running: leaving the mailbox
     /// unclaimed is exactly what tells `serve` to start the watcher and the engines,
     /// so a test cannot have both the raw seam and a running engine room.
     nudges: Option<mpsc::Receiver<()>>,
+    socket: PathBuf,
     state: AppState,
 }
 
 impl Harness {
     async fn get(&self, path: &str) -> reqwest::Response {
-        self.client.get(self.url(path)).send().await.unwrap()
+        self.client.get(url(path)).send().await.unwrap()
     }
 
     /// Whether a reconcile nudge reached the seam. Only meaningful on a harness that
@@ -66,33 +65,23 @@ impl Harness {
     }
 
     async fn post(&self, path: &str, body: &Value) -> reqwest::Response {
-        self.client
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .unwrap()
+        self.client.post(url(path)).json(body).send().await.unwrap()
     }
 
     /// A POST with no body at all — how the CLI calls the nudge and shutdown routes.
     async fn post_bare(&self, path: &str) -> reqwest::Response {
-        self.client.post(self.url(path)).send().await.unwrap()
+        self.client.post(url(path)).send().await.unwrap()
     }
 
     /// A POST carrying a raw body and no `Content-Type` — what a hand-rolled client
     /// (curl without `-H`, a shell script) sends.
     async fn post_unlabelled(&self, path: &str, body: &'static str) -> reqwest::Response {
-        self.client
-            .post(self.url(path))
-            .body(body)
-            .send()
-            .await
-            .unwrap()
+        self.client.post(url(path)).body(body).send().await.unwrap()
     }
 
     async fn post_with_origin(&self, path: &str, origin: &str) -> reqwest::Response {
         self.client
-            .post(self.url(path))
+            .post(url(path))
             .header("origin", origin)
             .send()
             .await
@@ -113,17 +102,15 @@ impl Harness {
     async fn spawn(config: Config, claim_nudges: bool) -> Self {
         let mut daemon = Daemon::bind(config, Arc::new(SystemClock))
             .await
-            .expect("the daemon binds an ephemeral loopback port");
-        let addr = daemon.local_addr().unwrap();
+            .expect("the daemon binds its home's socket");
         let state = daemon.state().clone();
+        let socket = state.config.socket();
         let nudges = claim_nudges.then(|| daemon.take_nudges().expect("the mailbox is unclaimed"));
         drop(tokio::spawn(async move { daemon.serve().await }));
         Self {
-            addr,
-            // No proxy: a `HTTP_PROXY` in the environment must not sit between a
-            // test and its own loopback server.
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: client(&socket),
             nudges,
+            socket,
             state,
         }
     }
@@ -133,15 +120,10 @@ impl Harness {
     async fn start(config: Config) -> Self {
         Self::spawn(config, true).await
     }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
-    }
 }
 
 fn config(home: &Path) -> Config {
-    Config::new(home, SocketAddr::from(([127, 0, 0, 1], 0)))
-        .expect("a port-0 loopback bind passes the gate")
+    Config::new(home)
 }
 
 /// Decode a response's body as a success envelope, asserting its status on the way.
@@ -289,12 +271,12 @@ async fn shutdown_drains_the_server_after_answering() {
     assert!(data.stopping);
 
     let closed = time::timeout(Duration::from_secs(10), async {
-        while net::TcpStream::connect(daemon.addr).await.is_ok() {
+        while net::UnixStream::connect(&daemon.socket).await.is_ok() {
             time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
-    assert!(closed.is_ok(), "the port never stopped accepting");
+    assert!(closed.is_ok(), "the socket never stopped accepting");
 }
 
 // ─── the readiness gate ─────────────────────────────────────────────────────────
@@ -398,9 +380,9 @@ async fn the_mutation_guard_allows_loopback_and_refuses_a_foreign_origin() {
     let daemon = Harness::ready(tmp.path()).await;
 
     for origin in [
-        "https://localhost:7777",
-        "http://127.0.0.1:7777",
-        "http://[::1]:7777",
+        "https://localhost:8080",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
     ] {
         let response = daemon
             .post_with_origin("/api/roots/reconcile", origin)
@@ -408,7 +390,7 @@ async fn the_mutation_guard_allows_loopback_and_refuses_a_foreign_origin() {
         assert_eq!(response.status(), StatusCode::OK, "{origin}");
     }
 
-    for origin in ["https://evil.example", "http://evil.example:7777"] {
+    for origin in ["https://evil.example", "http://evil.example:8080"] {
         let error = err_body(
             daemon
                 .post_with_origin("/api/roots/reconcile", origin)
@@ -429,7 +411,7 @@ async fn the_mutation_guard_never_gates_a_safe_method() {
 
     let response = daemon
         .client
-        .get(daemon.url("/api/health"))
+        .get(url("/api/health"))
         .header("origin", "https://evil.example")
         .send()
         .await
@@ -695,7 +677,7 @@ async fn roots_sync_403s_a_foreign_origin() {
 
     let response = daemon
         .client
-        .post(daemon.url("/api/roots/sync"))
+        .post(url("/api/roots/sync"))
         .header("origin", "https://evil.example")
         .json(&json!({"slug": testfix::SLUG}))
         .send()
@@ -986,7 +968,7 @@ async fn doctor_reads_a_body_only_under_a_json_content_type() {
     ] {
         let response = daemon
             .client
-            .post(daemon.url("/api/doctor"))
+            .post(url("/api/doctor"))
             .header("content-type", content_type)
             .body(r#"{"dry_run":true}"#)
             .send()
