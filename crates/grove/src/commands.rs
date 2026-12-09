@@ -283,7 +283,7 @@ fn listing(
     // the disk fallback wait out the longer of the two on exactly the daemon with nothing
     // to add; busy and offline are both simply no row, nothing to refuse on a read; past
     // the probe a transport failure is silent, but a daemon that answered and could not
-    // be understood says so on stderr: something else holding `GROVE_BIND`, or a version
+    // be understood says so on stderr: something else holding the socket, or a version
     // skew, is a real fault, and swallowing it would leave the operator wondering why the
     // status header vanished
     let row: Option<RootView> = if api.reachable() == Reachability::Up {
@@ -707,8 +707,8 @@ fn io(error: impl Display) -> CliError {
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::net::{SocketAddr, TcpListener};
-    use std::path::Path;
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use std::{fs, thread};
 
@@ -730,11 +730,12 @@ mod tests {
     const BUDGET: Duration = Duration::from_secs(30);
 
     /// A daemon that takes the connection and never responds — the `Busy` shape. The
-    /// listener never accepts: the kernel's backlog completes the handshake, and the
-    /// leak keeps the port held for the life of the test process.
+    /// listener never accepts: the kernel's backlog takes the connection, and the
+    /// leak keeps the socket held for the life of the test process.
     fn busy() -> ApiClient {
-        let listener = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()));
-        ApiClient::at(listener.local_addr().unwrap(), Duration::from_millis(200))
+        let path = socket();
+        let _: &mut UnixListener = Box::leak(Box::new(UnixListener::bind(&path).unwrap()));
+        ApiClient::at(path, Duration::from_millis(200))
     }
 
     /// A daemon answering every request with a 200 success envelope — enough for
@@ -744,15 +745,21 @@ mod tests {
         ApiClient::at(envelope_server(r#"{"ok":true,"data":{}}"#), BUDGET)
     }
 
-    fn envelope_server(body: &'static str) -> SocketAddr {
+    fn envelope_server(body: &'static str) -> PathBuf {
         status_server("200 OK", body)
+    }
+
+    /// A fresh socket path nothing listens on yet, in a directory kept for the life
+    /// of the test process.
+    fn socket() -> PathBuf {
+        TempDir::new().unwrap().keep().join("grove.sock")
     }
 
     /// The same listener at an arbitrary status — a draining daemon answers the
     /// non-whitelisted routes 503 with an error envelope.
-    fn status_server(status: &'static str, body: &'static str) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+    fn status_server(status: &'static str, body: &'static str) -> PathBuf {
+        let path = socket();
+        let listener = UnixListener::bind(&path).unwrap();
         drop(thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 drop(stream.read(&mut [0u8; 4096]));
@@ -768,16 +775,14 @@ mod tests {
                     .unwrap_or_default();
             }
         }));
-        addr
+        path
     }
 
-    /// Bind-then-drop: the port refuses connections → `Offline`.
+    /// Bind-then-drop: the stale socket refuses connections → `Offline`.
     fn offline() -> ApiClient {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        ApiClient::at(addr, Duration::from_millis(200))
+        let path = socket();
+        drop(UnixListener::bind(&path).unwrap());
+        ApiClient::at(path, Duration::from_millis(200))
     }
 
     fn manifest_of(home: &Path) -> String {
@@ -1260,7 +1265,7 @@ mod tests {
     }
 
     /// A read must never be the command that fails because something unrelated holds
-    /// the bind, or because the daemon is draining. `Up` is *any* HTTP answer, so
+    /// the socket, or because the daemon is draining. `Up` is *any* HTTP answer, so
     /// both shapes reach the decoder — and both fall through to the disk, which is
     /// where v1 always read from and always exited 0.
     #[test]
@@ -1268,7 +1273,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = testfix::home_with_root_and_worktree(&tmp);
 
-        // A stranger on GROVE_BIND: a 200 that is not an envelope at all.
+        // A stranger on the socket: a 200 that is not an envelope at all.
         let stranger = ApiClient::at(envelope_server("<html>hello</html>"), BUDGET);
         // And the daemon's own readiness gate: `/api/roots` is not whitelisted, so a
         // draining or degraded daemon answers 503 with an error envelope.

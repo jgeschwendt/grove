@@ -27,7 +27,7 @@
 
 <header class="stack">
   <p class="eyebrow">The HTTP API</p>
-  <p class="lead docs-lead">The daemon's loopback HTTP surface. <code>grove-api</code> holds its types: the daemon
+  <p class="lead docs-lead">The daemon's HTTP surface, on the unix socket <code>$GROVE_HOME/run/grove.sock</code>. <code>grove-api</code> holds its types: the daemon
 serves them and the CLI decodes them, so neither end can drift from the other's spelling.</p>
   <nav class="row docs-toc" aria-label="sections">
     <a class="pill" href="#envelope">envelope</a>
@@ -131,12 +131,12 @@ and leaves its category out.</p>
 </header>
 <div class="stack">
 <p class="docs-note">Middleware wraps every route in this order: host, readiness, mutation. Host runs first,
-so a rebound page learns nothing, not even that the daemon is draining. With the loopback bind
-gate they are the compensating controls for an unauthenticated API
-(<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded">deployment § Posture</a>).</p>
+so a rebound page learns nothing, not even that the daemon is draining. With the owner-only
+socket they are the compensating controls for an unauthenticated API
+(<a class="link" href="deployment.html#posture-owner-only-socket-unauthenticated-guarded">deployment § Posture</a>).</p>
 <p class="docs-note"><strong>Host</strong> refuses, 403 <code>forbidden</code>, any request — GET and the event stream included — whose
-<code>Host</code> names anything but <code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code> (port optional, IPv6
-bracketed) or the daemon's bind address; a missing or unparseable <code>Host</code> is refused too.
+<code>Host</code> names anything but <code>localhost</code>, <code>127.0.0.1</code> or <code>::1</code> (port optional, IPv6
+bracketed); a missing or unparseable <code>Host</code> is refused too.
 This is the read half of the DNS-rebinding defense: a rebound page's <code>fetch("/api/roots")</code>
 carries no <code>Origin</code>, but its <code>Host</code> still names the attacker.</p>
 <p class="docs-note"><strong>Readiness</strong> 503s every <code>/api</code> path while the boot state is <code>stopping</code> or

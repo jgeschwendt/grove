@@ -34,13 +34,14 @@
 //! use grove_daemon::{Config, Daemon};
 //! use grove_ops::clock::SystemClock;
 //!
-//! let daemon = Daemon::bind(Config::from_env()?, Arc::new(SystemClock)).await?;
+//! let daemon = Daemon::bind(Config::from_env(), Arc::new(SystemClock)).await?;
 //! daemon.serve().await?;
 //! # Ok(()) }
 //! ```
 //!
-//! Binding and serving are separate steps on purpose: a port-0 bind must report the
-//! address it got before anything can reach it. Health stays `booting` until the
+//! The daemon listens on one unix socket, `<home>/run/grove.sock`, in a directory only
+//! its owner can enter. Binding and serving are separate steps on purpose: a caller
+//! reaches the state before anything can reach the daemon. Health stays `booting` until the
 //! watcher's first read of the declared roots lands, and reads `degraded` while that
 //! read fails ([`BootState::derived`]).
 //!
@@ -75,7 +76,7 @@ use reqwest as _;
 
 pub use app::{AppState, Daemon, ReconcileNudge, ShutdownTrigger};
 pub use boot::BootState;
-pub use config::{Config, DEFAULT_BIND, VERSION, parse_bind};
+pub use config::{Config, VERSION};
 pub use engine::{Engine, EngineError, RootSet, SyncInfo};
 pub use error::Error;
 pub use events::EventBus;

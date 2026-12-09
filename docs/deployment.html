@@ -28,7 +28,7 @@
 <header class="stack">
   <p class="eyebrow">Deployment</p>
   <nav class="row docs-toc" aria-label="sections">
-    <a class="pill" href="#posture-loopback-only-unauthenticated-guarded">posture</a>
+    <a class="pill" href="#posture-owner-only-socket-unauthenticated-guarded">posture</a>
     <a class="pill" href="#reactivation-is-a-cold-boot">reactivation is a cold boot</a>
     <a class="pill" href="#what-the-substrate-must-provide">what the substrate must provide</a>
     <a class="pill" href="#configuration">configuration</a>
@@ -42,21 +42,24 @@
   </nav>
 </header>
 
-<section class="docs-section" id="posture-loopback-only-unauthenticated-guarded">
+<section class="docs-section" id="posture-owner-only-socket-unauthenticated-guarded">
 <header>
-<h2 class="h2">Posture: loopback-only, unauthenticated, guarded</h2>
+<h2 class="h2">Posture: owner-only socket, unauthenticated, guarded</h2>
 </header>
 <div class="stack">
-<p class="docs-note">The API is <strong>unauthenticated</strong>. The bind gate and the host, readiness and mutation
+<p class="docs-note">The API is <strong>unauthenticated</strong>. The owner-only socket and the host, readiness and mutation
 guards (<a class="link" href="api.html#guards">api § Guards</a>) stand in for served-mode auth.</p>
-<p class="docs-note"><strong>The bind gate.</strong> <code>GROVE_BIND</code> accepts a <strong>literal</strong> <code>ip:port</code> and only a loopback
-address. A hostname is refused, not resolved; there is no override; and the check runs in
-<code>Config::new</code> and again at <code>Daemon::bind</code>, so a hand-built config cannot slip past it.</p>
-<p class="docs-note">Residual until auth: another process on a loopback port can present a loopback origin, and
-any local user who can reach the port can drive the API.</p>
-<p class="docs-note">The CLI's client accepts a hostname in <code>GROVE_BIND</code>, since it only has to reach whatever
-listens, though the host guard answers no name but <code>localhost</code>. It builds its HTTP client with
-<code>no_proxy</code>, so an <code>HTTP_PROXY</code> cannot sit between it and the daemon.</p>
+<p class="docs-note"><strong>The socket.</strong> The daemon listens on one unix socket, <code>$GROVE_HOME/run/grove.sock</code>,
+and no TCP port, so no browser page can reach it. It creates <code>run/</code> mode <code>0700</code>; a
+<code>run/</code> already there must be a real directory owned by this user and closed to group and other,
+or <code>grove serve</code> refuses to start. An exclusive <code>flock</code> on <code>run/grove.sock.lock</code>, held for
+the daemon's life, makes it the home's only daemon: a second <code>grove serve</code> exits 4, and the socket
+file a kill leaves is replaced at the next start. A drained daemon unlinks its socket.</p>
+<p class="docs-note">Residual until auth: any process running as this user can connect to the socket and
+drive the API.</p>
+<p class="docs-note">The socket path derives from <code>GROVE_HOME</code> and nothing else, so the CLI, the
+launcher and the daemon cannot disagree on it; it must fit a <code>sockaddr_un</code> (104 bytes on macOS),
+which bounds how deep a home may sit.</p>
 </div>
 </section>
 
@@ -91,7 +94,7 @@ not a precondition.</p>
 <tr><td>a writable <code>$GROVE_HOME</code></td><td>the workspace: manifest, checkouts, bares, pools, daemon custody files and log (<a class="link" href="worktrees.html#on-disk-layout">worktrees § On-disk layout</a>); no install lives here</td></tr>
 <tr><td>a filesystem with symlinks</td><td>shares</td></tr>
 <tr><td>outbound HTTPS/SSH to the git remotes</td><td>clone and fetch</td></tr>
-<tr><td>loopback networking</td><td>the API</td></tr>
+<tr><td>unix domain sockets</td><td>the API</td></tr>
 </tbody>
 </table>
 </div>
@@ -109,8 +112,7 @@ not a precondition.</p>
 <table data-table>
 <thead><tr><th>variable</th><th>default</th><th>effect</th></tr></thead>
 <tbody>
-<tr><td><code>GROVE_HOME</code></td><td><code>~/.grove</code></td><td>the workspace grove realizes, resolved once in <code>grove_ops::home</code> for the CLI, the launcher and the daemon alike</td></tr>
-<tr><td><code>GROVE_BIND</code></td><td><code>127.0.0.1:7777</code></td><td>where the daemon listens</td></tr>
+<tr><td><code>GROVE_HOME</code></td><td><code>~/.grove</code></td><td>the workspace grove realizes, resolved once in <code>grove_ops::home</code> for the CLI, the launcher and the daemon alike, and with it the socket under it</td></tr>
 <tr><td><code>GROVE_LOG</code></td><td><code>info</code></td><td><code>EnvFilter</code> directive for what the process writes to <code>serve.log</code> and stderr (ANSI colour on stderr only, and only when it is a terminal)</td></tr>
 <tr><td><code>GROVE_LOG_RING</code></td><td><code>info</code></td><td>the level at which lines enter the ring <code>GET /api/events</code> streams</td></tr>
 <tr><td><code>GROVE_MANIFEST_FS_WATCH</code></td><td>on</td><td>the opportunistic <code>manifest.toml</code> filesystem watch</td></tr>
@@ -122,13 +124,9 @@ not a precondition.</p>
 </tbody>
 </table>
 </div>
-<p class="docs-note">An unparseable <code>GROVE_BIND</code> is an error in both the daemon and <code>ServerControl</code>, never a
-silent default, so <code>on</code>/<code>off</code> and the API client cannot target different addresses.</p>
-<p class="docs-note"><strong><code>GROVE_HOME</code> and <code>GROVE_BIND</code> are independent, so they are cross-checked.</strong>
-A second home set without its own bind reaches the default bind's daemon. <code>GET /api/health</code>
-carries the home the daemon realizes, and the CLI treats a daemon serving a different home as
-absent and realizes in-process, rather than handing that daemon a <code>roots/remove</code> it
-would run against its own home.</p>
+<p class="docs-note"><code>GET /api/health</code> carries the home the daemon realizes, and the CLI treats a daemon
+serving a different home as absent and realizes in-process, rather than handing that daemon a
+<code>roots/remove</code> it would run against its own home.</p>
 </div>
 </section>
 
@@ -145,16 +143,16 @@ grove ok       # is it healthy?
 </code></pre>
 <p class="docs-note"><code>grove on</code> spawns the running executable as
 <code>&lt;binary&gt; serve</code> (<code>serve_is_the_launcher_subcommand</code>), handing it the resolved
-<code>GROVE_BIND</code> and <code>GROVE_HOME</code>. Under a supervisor, run <code>grove serve</code> in the foreground and
+<code>GROVE_HOME</code>. Under a supervisor, run <code>grove serve</code> in the foreground and
 let the supervisor own restarts; the process ends by returning from <code>serve</code>, never by
 <code>exit</code>. On macOS <code>grove setup</code> writes that supervisor, the launchd agent
 <code>dev.gigantic.grove</code>, carrying <code>GROVE_TELEMETRY</code> and <code>GROVE_OTLP_TRACES_ENDPOINT</code> when
 the shell running it sets them; its stderr goes to <code>$GROVE_HOME/serve.err</code>.</p>
-<p class="docs-note"><code>grove on</code>, not <code>grove serve</code>, keeps two daemons off one home: it serializes
-liveness-check → spawn → pid-write under an exclusive <code>flock</code> on <code>$GROVE_HOME/grove.lock</code>
-(opened <code>O_CLOEXEC</code>, so the daemon does not inherit it), and refuses when a pid file names a
-live process or when the bind is held with no pid file, rather than adopting a stranger whose
-200 could answer the readiness poll. A bare <code>grove serve</code> takes no lock and fails to bind.</p>
+<p class="docs-note">The daemon's own lock keeps two daemons off one home (§ Posture). <code>grove on</code>
+also serializes liveness-check → spawn → pid-write under an exclusive <code>flock</code> on
+<code>$GROVE_HOME/grove.lock</code> (opened <code>O_CLOEXEC</code>, so the daemon does not inherit it), and refuses
+when a pid file names a live process or when the socket answers with no pid file, rather than
+adopting a stranger whose 200 could answer the readiness poll.</p>
 </div>
 </section>
 

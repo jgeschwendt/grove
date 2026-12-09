@@ -133,6 +133,8 @@ adoption could read it back as a checkout.</p>
 ├── manifest.toml.lock                     # serializes manifest read-modify-write
 ├── grove.lock · grove.pid                 # daemon custody
 ├── serve.log · serve.log.1 · serve.err    # its log, one rotation, launchd's stderr
+├── run/                                   # 0700, the daemon's own
+│   └── grove.sock · grove.sock.lock       # the API socket; the single-instance lock
 ├── code/
 │   └── owner/name/                        # the code dir — checkouts, and only checkouts
 │       ├── canary/                        # the trunk: the checkout of the trunk branch

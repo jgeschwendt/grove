@@ -198,8 +198,8 @@ success clears that degrade and no other. <code>mark_ready</code> never clears a
 fault recorded during boot survives the ready signal and fails <code>grove upgrade</code>'s health
 smoke (<code>※ boot-degrade-sticky</code>). <code>mark_stopping</code> overrides a degrade.</p>
 <p class="docs-note">Three middleware layers (host, readiness, mutation) wrap every route; with
-<code>config::guard_loopback</code> they are the controls in
-<a class="link" href="deployment.html#posture-loopback-only-unauthenticated-guarded">deployment § Posture</a>.</p>
+the owner-only socket (<code>app::listen</code>) they are the controls in
+<a class="link" href="deployment.html#posture-owner-only-socket-unauthenticated-guarded">deployment § Posture</a>.</p>
 <h3 class="h3" id="daemon-drain">Drain</h3>
 <p class="docs-note"><code>POST /api/daemon/shutdown</code> marks stopping <em>before</em> it answers, then schedules the accept
 loop to stop after a 100 ms grace so the acknowledgement reaches the client; a stop signal

@@ -10,7 +10,7 @@ commands:
 invariants:
   - claim: "only a connection-level failure means `no daemon`; a timeout or any other post-connect error is a daemon that exists and is slow, and must never trigger in-process realization"
     anchor: ※ reachability-tri-state
-  - claim: "a daemon whose GET /api/health names a DIFFERENT home than the client was pointed at is not this home's realizer and reads as offline — GROVE_HOME and GROVE_BIND resolve independently, so without the identity on the wire a client scoped to one home delegates a destructive op to whatever answers the default bind and it is executed against the daemon's home"
+  - claim: "a daemon whose GET /api/health names a DIFFERENT home than the client was pointed at is not this home's realizer and reads as offline — the socket sits under the home, and the identity on the wire is the cross-check that keeps a client scoped to one home from delegating a destructive op to a daemon that would execute it against its own home"
     anchor: crates/grove/src/api.rs#serves_another_home
   - claim: "a busy daemon REFUSES rather than guessing, at exit 4, wherever there is no declare-only half to fall back on: a remove, since deleting in-process races the realizer and undeclaring alone leaves the bare for adopt to resurrect, and `grove sync`, which is a git write on the root and not a declaration at all"
     anchor: ※ busy-refuses-destructive
@@ -37,10 +37,10 @@ edges:
 
 - ※ apply-is-ungated → src/commands.rs:613
 - ※ busy-refuses-destructive → src/commands.rs:104
-- ※ cli-health-poll → src/server.rs:135
-- ※ reachability-tri-state → src/api.rs:309
+- ※ cli-health-poll → src/server.rs:133
+- ※ reachability-tri-state → src/api.rs:285
 - ※ single-realizer → src/commands.rs:61
-- ※ stop-signals-drain → src/lib.rs:391
-- ※ upgrade-agent-kept → src/setup.rs:179
+- ※ stop-signals-drain → src/lib.rs:390
+- ※ upgrade-agent-kept → src/setup.rs:181
 
 <!-- @end -->

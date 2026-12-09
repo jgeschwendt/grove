@@ -1,10 +1,8 @@
 //! The three guards every request passes: host, readiness, then mutation.
 //!
 //! All are compensating controls for an unauthenticated API, and all retire only
-//! when served-mode auth lands — together with the loopback bind gate they are the
+//! when served-mode auth lands — together with the owner-only socket they are the
 //! whole of carried law 10.
-
-use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
@@ -30,8 +28,7 @@ const READINESS_WHITELIST: [&str; 3] = [
     "/api/roots/reconcile",
 ];
 
-/// The **fixed** allowlist of hosts an `Origin` — and, with the bind address, a
-/// `Host` — may name.
+/// The **fixed** allowlist of hosts an `Origin` or a `Host` may name.
 ///
 /// Fixed, never the request's own `Host` header, is what makes this a DNS-rebinding
 /// defense rather than a decoration: a page served from `evil.example` still sends
@@ -41,15 +38,17 @@ const READINESS_WHITELIST: [&str; 3] = [
 // ※ unauthenticated-api
 const LOOPBACK_ORIGINS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
-/// Refuse any request whose `Host` is not a loopback name or the bind address.
+/// Refuse any request whose `Host` is not a loopback name.
 ///
 /// The read half of the rebinding defense: a rebound page's GET is same-origin to
 /// its browser, so it carries no `Origin` for [`mutation`] to refuse, but its `Host`
-/// still names the attacker. Every route, reads and the event stream included. A
-/// missing or unparseable `Host` fails closed — no browser omits it, and every
-/// client grove ships addresses the daemon by the literal it bound.
+/// still names the attacker. A browser cannot reach the unix socket at all, so this
+/// is depth, not the wall; it stays because the API is still unauthenticated. Every
+/// route, reads and the event stream included. A missing or unparseable `Host` fails
+/// closed — no HTTP/1.1 client omits it, and every client grove ships names
+/// `localhost`.
 #[inline]
-pub async fn host(State(bind): State<SocketAddr>, request: Request, next: Next) -> Response {
+pub async fn host(request: Request, next: Next) -> Response {
     let allowed = request
         .headers()
         .get(HOST)
@@ -58,7 +57,6 @@ pub async fn host(State(bind): State<SocketAddr>, request: Request, next: Next) 
             LOOPBACK_ORIGINS
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(host))
-                || host.parse::<IpAddr>() == Ok(bind.ip())
         });
     if allowed {
         return next.run(request).await;
@@ -177,29 +175,28 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header::HOST};
     use grove_ops::clock::{Clock, SystemClock};
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use tower::ServiceExt as _;
 
     /// A rebound page's same-origin GET carries no `Origin`, only its own name as
-    /// `Host`: it must read neither the snapshot nor the stream, while every name
-    /// grove's own clients address the daemon by — the bind literal included — passes.
+    /// `Host`: it must read neither the snapshot nor the stream, while every loopback
+    /// name passes.
     #[tokio::test]
     async fn the_host_guard_refuses_a_rebound_read() {
         let home = tempfile::TempDir::new().unwrap();
-        let config = Config::new(home.path(), SocketAddr::from(([127, 9, 9, 9], 7777))).unwrap();
+        let config = Config::new(home.path());
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let logs = Arc::new(LogRing::new(Arc::clone(&clock), config.log_level));
         let app = router(AppState::new(config, clock, logs).0);
         for (path, host, status) in [
             (
                 "/api/roots",
-                Some("evil.example:7777"),
+                Some("evil.example:8080"),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "/api/events",
-                Some("evil.example:7777"),
+                Some("evil.example:8080"),
                 StatusCode::FORBIDDEN,
             ),
             (
@@ -207,12 +204,11 @@ mod tests {
                 Some("localhost@evil.example"),
                 StatusCode::FORBIDDEN,
             ),
-            ("/api/roots", Some("127.0.0.2:7777"), StatusCode::FORBIDDEN),
+            ("/api/roots", Some("127.0.0.2:8080"), StatusCode::FORBIDDEN),
             ("/api/roots", None, StatusCode::FORBIDDEN),
             ("/api/roots", Some("LocalHost"), StatusCode::OK),
-            ("/api/roots", Some("127.0.0.1:7777"), StatusCode::OK),
-            ("/api/roots", Some("[::1]:7777"), StatusCode::OK),
-            ("/api/roots", Some("127.9.9.9:7777"), StatusCode::OK),
+            ("/api/roots", Some("127.0.0.1:8080"), StatusCode::OK),
+            ("/api/roots", Some("[::1]:8080"), StatusCode::OK),
         ] {
             let request = host.into_iter().fold(Request::get(path), |builder, name| {
                 builder.header(HOST, name)
@@ -235,16 +231,16 @@ mod tests {
 
     #[test]
     fn origin_host_reads_the_shapes_a_browser_sends() {
-        assert_eq!(origin_host("http://127.0.0.1:7777"), Some("127.0.0.1"));
+        assert_eq!(origin_host("http://127.0.0.1:8080"), Some("127.0.0.1"));
         assert_eq!(origin_host("https://localhost"), Some("localhost"));
-        assert_eq!(origin_host("http://[::1]:7777"), Some("::1"));
+        assert_eq!(origin_host("http://[::1]:8080"), Some("::1"));
         assert_eq!(
             origin_host("https://evil.example:443"),
             Some("evil.example")
         );
         // A rebound attacker origin still names the attacker's host.
         assert_eq!(
-            origin_host("http://evil.example:7777"),
+            origin_host("http://evil.example:8080"),
             Some("evil.example")
         );
     }
@@ -254,7 +250,7 @@ mod tests {
     #[test]
     fn an_unparseable_origin_has_no_host() {
         assert_eq!(origin_host("null"), None);
-        assert_eq!(origin_host("127.0.0.1:7777"), None, "no scheme");
+        assert_eq!(origin_host("127.0.0.1:8080"), None, "no scheme");
         assert_eq!(origin_host("http://"), None, "empty authority");
         assert_eq!(
             origin_host("http://localhost@evil.example"),

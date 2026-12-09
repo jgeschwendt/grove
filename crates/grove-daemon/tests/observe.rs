@@ -7,12 +7,11 @@
 //! the snapshot decodes into the `grove-api` types — the same bytes a UI decodes by
 //! hand into its own structs.
 //!
-//! Each test binds `127.0.0.1:0` and takes its own `TempDir` home.
+//! Each test takes its own `TempDir` home, and the socket under it.
 
 #![cfg(test)]
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,12 +28,11 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::{net, time};
 
-use crate::common::commit_ahead;
+use crate::common::{client, commit_ahead, url};
 
 const BUDGET: Duration = Duration::from_secs(30);
 
 struct Harness {
-    addr: SocketAddr,
     client: reqwest::Client,
     home: PathBuf,
     state: AppState,
@@ -42,7 +40,7 @@ struct Harness {
 
 impl Harness {
     async fn get<T: DeserializeOwned>(&self, path: &str) -> T {
-        let response = self.client.get(self.url(path)).send().await.unwrap();
+        let response = self.client.get(url(path)).send().await.unwrap();
         assert!(
             response.status().is_success(),
             "{path}: {}",
@@ -55,13 +53,7 @@ impl Harness {
     }
 
     async fn post(&self, path: &str, body: &Value) -> Value {
-        let response = self
-            .client
-            .post(self.url(path))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
+        let response = self.client.post(url(path)).json(body).send().await.unwrap();
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{path} answered {status}: {text}");
@@ -79,35 +71,24 @@ impl Harness {
     /// without a 30-second test — and with the engine room only when `room` asks: without
     /// it, no watcher announces the boot roots onto a stream a test is reading.
     async fn start_with(home: &Path, shutdown: bool, clock: Arc<dyn Clock>, room: bool) -> Self {
-        let config = Config::new(home, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .unwrap()
-            .with_shutdown_enabled(shutdown);
+        let config = Config::new(home).with_shutdown_enabled(shutdown);
         let mut daemon = Daemon::bind(config, clock).await.unwrap();
         if !room {
             drop(daemon.take_nudges());
         }
-        let addr = daemon.local_addr().unwrap();
         let state = daemon.state().clone();
         state.boot.mark_ready();
         drop(tokio::spawn(async move { daemon.serve().await }));
         Self {
-            addr,
+            client: client(&state.config.socket()),
             state,
-            // No proxy: an `HTTP_PROXY` in the environment must not sit between a
-            // test and its own loopback server.
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
             home: home.to_path_buf(),
         }
     }
 
     /// Open `GET /api/events` and read it as SSE.
     async fn stream(&self) -> Frames {
-        let response = self
-            .client
-            .get(self.url("/api/events"))
-            .send()
-            .await
-            .unwrap();
+        let response = self.client.get(url("/api/events")).send().await.unwrap();
         assert!(
             response.status().is_success(),
             "the event stream opens: {}",
@@ -122,10 +103,6 @@ impl Harness {
             buffer: String::new(),
             response,
         }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
     }
 }
 
@@ -482,12 +459,15 @@ async fn an_open_stream_does_not_hold_the_drain_open() {
     );
 
     let closed = time::timeout(BUDGET, async {
-        while net::TcpStream::connect(daemon.addr).await.is_ok() {
+        while net::UnixStream::connect(daemon.state.config.socket())
+            .await
+            .is_ok()
+        {
             time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
-    assert!(closed.is_ok(), "the port never stopped accepting");
+    assert!(closed.is_ok(), "the socket never stopped accepting");
 }
 
 /// Doctor's second half, over HTTP: the plumbing checks v1 specified and never
@@ -691,7 +671,7 @@ async fn slow_a_wedged_root_is_reported_rather_than_failing_the_whole_run() {
 
     let doctor = tokio::spawn({
         let client = daemon.client.clone();
-        let url = daemon.url("/api/doctor");
+        let url = url("/api/doctor");
         async move {
             client
                 .post(url)
