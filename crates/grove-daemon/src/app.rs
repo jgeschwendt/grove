@@ -1,7 +1,7 @@
 //! The app: shared state, the router, and the bound-but-not-yet-serving [`Daemon`].
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::future::IntoFuture as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::Path;
@@ -448,14 +448,28 @@ fn listen(socket: &Path) -> Result<(UnixListener, File), Error> {
             ))
         })?;
     let lock = File::create(socket.with_extension("sock.lock"))?;
-    lock.try_lock().map_err(|error| {
-        Error::Bind(format!(
-            "another grove server is serving {} ({error})",
-            socket.display()
-        ))
-    })?;
+    lock.try_lock().map_err(|error| refused(error, socket))?;
     fs::remove_file(socket).unwrap_or_default();
     Ok((UnixListener::bind(socket)?, lock))
+}
+
+/// A failed try at the home's lock: only a lock another process holds is another grove
+/// server; any other failure is an io error, reported as itself.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "`listen`'s lock refusal; the unit test reaches the io arm no lock call can"
+    )
+)]
+fn refused(error: TryLockError, socket: &Path) -> Error {
+    match error {
+        TryLockError::WouldBlock => Error::Bind(format!(
+            "another grove server is serving {}",
+            socket.display()
+        )),
+        TryLockError::Error(error) => Error::Io(error),
+    }
 }
 
 /// The whole HTTP surface: ten routes, the three guards, and the fallbacks that
@@ -490,12 +504,15 @@ pub fn router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::{Daemon, ShutdownTrigger};
+    use super::{Daemon, ShutdownTrigger, refused};
+    use crate::Error;
     use crate::config::Config;
     use grove_ops::clock::SystemClock;
-    use std::fs;
+    use std::fs::{self, TryLockError};
+    use std::io;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixStream;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -529,6 +546,21 @@ mod tests {
         timeout(Duration::from_secs(1), trigger.wait())
             .await
             .expect("the scheduled fire arrives");
+    }
+
+    /// Only a held lock reads as another server; any other lock failure keeps its own
+    /// cause, never blamed on a daemon that is not there.
+    #[test]
+    fn only_a_held_lock_is_another_server() {
+        let socket = Path::new("/h/run/grove.sock");
+        let held = refused(TryLockError::WouldBlock, socket);
+        assert!(
+            matches!(&held, Error::Bind(text) if text == "another grove server is serving /h/run/grove.sock"),
+            "{held}"
+        );
+        let other = refused(TryLockError::Error(io::Error::other("no locks")), socket);
+        assert!(matches!(other, Error::Io(_)), "{other}");
+        assert_eq!(other.to_string(), "bind: no locks");
     }
 
     /// The transport posture in one test: `run/` is created owner-only, a second
