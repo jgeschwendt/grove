@@ -14,6 +14,10 @@ use nix::unistd::getuid;
 use crate::error::CliError;
 use crate::timeouts::{KILL, POLL_INTERVAL, STOP_GRACE};
 
+/// The upgrade's health smoke: `grove ok` until it answers, 30 tries a second apart, the last
+/// one's output and exit code the probe's.
+const HEALTH_SMOKE: &str = "n=1; until grove ok 2>/dev/null; do [ $n -ge 30 ] && exec grove ok; n=$((n + 1)); sleep 1; done";
+
 /// The server agent: `grove serve` through `~/.local/bin/grove`, kept alive by launchd.
 pub const SERVER: &str = "dev.gigantic.grove";
 
@@ -55,6 +59,12 @@ pub fn bootout(target: &str) -> bool {
 /// a managed launch constraint is reloaded from its plist instead (bootout drains it the same
 /// way); hotswap decides at swap time, grove does nothing for it. The smoke is the binary's
 /// version and the restarted daemon's health, retried while it boots.
+///
+/// The manifest that runs a swap is the one compiled into the binary being swapped OUT, so
+/// its smoke must outlive any change of transport: it names none, asking `grove ok` (through
+/// `~/.local/bin/grove`, by then the version swapped in) once a second for 30 s, the last
+/// try's error its output. `ok` is a verb every release carries, so a rollback onto an older
+/// one smokes green too.
 fn manifest() -> hotswap::Manifest {
     let owned = |words: &[&str]| {
         words
@@ -62,7 +72,6 @@ fn manifest() -> hotswap::Manifest {
             .map(|&word| word.to_owned())
             .collect::<Vec<_>>()
     };
-    let health = format!("http://{}/api/health", grove_daemon::DEFAULT_BIND);
     hotswap::Manifest {
         agents: owned(&[SERVER]),
         repo: "jgeschwendt/grove".into(),
@@ -70,16 +79,7 @@ fn manifest() -> hotswap::Manifest {
         signer: "ps1_rahbrmrvyrwx2q75yvkfebgfzy".into(),
         smoke: vec![
             owned(&["grove", "--version"]),
-            owned(&[
-                "curl",
-                "-fsS",
-                "--retry",
-                "30",
-                "--retry-all-errors",
-                "--retry-delay",
-                "1",
-                &health,
-            ]),
+            owned(&["/bin/sh", "-c", HEALTH_SMOKE]),
         ],
         ..hotswap::Manifest::default()
     }
@@ -269,7 +269,19 @@ pub fn upgrade(flags: &[(&str, bool)]) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::forwarded;
+    use super::{forwarded, manifest};
+
+    /// The smoke runs from the manifest of the version swapped out, against the one swapped
+    /// in: an address, a socket path or an HTTP client named in it is a transport the next
+    /// release may not serve. Only `grove` speaks to the daemon.
+    #[test]
+    fn the_smoke_names_no_transport() {
+        let smoke = manifest().smoke.concat().join(" ");
+        for transport in [".sock", "127.0.0.1", "7777", "curl", "http", "unix"] {
+            assert!(!smoke.contains(transport), "{transport} in {smoke}");
+        }
+        assert!(smoke.contains("grove ok"), "{smoke}");
+    }
 
     #[test]
     fn telemetry_is_forwarded_only_when_the_shell_names_it() {

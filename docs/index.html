@@ -262,8 +262,9 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <code>dev.gigantic.grove.upgrade</code> runs <code>grove upgrade</code>.
     An upgrade installs the newer release, repoints <code>current</code>, re-runs
     setup, swaps the server (see <a class="link" href="#stop-signals-drain">every stop signal drains</a>),
-    then smokes <code>grove --version</code> and <code>GET /api/health</code>;
-    red rolls back. The record is <code>~/.local/state/hotswap/grove.json</code>;
+    then smokes <code>grove --version</code> and <code>grove ok</code>, retried for 30&nbsp;s
+    while the server boots. The smoke runs from the manifest of the version swapped out, so
+    it names no address or socket, only the CLI of the version swapped in; red rolls back. The record is <code>~/.local/state/hotswap/grove.json</code>;
     <code>setup --remove</code> drops it, the agents, the link and the layout.</p>
 </section>
 
