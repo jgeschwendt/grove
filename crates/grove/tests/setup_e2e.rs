@@ -1,9 +1,10 @@
 //! `grove setup [--remove]`, `grove upgrade` and the launchd-owned `off`/`reboot` on a
 //! fabricated home: stub `launchctl` and `curl` first on `$PATH`, so nothing reaches the
 //! network or the real launchd domain, and hotswap's setup and smoke steps run the real
-//! `grove` — against a closed `GROVE_BIND`, never the operator's server.
+//! `grove` — against a closed or stub `GROVE_BIND`, never the operator's server.
 
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
@@ -23,6 +24,22 @@ fn closed() -> String {
         .and_then(|listener| listener.local_addr())
         .expect("port");
     bind.to_string()
+}
+
+/// A loopback address whose every request is answered as a ready daemon's health: the swapped
+/// in server the upgrade smoke's `grove ok` asks.
+fn healthy() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+    let bind = listener.local_addr().expect("addr").to_string();
+    drop(thread::spawn(move || {
+        let body = r#"{"ok":true,"data":{"status":"ready","version":"0.0.0","home":"/x"}}"#;
+        for mut stream in listener.incoming().flatten() {
+            drop(stream.read(&mut [0u8; 1024]));
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            drop(stream.write_all(format!("{head}{body}").as_bytes()));
+        }
+    }));
+    bind
 }
 
 /// `gui/<uid>`, the launchd domain every call names.
@@ -196,15 +213,21 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
 
     // the swap: latest is the active version, so setup, the server's kickstart and both probes
     // run once onto it, and no drain races the kickstart — a `print` of the server by setup, a
-    // second by the kick deciding between reload and kickstart; this stub names no plist path
-    let swapped = run(&["upgrade"], 0);
+    // second by the kick deciding between reload and kickstart; this stub names no plist path.
+    // The health probe is the swapped-in `grove ok`, here against a ready stub, never curl
+    let (code, swapped) = launch(grove, &home, &healthy(), &["upgrade"]);
+    assert_eq!(code, Some(0), "{swapped}");
     assert!(
         swapped.starts_with("grove 2026.10.1: green, 2 smoke probes\ncurl -q -fsSIL ")
-            && swapped.contains(&format!("kickstart -k {gui}/{server}\ncurl -fsS "))
+            && swapped.ends_with(&format!("kickstart -k {gui}/{server}\n"))
             && swapped.matches(&format!("print {gui}/{server}\n")).count() == 2,
         "{swapped}"
     );
-    assert!(at(".local/state/hotswap/grove.json").exists());
+    let record = fs::read_to_string(at(".local/state/hotswap/grove.json")).expect("record");
+    assert!(
+        record.contains(r#""code":0,"output":"grove server: ready (v0.0.0)\n""#),
+        "{record}"
+    );
     assert!(run(&["upgrade", "--check"], 0).starts_with("grove 2026.10.1: up to date\n"));
     assert!(run(&["upgrade", "--check", "--back"], 2).contains("cannot be used with"));
 
@@ -422,7 +445,7 @@ fn upgrade_reloads_a_server_under_a_managed_launch_constraint() {
     fs::create_dir_all(layout.join("2026.10.1")).expect("layout");
     symlink(grove, layout.join("2026.10.1/grove")).expect("version");
     symlink("2026.10.1", layout.join("current")).expect("current");
-    let bind = closed();
+    let bind = healthy();
     // setup writes the plists, so the swap's own setup step leaves the server alone
     assert_eq!(launch(grove, &home, &bind, &["setup"]).0, Some(0));
     let (code, swapped) = launch(grove, &home, &bind, &["upgrade"]);
