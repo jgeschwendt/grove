@@ -133,7 +133,7 @@
     },
     "upgrade-agent-kept": {
       "file": "crates/grove/src/setup.rs",
-      "line": 181,
+      "line": 179,
       "node": "crates/grove"
     },
     "wire-error-codes": {
@@ -406,7 +406,7 @@
           "enforced_by": "crates/grove/tests/setup_e2e.rs",
           "id": "upgrade-agent-kept",
           "kind": "invariant",
-          "resolved": "crates/grove/src/setup.rs:181",
+          "resolved": "crates/grove/src/setup.rs:179",
           "text": "`grove setup` writes, loads and reloads only the server agent, never the upgrade agent: that one is hotswap::ensure's alone, and setup runs inside the swap it started, where a bootout would kill that swap",
           "verified": {
             "digest": "30e0f6050db22f2c6d6b60b7795523f6f80cbeb1e70f379099957fde45bc1d5a",
@@ -560,7 +560,7 @@
           "resolved": "crates/grove-daemon/src/app.rs:425",
           "text": "the daemon listens on ONE unix socket, <home>/run/grove.sock, and no TCP port: run/ is created 0700 and, when it already exists, must be a real directory owned by this user and closed to group and other or the daemon refuses to serve; an exclusive flock on run/grove.sock.lock, held for life, makes it the home's only daemon, so a second instance is refused and leaves the first's socket alone while the socket file a kill leaves behind is replaced at the next bind",
           "verified": {
-            "digest": "18cd7e4d9a9a7ca1bf0ab7130dcaa3921c9b387dba33762a27db445a960709b0",
+            "digest": "aedb8fabbc44492bfa4406845dcbd056ae95d3fb402e9b937fb918b58214dadd",
             "sha": "6f17b5fe54ef67de8f1ab00547acde04201c710d"
           }
         },
