@@ -41,6 +41,6 @@ edges:
 - ※ reachability-tri-state → src/api.rs:285
 - ※ single-realizer → src/commands.rs:61
 - ※ stop-signals-drain → src/lib.rs:390
-- ※ upgrade-agent-kept → src/setup.rs:179
+- ※ upgrade-agent-kept → src/setup.rs:176
 
 <!-- @end -->

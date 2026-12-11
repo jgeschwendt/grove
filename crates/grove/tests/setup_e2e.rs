@@ -156,12 +156,10 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
         .status();
     assert!(python.expect("python3").success());
     let agent = fs::read_to_string(&plists[0]).expect("plist");
-    // no mise shims dir, so none on the server's PATH
+    // no PATH stamped: the server inherits launchd's
     assert!(
         agent.contains(&format!("<string>{home}/.local/bin/grove</string>"))
-            && agent.contains(&format!(
-                "<key>PATH</key><string>{home}/.local/bin:/usr/local/bin:/usr/bin:/bin</string>"
-            ))
+            && !agent.contains("PATH<")
             && !agent.contains("mise"),
         "{agent}"
     );
@@ -381,21 +379,13 @@ fn setup_through_mise_moves_the_host_into_the_layout() {
         fs::read_link(at(".local/bin/grove")).expect("link"),
         layout.join("current/grove")
     );
-    // both run the link; the server's PATH keeps mise's shims dir, which exists here, after
-    // `~/.local/bin`, for what git runs; the upgrade agent's names no mise
+    // both run the link and name no mise, though its shims dir exists here; the server
+    // stamps no PATH and inherits launchd's
     let link = format!("<string>{home}/.local/bin/grove</string>");
-    let path = format!(
-        "<key>PATH</key><string>{home}/.local/bin:{home}/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin</string>"
-    );
     for label in [server, upgrade] {
         let text = fs::read_to_string(plist(label)).expect("plist");
-        let on_shims = text.contains(&path);
-        let mise = text.matches("mise").count();
-        assert!(
-            text.contains(&link) && on_shims == (label == server),
-            "{text}"
-        );
-        assert_eq!(mise, usize::from(label == server), "{text}");
+        assert!(text.contains(&link) && !text.contains("mise"), "{text}");
+        assert!(label != server || !text.contains("PATH<"), "{text}");
         assert!(at(&format!("on.{label}")).exists());
     }
     // mise's dirs as mise left them
