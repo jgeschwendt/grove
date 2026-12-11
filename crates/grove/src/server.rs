@@ -487,9 +487,9 @@ impl ServerControl {
     }
 
     /// Restart the daemon: stop (awaiting full exit) then start — or, for the server
-    /// agent, hotswap's kick (one `kickstart -k`, or a reload from its plist under a managed
-    /// launch constraint, which a kickstart after a binary change trips), whose SIGTERM
-    /// drains before launchd starts it again.
+    /// agent, hotswap's kick (a reload from its plist, bootout then bootstrap, never a
+    /// kickstart, which keeps a managed launch constraint a binary change trips), whose
+    /// SIGTERM drains before launchd starts it again.
     #[inline]
     pub fn reboot(&self) -> Result<(), CliError> {
         if let Some(target) = self.launchd() {

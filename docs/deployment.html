@@ -138,7 +138,7 @@ serving a different home as absent and realizes in-process, rather than handing 
 <pre class="snippet"><code>grove serve    # the launcher contract: run the daemon in this process, in the foreground
 grove on       # start it detached; it logs to $GROVE_HOME/serve.log
 grove off      # drain over the API, then SIGTERM → SIGKILL if it will not go; launchd's agent: bootout
-grove reboot   # off, then on; launchd's agent: kickstart -k, or a plist reload under a managed launch constraint
+grove reboot   # off, then on; launchd's agent: bootout, then bootstrap from its plist
 grove ok       # is it healthy?
 </code></pre>
 <p class="docs-note"><code>grove on</code> spawns the running executable as

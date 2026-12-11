@@ -53,11 +53,11 @@ pub fn bootout(target: &str) -> bool {
 }
 
 /// grove's hotswap manifest: where its releases come from and what runs around a swap. No
-/// drain step: the swap is hotswap's one `kickstart -k`, whose SIGTERM runs the daemon's own
-/// bounded drain before launchd restarts it through `~/.local/bin/grove`, by then the new
-/// version — a separate drain would race `KeepAlive`'s respawn. An agent loaded at login under
-/// a managed launch constraint is reloaded from its plist instead (bootout drains it the same
-/// way); hotswap decides at swap time, grove does nothing for it. The smoke is the binary's
+/// drain step: the swap is hotswap's kick, a reload of the server from its plist, whose bootout
+/// SIGTERMs the daemon into its own bounded drain before the bootstrap starts it through
+/// `~/.local/bin/grove`, by then the new version — a separate drain would race `KeepAlive`'s
+/// respawn. Never a `kickstart -k`, which keeps the managed launch constraint of an agent
+/// loaded at login; a disabled server is left alone. The smoke is the binary's
 /// version and the restarted daemon's health, retried while it boots.
 ///
 /// The manifest that runs a swap is the one compiled into the binary being swapped OUT, so

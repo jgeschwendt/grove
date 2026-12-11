@@ -285,11 +285,11 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <p>SIGTERM, SIGINT and SIGHUP run the shutdown route's drain
       (<a class="link" href="architecture.html#daemon-drain">architecture § Drain</a>) inside a budget that fits the
       server agent's <code>ExitTimeOut</code> (10 s), then exit 0 with an exit line in
-      <code>serve.log</code>. A swap is one <code>kickstart -k</code>, whose
-      SIGTERM runs that drain; an agent launchd loaded at login carries a managed launch
-      constraint (<code>managed LWCR</code> in <code>launchctl print</code>)
-      that a kick after a binary change trips, so hotswap reloads it by
-      <code>bootout</code> and <code>bootstrap</code> from its plist.
+      <code>serve.log</code>. A swap is hotswap's reload of the server by
+      <code>bootout</code>, whose SIGTERM runs that drain, and <code>bootstrap</code> from its
+      plist, never <code>kickstart -k</code>: an agent launchd loaded at login carries a
+      managed launch constraint (<code>managed LWCR</code> in <code>launchctl print</code>)
+      that a kickstart keeps and a binary change trips.
       A launchd-owned daemon stops by <code>bootout</code>. Why: a separate drain raced
       <code>KeepAlive</code>'s respawn and refused the swap on every tick.</p>
 
