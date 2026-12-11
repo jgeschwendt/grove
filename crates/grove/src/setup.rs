@@ -129,12 +129,9 @@ fn forwarded(get: impl Fn(&str) -> Option<String>) -> String {
 /// or bootout.
 ///
 /// The server agent's plist is `<exe> serve`, `exe` being `~/.local/bin/grove`, which resolves
-/// through hotswap's `current` on every start, kept alive. Its PATH carries mise's default
-/// shims dir when one exists, after `~/.local/bin`: not for grove, which needs no mise, but
-/// for what git runs on the user's behalf — hooks, filters (`git-lfs`), credential helpers —
-/// from the toolchain the user manages; `~/.local/bin` leads, so a tool hotswap links there
-/// beats mise's stale shim of it. The daemon writes and rotates `$GROVE_HOME/serve.log` itself; stderr goes to
-/// `serve.err`, for what fails before the log is open (a panic's default message).
+/// through hotswap's `current` on every start, kept alive. The daemon writes and rotates
+/// `$GROVE_HOME/serve.log` itself; stderr goes to `serve.err`, for what fails before the log
+/// is open (a panic's default message).
 /// `ExitTimeOut` is `grove off`'s stop grace, which the daemon's whole drain fits inside:
 /// without it the agent printed `exit timeout = 5` (observed 2026-11-11).
 #[expect(
@@ -180,12 +177,6 @@ pub fn setup(remove: bool) -> Result<(), CliError> {
     let text = {
         let esc = |value: &Path| xml(&value.display().to_string());
         let telemetry = forwarded(|key| env::var(key).ok());
-        let shims = home.join(".local/share/mise/shims");
-        let shims = if shims.is_dir() {
-            format!("{}:", esc(&shims))
-        } else {
-            String::new()
-        };
         let (grove, home, exe) = (esc(&grove_ops::home()), esc(&home), esc(&exe));
         let grace = STOP_GRACE.as_secs();
         format!(
@@ -198,7 +189,6 @@ pub fn setup(remove: bool) -> Result<(), CliError> {
     <key>GROVE_HOME</key><string>{grove}</string>
 {telemetry}    <key>HOME</key><string>{home}</string>
     <key>LANG</key><string>en_US.UTF-8</string>
-    <key>PATH</key><string>{home}/.local/bin:{shims}/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>ExitTimeOut</key><integer>{grace}</integer>
   <key>KeepAlive</key><true/>
