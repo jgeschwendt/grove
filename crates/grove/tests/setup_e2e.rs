@@ -204,17 +204,22 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     );
     put("disabled", "");
 
-    // the swap: latest is the active version, so setup, the server's kickstart and both probes
-    // run once onto it, and no drain races the kickstart — a `print` of the server by setup, a
-    // second by the kick deciding between reload and kickstart; this stub names no plist path.
-    // The health probe is the swapped-in `grove ok`, here against a ready stub, never curl
+    // the swap: latest is the active version, so setup, the server's kick and both probes run
+    // once onto it, and no drain races the kick — a `print` of the server by setup, then
+    // hotswap's kick, never a kickstart: this stub's `print` names no plist path, so the kick
+    // reloads the server from its LaunchAgents plist, bootout, the `print`s that wait it out,
+    // bootstrap. The health probe is the swapped-in `grove ok`, here against a ready stub,
+    // never curl
+    let kick = format!(
+        "print {gui}/{server}\nprint-disabled {gui}\nbootout {gui}/{server}\nprint {gui}/{server}\nprint {gui}/{server}\n{}",
+        boot(server)
+    );
     healthy(&home);
     let (code, swapped) = launch(grove, &home, &["upgrade"]);
     assert_eq!(code, Some(0), "{swapped}");
     assert!(
         swapped.starts_with("grove 2026.10.1: green, 2 smoke probes\ncurl -q -fsSIL ")
-            && swapped.ends_with(&format!("kickstart -k {gui}/{server}\n"))
-            && swapped.matches(&format!("print {gui}/{server}\n")).count() == 2,
+            && swapped.ends_with(&format!("{}{kick}", boot(server))),
         "{swapped}"
     );
     let record = fs::read_to_string(at(".local/state/hotswap/grove.json")).expect("record");
@@ -225,8 +230,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     assert!(run(&["upgrade", "--check"], 0).starts_with("grove 2026.10.1: up to date\n"));
     assert!(run(&["upgrade", "--check", "--back"], 2).contains("cannot be used with"));
 
-    // launchd owns the server: `off` boots it out, `reboot` is one kickstart (this stub's
-    // `print` names no plist path, so hotswap's kick never reloads)
+    // launchd owns the server: `off` boots it out, `reboot` is hotswap's kick, the same reload
     put("loaded", "");
     assert_eq!(
         run(&["off"], 0),
@@ -237,7 +241,7 @@ fn setup_installs_both_agents_upgrade_swaps_and_remove_undoes_it() {
     assert_eq!(
         run(&["reboot"], 0),
         format!(
-            "grove server restarting under launchd ({gui}/{server})\nprint {gui}/{server}\nprint {gui}/{server}\nkickstart -k {gui}/{server}\n"
+            "grove server restarting under launchd ({gui}/{server})\nprint {gui}/{server}\n{kick}"
         )
     );
     // a swap holding hotswap's lock refuses the remove before anything is booted out
