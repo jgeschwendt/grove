@@ -215,9 +215,8 @@ struct PoolRead {
 /// the text tells an operator which one they are looking at — and, for a refusal,
 /// which command clears it.
 ///
-/// Like the status itself, the text is a cache and nothing else (invariant
-/// `status-is-a-cache`): a restarted daemon re-derives the status from disk and
-/// re-earns the text on its next reconcile.
+/// Like the status itself, the text is a cache and nothing else: a restarted daemon
+/// re-derives the status from disk and re-earns the text on its next reconcile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::exhaustive_structs,
@@ -342,7 +341,7 @@ impl Engine {
         self.stopped.store(true, Ordering::Release);
     }
 
-    /// Request a sync. **Accept-only** (invariant `push-only`): this returns as soon
+    /// Request a sync. **Accept-only**: this returns as soon
     /// as the request is recorded, never when the fetch finishes. Completion arrives
     /// as [`Event::RootSyncChanged`] on the bus, and a re-request while one is
     /// pending or in flight coalesces into it.
@@ -677,7 +676,6 @@ impl Driver {
     }
 
     /// Pick the next background op, or leave the slot alone.
-    // ※ push-only
     fn drive(&mut self) {
         if self.bg.is_some() {
             return;

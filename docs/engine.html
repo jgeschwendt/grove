@@ -85,8 +85,9 @@ its mailbox, so this guards a whole-home doctor against one wedged engine.</li>
 <h2 class="h2">The transition table</h2>
 </header>
 <div class="stack">
-<p class="docs-note">Every status change goes through <code>engine::status::next_status(current, transition)</code>,
-which decides: <em>preserve the driver's transient, or trust disk?</em> Trusting disk too eagerly
+<p class="docs-note">Every status derived from disk or a dispatch goes through <code>engine::status::next_status(current, transition)</code>;
+only a landed reconcile sets its own: its outcome's <code>ready</code> or <code>degraded</code>, and <code>degraded</code> on a terminal fault or a crash.
+The table decides: <em>preserve the driver's transient, or trust disk?</em> Trusting disk too eagerly
 reads a root mid-clone as <code>missing</code> and dispatches a second clone; preserving too eagerly
 leaves a finished clone <code>cloning</code> forever.</p>
 <p class="docs-note"><code>disk_status(home, slug)</code> is the engine's one filesystem read: <code>Ready</code> when the bare

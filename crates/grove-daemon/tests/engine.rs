@@ -399,7 +399,7 @@ async fn a_terminal_fault_degrades_where_a_transient_one_re_derives() {
 ///
 /// Clearing it is the second half, and it takes both moves. `grove doctor --fix` is
 /// the only thing that can migrate the root — reconcile is additive and refuses —
-/// and convergence is push-based (invariant `push-only`), so without the nudge
+/// and convergence is push-based, so without the nudge
 /// `POST /api/doctor` sends afterwards the root would read `degraded` over a realized
 /// disk until some unrelated event moved it.
 #[tokio::test]
@@ -548,7 +548,7 @@ async fn slow_the_sync_note_is_set_by_a_diverged_trunk_and_cleared_by_a_clean_sy
     );
 }
 
-/// `sync` is accept-only (invariant `push-only`): it answers as soon as the request
+/// `sync` is accept-only: it answers as soon as the request
 /// is recorded, and the completion arrives on the bus. The acknowledgement is
 /// observable as "syncing" *before* any fetch could have finished.
 #[tokio::test]

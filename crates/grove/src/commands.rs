@@ -58,7 +58,6 @@ struct Folder {
 
 /// `grove clone add <url>` — declare the repo, then realize it only if no daemon is
 /// reachable.
-// ※ single-realizer
 #[cfg_attr(
     not(test),
     expect(
@@ -101,7 +100,6 @@ pub fn clone_add(home: &Path, api: &ApiClient, repo: &str) -> Result<(), CliErro
 /// its bare, and code-dir entries that are no worktree of it; a find is a refusal
 /// naming them. `grove tree remove` already refuses a single dirty checkout (git's own
 /// guard), and the command whose blast radius is N of them must not protect less.
-// ※ busy-refuses-destructive
 #[cfg_attr(
     not(test),
     expect(
@@ -606,11 +604,10 @@ pub fn sync(home: &Path, api: &ApiClient, slug: &str) -> Result<(), CliError> {
 /// **It is ungated, not safe.** Every other realizing command asks `GET /api/health`
 /// who owns realization; this one does not, so with a daemon up it runs
 /// `roots::reconcile_one` off any lane while that root's engine may be inside the same
-/// call. `grove-ops` holds no per-root mutex (hazard `lane-is-callers`), so the two race
+/// call. `grove-ops` holds no per-root mutex, so the two race
 /// git's index and worktree locks. Carried as a hazard on this crate rather than
 /// papered over: on a box with a daemon, the gated path to the same convergence is
 /// `grove clone add` / `POST /api/roots/reconcile`.
-// ※ apply-is-ungated
 #[expect(
     clippy::single_call_fn,
     reason = "the `grove apply` subcommand's entry"

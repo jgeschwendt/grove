@@ -34,24 +34,11 @@ hooks {
       }
     }
   }
-  // Unglobbed: `check` spans the workspace, and an edit anywhere inside an anchored
-  // claim's region stales the stele lock, so no file pattern predicts a safe push.
-  // `stele build` is absent, as in CI: it re-stamps `verified` and would launder
-  // staleness — re-read the anchored code, `stele build` by hand, commit the lock.
+  // Unglobbed: `check` spans the workspace, so no file pattern predicts a safe push.
   ["pre-push"] {
     steps {
       ["check-and-fast-tests"] {
         check = scrub + "mise run check && mise x -- cargo nextest run --workspace"
-      }
-      ["stele"] {
-        check = scrub + #"""
-          command -v stele >/dev/null 2>&1 || {
-            echo "stele is not on PATH — install it (pinned, as CI does):" >&2
-            echo "  curl -fsSL https://raw.githubusercontent.com/jgeschwendt/stele/0fbcba6d8547a9a1197dfdab7b700b5d720706a2/scripts/install.sh | bash -s v0.4.0" >&2
-            exit 1
-          }
-          stele check && stele emit --check
-          """#
       }
     }
   }

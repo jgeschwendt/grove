@@ -65,13 +65,12 @@ impl BootState {
 
     /// Leave `booting` for `ready` — never a degrade, and never a drain already begun.
     ///
-    /// The stickiness is the point (v1 hazard `boot-degrade-sticky`): a degrade
+    /// The stickiness is the point: a degrade
     /// recorded while the process was coming up must survive the "we are ready"
     /// signal that follows it. Otherwise a daemon that came up unable to do its job
     /// would answer `/api/health` 200 and `grove upgrade`'s health smoke would accept
     /// the release that broke it. Only [`derived`](Self::derived) clears a degrade, and
     /// only the one a failed roots read set.
-    // ※ boot-degrade-sticky
     #[inline]
     pub fn mark_ready(&self) {
         let mut status = self.write();

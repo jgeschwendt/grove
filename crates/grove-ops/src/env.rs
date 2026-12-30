@@ -383,7 +383,6 @@ pub fn diagnose(home: &Path, slug: Option<&str>) -> Result<Vec<ShareOutcome>, Er
 /// Create the trunk source if missing, link/repoint it into every present worktree, GC
 /// orphaned grove links — each root's [`plan`], applied. Best-effort — one bad
 /// share/worktree is an `Error` row and never aborts the batch.
-// ※ lane-is-callers
 #[inline]
 pub fn materialize(home: &Path, slug: Option<&str>, fix: Fix) -> Result<Vec<ShareOutcome>, Error> {
     each_root(home, slug, |plan| plan.apply(fix))
@@ -630,7 +629,6 @@ fn seed(pass: Pass<'_>, rel: &Path) -> Result<Option<Seed>> {
 /// declaration, data-free and safe to replace. A real file, foreign symlink or dir
 /// already there is the worktree's own: seed-once **never clobbers**, and `--fix` has
 /// no bearing (a copy has no "wrong state" to heal — it is fire-and-forget).
-// ※ never-clobber
 #[expect(
     clippy::single_call_fn,
     reason = "the worktree arm of `row`'s decision, run only for a worktree row"

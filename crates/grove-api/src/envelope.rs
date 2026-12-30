@@ -32,7 +32,6 @@ use crate::ErrorCode;
     clippy::exhaustive_enums,
     reason = "consumers match both halves of the envelope"
 )]
-// ※ api-envelope
 pub enum Envelope<T> {
     /// A failure: the `error` half.
     Err(ApiError),

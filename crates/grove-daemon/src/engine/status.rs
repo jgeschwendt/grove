@@ -1,5 +1,5 @@
-//! The status transition table — every status change in the engine goes through
-//! this one function.
+//! The status transition table — every status the engine derives from disk or a dispatch
+//! goes through this one function; a landed reconcile sets its own verdict in the driver.
 //!
 //! The question it answers is always the same: *preserve the transient the driver
 //! owns, or trust disk?* Getting it wrong in either direction is a real defect —
@@ -59,7 +59,6 @@ pub enum Transition {
 ///   `cloning` here would strand a transient that nothing is going to clear.
 #[inline]
 #[must_use]
-// ※ status-is-a-cache
 pub const fn next_status(current: RootStatus, transition: Transition) -> RootStatus {
     match transition {
         Transition::ReconcileDispatched => match current {

@@ -1,46 +1,17 @@
 # grove
 
-```stele
-kind: component
-purpose: >-
-  The CLI and the single shipped binary: the clap tree, the single-realizer gate, the API
-  client, process custody (on/off/reboot), setup/upgrade on hotswap, and `grove serve`, the daemon in-process.
-commands:
-  test: mise exec -- cargo nextest run -p grove
-invariants:
-  - claim: "only a connection-level failure means `no daemon`; a timeout or any other post-connect error is a daemon that exists and is slow, and must never trigger in-process realization"
-    anchor: ※ reachability-tri-state
-  - claim: "a daemon whose GET /api/health names a DIFFERENT home than the client was pointed at is not this home's realizer and reads as offline — the socket sits under the home, and the identity on the wire is the cross-check that keeps a client scoped to one home from delegating a destructive op to a daemon that would execute it against its own home"
-    anchor: crates/grove/src/api.rs#serves_another_home
-  - claim: "a busy daemon REFUSES rather than guessing, at exit 4, wherever there is no declare-only half to fall back on: a remove, since deleting in-process races the realizer and undeclaring alone leaves the bare for adopt to resurrect, and `grove sync`, which is a git write on the root and not a declaration at all"
-    anchor: ※ busy-refuses-destructive
-  - claim: "`grove on` polls GET /api/health in a loop until ready — the sanctioned exception to the push-only rule: a one-shot CLI has no channel for the daemon it spawned to push readiness back"
-    anchor: ※ cli-health-poll
-  - claim: "exit codes 1/3/4/5/6/7 are a published contract, and the grove_ops::Error to CliError map is what makes the offline codes reachable; an error envelope from the server is exit 1 carrying its code, its message AND error.data's detail, since two of the codes say nothing else"
-    anchor: crates/grove/src/error.rs#exit_code
-  - claim: "SIGTERM, SIGINT and SIGHUP run the shutdown route's drain and exit 0 with an exit line, inside the server agent's ExitTimeOut; a daemon launchd owns is stopped by bootout and swapped by a reload from its plist (bootout, then bootstrap), never by a kickstart -k, which keeps a managed launch constraint, nor by a drain raced against KeepAlive's respawn"
-    anchor: ※ stop-signals-drain
-    enforced_by: crates/grove/tests/cli_e2e.rs
-  - claim: "`grove setup` writes, loads and reloads only the server agent, never the upgrade agent: that one is hotswap::ensure's alone, and setup runs inside the swap it started, where a bootout would kill that swap"
-    anchor: ※ upgrade-agent-kept
-    enforced_by: crates/grove/tests/setup_e2e.rs
-hazards:
-  - claim: "`grove apply` is UNGATED, not safe: it is the only realizing command that never probes GET /api/health, so with a daemon up it reconciles every root off any lane while that root's engine may be inside the same call, racing git's locks. The gated path to the same convergence is `grove clone add` / POST /api/roots/reconcile."
-    anchor: ※ apply-is-ungated
-edges:
-  depends: [crates/grove-api, crates/grove-daemon, crates/grove-ops]
-```
+The CLI and the single shipped binary: the clap tree, the single-realizer gate, the API client, process custody (`on`/`off`/`reboot`), `setup`/`upgrade` on hotswap, and `grove serve`, the daemon in-process.
 
-<!-- @stele -->
+## Invariants
 
-## Anchors in this territory
+- Only a connection-level failure means "no daemon". A timeout or any other post-connect error is a daemon that exists and is slow, and must never trigger in-process realization. (`ApiClient::reachable`)
+- A daemon whose `GET /api/health` names a different home than the client was pointed at is not this home's realizer and reads as offline. The socket sits under the home; the identity on the wire is the cross-check that keeps a client scoped to one home from delegating a destructive op to a daemon that would execute it against its own. (`ApiClient::serves_another_home`)
+- A busy daemon refuses rather than guesses, at exit 4, wherever there is no declare-only half to fall back on: a remove, since deleting in-process races the realizer and undeclaring alone leaves the bare for `adopt` to resurrect; `grove sync`, a git write on the root and not a declaration at all; and `grove doctor`, which needs a synchronous answer and would race the realizer if it converged in-process. (`commands`)
+- `grove on` polls `GET /api/health` in a loop until ready, the sanctioned exception to the push-only rule: a one-shot CLI has no channel for the daemon it spawned to push readiness back. (`ServerControl::await_ready`)
+- Exit codes 1/3/4/5/6/7 are a published contract, and the `grove_ops::Error` to `CliError` map is what makes the offline codes reachable. An error envelope from the server is exit 1 carrying its code, its message and `error.data`'s detail, since two of the codes (`doctor_failed`, `remove_failed`) say nothing else; from `grove ok` alone it is exit 6, code and message only. (`error.rs`)
+- SIGTERM, SIGINT and SIGHUP run the shutdown route's drain and exit 0 with an exit line, inside the server agent's `ExitTimeOut`. A daemon launchd owns is stopped by bootout and swapped by a reload from its plist (bootout, then bootstrap), never by a `kickstart -k`, which keeps a managed launch constraint, nor by a drain raced against `KeepAlive`'s respawn. (`serve`, `ServerControl`; `tests/cli_e2e.rs`)
+- `grove setup` writes, loads and reloads only the server agent, never the upgrade agent: that one is `hotswap::ensure`'s alone, and setup runs inside the swap it started, where a bootout would kill that swap. (`setup`; `tests/setup_e2e.rs`)
 
-- ※ apply-is-ungated → src/commands.rs:613
-- ※ busy-refuses-destructive → src/commands.rs:104
-- ※ cli-health-poll → src/server.rs:133
-- ※ reachability-tri-state → src/api.rs:285
-- ※ single-realizer → src/commands.rs:61
-- ※ stop-signals-drain → src/lib.rs:390
-- ※ upgrade-agent-kept → src/setup.rs:176
+## Hazards
 
-<!-- @end -->
+- `grove apply` is **ungated, not safe**: it is the only realizing command that never probes `GET /api/health`, so with a daemon up it reconciles every root off any lane while that root's engine may be inside the same call, racing git's locks. The gated path to the same convergence is `grove clone add` or `POST /api/roots/reconcile`.

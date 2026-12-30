@@ -21,7 +21,6 @@ use crate::reply::error_response;
 /// (and stopping an already-degraded daemon) is not itself 503'd, and the reconcile
 /// nudge, which only schedules a roots read and is how a daemon degraded by an
 /// unreadable manifest learns it was fixed.
-// ※ readiness-whitelist
 const READINESS_WHITELIST: [&str; 3] = [
     "/api/health",
     "/api/daemon/shutdown",
@@ -35,7 +34,6 @@ const READINESS_WHITELIST: [&str; 3] = [
 /// `Origin: https://evil.example` and `Host: evil.example` after its name has been
 /// rebound to 127.0.0.1, so both fail this list where an origin-matches-host check
 /// would pass.
-// ※ unauthenticated-api
 const LOOPBACK_ORIGINS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 /// Refuse any request whose `Host` is not a loopback name.
@@ -100,7 +98,6 @@ pub async fn readiness(State(state): State<AppState>, request: Request, next: Ne
 /// Residual, accepted until auth lands: another app already on a loopback port can
 /// present a loopback origin. Closing that needs request authentication, which is
 /// the work this guard stands in for.
-// ※ mutation-guard
 #[inline]
 pub async fn mutation(request: Request, next: Next) -> Response {
     let path = request.uri().path();

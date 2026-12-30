@@ -1,57 +1,16 @@
 # grove
 
-```stele
-kind: system
-purpose: >-
-  Cultivates git worktrees: manifest.toml declares desired state, git on disk is actual,
-  grove converges them additively. One Rust workspace, one binary — `grove serve` is the daemon.
-commands:
-  setup: mise run setup    # toolchain components + git hooks + a warm build
-  check: mise run check    # format + lint — the pre-PR gate CI runs
-  test: mise run test      # nextest over the workspace + doctests
-invariants:
-  - claim: "files are authoritative — manifest.toml is desired state, git on disk is actual state, and there is no database; every daemon-held status, pool count and log line is a cache"
-    anchor: ※ files-authoritative
-  - claim: "reactivation is a cold boot — engine status is never persisted and is re-derived from disk, so the daemon may be killed and restarted with only the filesystem intact"
-    anchor: ※ status-is-a-cache
-    enforced_by: crates/grove-daemon/tests/engine.rs
-  - claim: "push-based convergence, no timers — an engine picks its next background op on an event, and a failure waits for the next event rather than a retry clock (the sanctioned exception carries its own invariant: crates/grove/cli-health-poll)"
-    anchor: ※ push-only
-    enforced_by: crates/grove-daemon/tests/engine.rs
-  - claim: "one realizer, ever — declaration is universal, but realization belongs to a reachable daemon and to the CLI only when none answers; a daemon that connects but does not answer is still a realizer, so the CLI declares and stops rather than racing it into a dual clone"
-    anchor: ※ single-realizer
-```
+Cultivates git worktrees: `manifest.toml` declares desired state, git on disk is actual, grove converges them additively. One Rust workspace, one binary; `grove serve` is the daemon.
 
 ## Working here
 
 - Run `mise run setup` first in every fresh clone or worktree: the pre-commit and pre-push hooks do not exist until its `hk install --mise` writes them.
-- When `stele check` reports a stale claim, re-read its anchored code, then `stele build` and commit `.stele/graph.lock` with the change. What stales a claim, when one names `enforced_by:` and why no gate runs `build`: `docs/architecture.html#architecture-graph`.
-- What the gates and the test tiers cover: `docs/architecture.html#testing-and-gates`.
+- `mise run check` is the pre-PR gate, format and lint only; `mise run test` is the suite. What the gates and the test tiers cover: `docs/architecture.html#testing-and-gates`.
+- An invariant or hazard lives in the `AGENTS.md` of the directory whose code holds it; change it in the commit that changes that code.
 
-<!-- @stele -->
+## Invariants
 
-## Hazards (4 active)
-
-- ⚠ `crates/grove`: `grove apply` is UNGATED, not safe: it is the only realizing command that never probes GET /api/health, so with a daemon up it reconciles every root off any lane while that root's engine may be inside the same call, racing git's locks. The gated path to the same convergence is `grove clone add` / POST /api/roots/reconcile. (→ ※ apply-is-ungated)
-- ⚠ `crates/grove-daemon`: a degrade is STICKY: mark_ready never clears it, a successful roots read clears only the degrade a failed one set, and anything else only a fresh process clears. A boot-time degrade must survive the ready signal, or `grove upgrade`'s health smoke would accept the release that broke it. (→ ※ boot-degrade-sticky)
-- ⚠ `crates/grove-ops`: this crate holds NO per-root mutex: its flock serializes the manifest, deliberately not git. Per-root git serialization is the caller's to supply, and a concurrent caller that does not supply it loses an invariant this crate was written against. (→ ※ lane-is-callers)
-- ⚠ `crates/grove-daemon`: the mutating API is UNAUTHENTICATED until served-mode auth lands; the owner-only socket, the readiness gate and this fixed loopback allowlist — checked against every request's Host and every mutation's Origin — are the whole of the compensating control, and any process running as this user can still connect to the socket and drive it (→ ※ unauthenticated-api)
-
-## Map
-
-| node      | kind      | purpose                                                                                                                                                                                                  | unfold                                                   |
-| --------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| .config   | container | nextest profiles. `default` (local + pre-commit) excludes the slow tier; `ci` (NEXTEST_PROFILE=ci) runs everything and reports slow tests. The tier is a `slow_` name prefix, not an attribute.          | `stele unfold .config` · or read `.config/AGENTS.md`     |
-| contracts | container | wire-vocab.json: every status string, error code, event name and payload field name on the HTTP surface, generated from the producing Rust types. Grove-side drift detection only: no consumer reads it. | `stele unfold contracts` · or read `contracts/AGENTS.md` |
-| crates    | container | The Cargo workspace: grove-ops (domain), grove-api (HTTP contract), grove-daemon (tokio/axum resident), grove (CLI + `grove serve` + setup/upgrade). Edition 2024, unsafe forbidden.                     | `stele unfold crates` · or read `crates/AGENTS.md`       |
-| docs      | container | index.html: the Pages page, sole design + plan source (figures, decisions, Next). Beside it, one .html page per reference: api, architecture, deployment, engine, worktrees.                             | `stele unfold docs` · or read `docs/AGENTS.md`           |
-
-## Indexes
-
-All invariants: `.stele/index/invariants.md` · all hazards: `.stele/index/hazards.md`
-
-## Engine
-
-`stele` CLI available → `stele root | unfold <id> | invariants --touching <path> | hazards | nodes --kind <k>`. MCP: `stele serve`.
-No engine → everything above is complete; nested AGENTS.md files carry the detail (nearest file wins).
-<!-- @end -->
+- **Files are authoritative.** `manifest.toml` is desired state, git on disk is actual state, and there is no database; every daemon-held status, pool count and log line is a cache.
+- **One realizer, ever.** Declaration is universal, but realization belongs to a reachable daemon, and to the CLI only when none answers. A daemon that connects but does not answer is still a realizer, so the CLI declares and stops rather than racing it into a dual clone. (`grove::commands`)
+- **Push-based convergence, no timers.** An engine picks its next background op on an event, and a failure waits for the next event, never a retry clock. The sanctioned exception is `grove on`'s health poll (`crates/grove/AGENTS.md`).
+- **Reactivation is a cold boot.** Engine status is never persisted and is re-derived from disk, so the daemon may be killed and restarted with only the filesystem intact.
