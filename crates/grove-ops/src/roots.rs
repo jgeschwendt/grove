@@ -340,7 +340,6 @@ pub fn add(home: &Path, slug: &str, url: &str) -> Result<Vec<Applied>, Error> {
 /// directories sit inside the other's, and its delete is the other's loss. Any declared
 /// root nesting with `slug` is an [`Error::Conflict`] in both modes, since `--force`
 /// discards the operator's own unsaved work, never a neighbour.
-// ※ delete-before-undeclare
 #[inline]
 pub fn remove(home: &Path, slug: &str, removal: Removal) -> Result<(), Error> {
     // Validate before building a path we `remove_dir_all` — a traversal slug
@@ -405,7 +404,7 @@ fn nesting(home: &Path, slug: &str) -> Result<Option<String>, Error> {
 /// forgot what was in there", not to be a lock.
 #[expect(
     clippy::single_call_fn,
-    reason = "runs only on a guarded remove, and a stele claim anchors it by name"
+    reason = "a lazy step of remove, run only on a guarded one"
 )]
 fn unsaved_work(home: &Path, slug: &str) -> Vec<String> {
     let bare = bare_dir(home, slug);
@@ -994,7 +993,6 @@ pub(crate) fn foreign_entries(dir: &Path) -> Vec<String> {
 /// **Fail safe** — if `git worktree list` errors (a corrupt/unreadable bare, which
 /// can still own live checkouts), assume worktrees may exist and refuse the wipe. A
 /// genuinely partial clone has a valid bare, so this still re-clones cleanly.
-// ※ trunk-recovery-guard
 #[expect(
     clippy::single_call_fn,
     reason = "a lazy step of realize, run only when the trunk checkout is missing"
@@ -1052,7 +1050,6 @@ fn present(slug: &str) -> Applied {
 /// Pruning compares each slot to the trunk's tip *after* the op — it recycles
 /// exactly the slots a fresh `pool.fill` would no longer produce, whichever way
 /// the trunk outcome went.
-// ※ sync-never-forces
 #[inline]
 pub fn sync(home: &Path, slug: &str) -> Result<SyncReport, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;

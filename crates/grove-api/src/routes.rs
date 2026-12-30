@@ -392,9 +392,8 @@ pub struct RootView {
     /// unreachable remote.
     ///
     /// Present only while the status *is* `degraded`, and only for a root whose
-    /// engine is running: nothing on disk records why a reconcile failed
-    /// (invariant `status-is-a-cache`), so a restarted daemon re-derives the status
-    /// and re-earns the text on its next reconcile.
+    /// engine is running: nothing on disk records why a reconcile failed, so a restarted
+    /// daemon re-derives the status and re-earns the text on its next reconcile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The warm-slot pool.

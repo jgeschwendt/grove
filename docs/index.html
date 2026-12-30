@@ -333,7 +333,7 @@ grove setup --remove  # ~/.grove stays</code></pre>
     <p><code>Engine::stop</code> raises a flag a queued reconcile reads before it begins;
       grove-ops work already running cannot be cancelled
       (<a class="link" href="engine.html#nothing-blocking-runs-in-the-driver">engine § Nothing blocking runs in the driver</a>). The
-      <code>remove</code> ordering stays <code>※ delete-before-undeclare</code>:
+      <code>remove</code> ordering stays delete, then undeclare:
       undeclaring first would let <code>adopt</code>, which runs off the lane, re-declare
       the still-present bare, while the window it was to close never reaches reconcile —
       <code>remove</code> holds the root's lane, and <code>reconcile_one</code>

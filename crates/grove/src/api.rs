@@ -282,7 +282,6 @@ impl ApiClient {
     /// *us*: there is no realizer for this home, so the CLI realizes in-process,
     /// against the home the operator actually named. The dual-clone risk the tri-state
     /// exists to prevent needs two realizers over ONE home, which this is not.
-    // ※ reachability-tri-state
     #[inline]
     #[must_use]
     pub fn reachable(&self) -> Reachability {

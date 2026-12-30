@@ -27,7 +27,6 @@
 
 <header class="stack">
   <p class="eyebrow">Architecture</p>
-  <!-- ※ doc-gate -->
   <p class="lead docs-lead">One Rust workspace, one shipped executable: <code>grove serve</code> <em>is</em> the daemon, and every other
 subcommand is the CLI.</p>
   <nav class="row docs-toc" aria-label="sections">
@@ -39,7 +38,6 @@ subcommand is the CLI.</p>
     <a class="pill" href="#clock-seam">clock seam</a>
     <a class="pill" href="#telemetry">telemetry</a>
     <a class="pill" href="#testing-and-gates">testing and gates</a>
-    <a class="pill" href="#architecture-graph">architecture graph</a>
     <a class="pill" href="index.html">design</a>
     <a class="pill" href="api.html">api</a>
     <a class="pill" href="deployment.html">deployment</a>
@@ -119,11 +117,11 @@ trunk is a report, exit 0, on both arms.</p>
 <p class="docs-note"><code>tree list</code> never fails on the daemon's account: a read has no realizer to race, so a
 snapshot that does not arrive, or a row marked <code>unavailable</code>, falls back to the disk.</p>
 <p class="docs-note"><code>apply</code> probes nothing and realizes whatever the manifest declares in this process.
-With a daemon up it runs <code>roots::reconcile_one</code> off any lane, racing that root's engine
-(<code>※ apply-is-ungated</code>, <code>※ lane-is-callers</code>); <code>grove clone add</code> or
+With a daemon up it runs <code>roots::reconcile_one</code> off any lane, racing that root's engine;
+<code>grove clone add</code> or
 <code>POST /api/roots/reconcile</code> is the gated way to ask for the same convergence.</p>
-<p class="docs-note">Landmarks: <code>※ single-realizer</code> in <code>grove::commands</code>,
-<code>※ reachability-tri-state</code> in <code>grove::api::ApiClient::reachable</code>.</p>
+<p class="docs-note">The gate is <code>grove::commands</code>; the probe,
+<code>grove::api::ApiClient::reachable</code>.</p>
 </div>
 </section>
 
@@ -143,7 +141,7 @@ lands.</p>
 <h3 class="h3" id="daemon-lanes">Lanes — per-root serialization</h3>
 <p class="docs-note"><code>grove-ops</code> assumes one git writer per root and does not enforce it: its <code>flock</code>
 serializes the manifest, not git, and two concurrent <code>git worktree add</code>s on one root race an
-index lock (<code>※ lane-is-callers</code>). So every git-writing op for a root (reconcile, promote
+index lock. So every git-writing op for a root (reconcile, promote
 included; sync; fill; remove; doctor's converge) goes through that root's lane, one at a
 time; different roots run in parallel. A lane is a tokio task; the work runs on
 <code>spawn_blocking</code>, because <code>grove-ops</code> is synchronous.</p>
@@ -196,7 +194,7 @@ watcher's roots read drives it: the first success lifts <code>booting</code>, a 
 <code>manifest.toml</code> that will not parse) degrades with <code>roots unreadable: …</code>, and a later
 success clears that degrade and no other. <code>mark_ready</code> never clears a degrade, so a
 fault recorded during boot survives the ready signal and fails <code>grove upgrade</code>'s health
-smoke (<code>※ boot-degrade-sticky</code>). <code>mark_stopping</code> overrides a degrade.</p>
+smoke. <code>mark_stopping</code> overrides a degrade.</p>
 <p class="docs-note">Three middleware layers (host, readiness, mutation) wrap every route; with
 the owner-only socket (<code>app::listen</code>) they are the controls in
 <a class="link" href="deployment.html#posture-owner-only-socket-unauthenticated-guarded">deployment § Posture</a>.</p>
@@ -284,8 +282,7 @@ error with the failure's message. Snapshot reads emit no span.</p>
 </header>
 <div class="stack">
 <p class="docs-note"><code>mise run check</code> is format plus lint; <code>mise run test</code> is <code>cargo nextest run --workspace</code>
-plus <code>cargo test --doc --workspace</code>. CI runs exactly those two, plus the
-stele graph gate below.</p>
+plus <code>cargo test --doc --workspace</code>. CI runs exactly those two.</p>
 <p class="docs-note">Two tiers, by name: a test whose name begins with <code>slow_</code> is excluded by the
 default nextest profile and included by <code>NEXTEST_PROFILE=ci</code> (<code>.config/nextest.toml</code>).</p>
 <p class="docs-note"><code>crates/grove-ops/tests/harness_meta.rs</code> keeps the harness honest: every test file is
@@ -294,32 +291,6 @@ and inhabited, every wall-clock read goes through the seam, no scratch directory
 <code>static</code>, and no test hides behind <code>#[ignore]</code>. It reads the committed tree via
 <code>git ls-files</code> through <code>grove_ops::git::git_command</code>, so an inherited <code>GIT_DIR</code> cannot
 redirect it.</p>
-</div>
-</section>
-
-<section class="docs-section" id="architecture-graph">
-<header>
-<h2 class="h2">The architecture graph</h2>
-</header>
-<div class="stack">
-<p class="docs-note">The repo carries a <a class="link" href="https://github.com/jgeschwendt/stele">stele</a> graph: one node per
-container and per crate, declared in that directory's <code>AGENTS.md</code>, each with a purpose, the
-commands that prove it, and its invariants and hazards. Every claim is anchored to a
-<code>// ※ &lt;slug&gt;</code> landmark comment (or a <code>path#symbol</code>) in the code it governs, and an
-edit anywhere inside that anchor's region stales it, not only one near the anchor line. Only a claim
-proved by a separate test target names it in <code>enforced_by:</code>, which exempts it from
-digest-staling; a claim proved by the inline <code>mod tests</code> beside its anchor names nothing, so
-the digest keeps watching it. <code>.stele/graph.lock</code> is the compiled graph; the router regions
-in each <code>AGENTS.md</code> and <code>.stele/index/</code> are projections of it. <code>.steleignore</code> keeps
-<code>.github/</code> and <code>.claude/</code> out of the scan.</p>
-<pre class="snippet"><code>stele check         # anchors resolve, claims are fresh, documented commands resolve
-stele emit --check  # the committed projections still match the lock
-stele build         # recompile the lock and re-stamp each claim's `verified` mark
-</code></pre>
-<p class="docs-note"><code>check</code> and <code>emit --check</code> run in the hk pre-push hook and in CI. <code>build</code> runs in
-neither: it re-stamps freshness, so a gate that ran it would launder staleness. When
-<code>check</code> reports a stale claim, re-read the anchored code, then <code>stele build</code> and commit
-the lock with the change that staled it.</p>
 </div>
 </section>
 

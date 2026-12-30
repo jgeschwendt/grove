@@ -422,7 +422,6 @@ impl Daemon {
 /// the socket is touched: holding it proves no daemon is listening, so whatever
 /// socket file is there was left by a kill and is replaced, while a second instance
 /// fails the lock and leaves the first one's socket alone.
-// ※ owner-only-socket
 #[expect(
     clippy::single_call_fn,
     reason = "`Daemon::bind_with_logs`'s listener, kept apart as the whole transport posture"

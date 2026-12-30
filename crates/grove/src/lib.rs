@@ -387,7 +387,6 @@ pub fn run() -> ExitCode {
 /// loop; health reads `booting` until the watcher's first roots read. Every way out —
 /// a drain, a startup error, a panic — leaves a line in `$GROVE_HOME/serve.log`. No
 /// `exit` anywhere: the process ends by returning from here.
-// ※ stop-signals-drain
 #[expect(
     clippy::single_call_fn,
     reason = "the `grove serve` subcommand's entry"

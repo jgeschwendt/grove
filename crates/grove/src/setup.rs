@@ -173,7 +173,6 @@ pub fn setup(remove: bool) -> Result<(), CliError> {
             old.parent().unwrap_or(&old).display()
         );
     }
-    // ※ upgrade-agent-kept
     let text = {
         let esc = |value: &Path| xml(&value.display().to_string());
         let telemetry = forwarded(|key| env::var(key).ok());

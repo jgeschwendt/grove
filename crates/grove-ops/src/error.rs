@@ -59,7 +59,6 @@ pub type Result<T> = result::Result<T, Error>;
 impl Error {
     /// The stable `snake_case` wire code for this category — the error envelope's
     /// `code` field, read by the daemon's engine to tell terminal from transient.
-    // ※ wire-error-codes
     #[inline]
     #[must_use]
     pub const fn code(&self) -> &'static str {

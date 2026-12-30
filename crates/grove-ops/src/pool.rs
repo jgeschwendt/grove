@@ -96,7 +96,6 @@ pub struct PoolStatus {
 /// to N slots. Returns the resulting slot count. Errors if the bare repo is missing —
 /// the engine only fills a `:ready` root, so a missing bare is a real fault, not a
 /// steady state.
-// ※ worktree-depth
 #[inline]
 pub fn fill(home: &Path, slug: &str) -> Result<usize, Error> {
     manifest::validate_slug(slug).map_err(Error::invalid_input)?;
@@ -209,7 +208,6 @@ pub fn status(home: &Path, slug: Option<&str>) -> Result<Vec<PoolStatus>, Error>
 /// The branch starts off `base`/HEAD if new, mirroring the cold `worktrees::create`
 /// contract. See the module doc for the attach→move→declare→materialize order and
 /// its crash-convergence.
-// ※ promote-attach-before-move
 #[inline]
 pub fn promote(
     home: &Path,

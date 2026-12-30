@@ -25,7 +25,7 @@ mod tests {
 
     /// Directories that hold no source of ours. Only the fallback walker consults these —
     /// git already knows what it does not track.
-    const PRUNED: &[&str] = &[".git", ".stele", "node_modules", "target"];
+    const PRUNED: &[&str] = &[".git", "node_modules", "target"];
 
     /// Every file git tracks under the workspace root, as paths relative to that root
     /// with `/` separators.
@@ -145,7 +145,6 @@ mod tests {
     }
 
     #[test]
-    // ※ test-reachability
     fn every_test_file_is_reachable_from_mise_run_test() {
         let files = tracked_files();
 
@@ -298,7 +297,6 @@ mod tests {
     /// daemon lane, a drain ladder, or a retry loop reads the wall clock inline, this
     /// fails and names the file.
     #[test]
-    // ※ clock-seam
     fn every_wall_clock_read_goes_through_the_clock_seam() {
         // Built at runtime, not written literally: a literal would match this file.
         let needle = format!("{}::now(", "Instant");

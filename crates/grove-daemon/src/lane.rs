@@ -190,7 +190,6 @@ struct LaneEntry {
 }
 
 /// The lane registry: one per daemon, shared by the routes and every engine.
-// ※ per-root-lane
 pub struct Lanes {
     clock: Arc<dyn Clock>,
     idle: Duration,

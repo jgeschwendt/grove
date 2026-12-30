@@ -157,7 +157,7 @@ pub async fn reconcile(State(state): State<AppState>) -> Reply<ReconcileData> {
 ///
 /// No lane is taken here. The engine owns the dispatch onto the root's lane, under
 /// its single background slot, so a burst of sync requests coalesces into one fetch
-/// (invariant `push-only`) instead of queueing one lane job each.
+/// instead of queueing one lane job each.
 ///
 /// # `accepted` is recorded, not scheduled
 ///
@@ -346,7 +346,7 @@ async fn declared(
 ///
 /// **A root this pass migrated off the legacy layout is nudged afterwards.** Its
 /// engine refused to clone over that layout and is resting on `degraded`, which
-/// convergence is push-based (invariant `push-only`) and nothing here re-derives:
+/// convergence is push-based and nothing here re-derives:
 /// the root would read `degraded` over a now-realized disk until some unrelated
 /// event moved it. The migration is that event, so this route delivers it — the same
 /// `roots_changed` a manifest change sends, and the reason `--fix` is the whole of
